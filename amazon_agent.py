@@ -61,7 +61,9 @@ DEFAULT_SETTINGS = {
     'transcal_reply_to': [],     # where Transcal's replies go (people, never the agent's own mailbox)
     'source_address': None,      # Amazon AddressInput for Transcal (name, addressLine1, city, ..., phoneNumber)
     'box_spec': {'length': 24, 'width': 18, 'height': 9, 'weight_lb': 25},
+    'box_specs': [],             # [{'prefix', 'length', 'width', 'height', 'weight_lb'}]: cartons that differ by style
     'box_spec_confirmed': False, # until Transcal's real carton is known, the email says what was used
+    'paused': False,             # True: nothing reaches Amazon or Transcal; dry runs and previews still work
     'expire_days': 3,            # an unanswered proposal is cancelled after this many days
     'planner': {},               # overrides for amazon_planner.DEFAULTS
 }
@@ -82,6 +84,20 @@ def _now(now=None):
 
 def _iso(dt):
     return dt.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+_NOT_A_NAME = {'yes', 'yep', 'yeah', 'y', 'ok', 'okay', 'no', 'nope', 'agent', 'amazon', 'sure', 'go', 'send',
+               'drop', 'only', 'cancel', 'stop', 'hold', 'great', 'perfect', 'thanks', 'thank', 'approved',
+               'approve', 'confirm', 'confirmed', 'please', 'hi', 'hey', 'hello', 'dear', 'team', 'all'}
+_SALUTATION = re.compile(r'^\s*(?:hi|hey|hello|dear)?\s*([A-Za-z]+)\s*[,:!]', re.I)
+
+
+def _for_someone_else(reply):
+    """True when a reply opens by talking to a person ("Sam, don't process these yet"): the
+    agent stays out of it instead of answering "I did not catch that"."""
+    first = (reply or '').strip().splitlines()[0] if (reply or '').strip() else ''
+    m = _SALUTATION.match(first)
+    return bool(m) and m.group(1).lower() not in _NOT_A_NAME
 
 
 def _new_text(text):
@@ -142,6 +158,7 @@ class Agent:
         cur = st['proposals'].get(st['current']) if st['current'] else None
         s = self.settings()
         return {'connected_to_amazon': self.d['client']() is not None,
+                'paused': bool(s.get('paused')),
                 'ready': self._missing(s) == [],
                 'missing_settings': self._missing(s),
                 'current': None if not cur else {k: cur.get(k) for k in ('id', 'status', 'created', 'totals', 'error')},
@@ -161,8 +178,44 @@ class Agent:
             miss.append('source_address')
         return miss
 
+    @staticmethod
+    def box_spec_for(s):
+        """warehouse SKU -> the carton Amazon is told about: the longest matching prefix in
+        box_specs (USPA PC ships in 28x18x12, July 2026), else box_spec."""
+        specs = sorted((b for b in (s.get('box_specs') or []) if b.get('prefix')),
+                       key=lambda b: -len(str(b['prefix'])))
+        default = dict(s['box_spec'])
+
+        def spec(warehouse_sku):
+            sku = K.norm_sku(warehouse_sku)
+            for b in specs:
+                if sku.startswith(K.norm_sku(b['prefix'])):
+                    return {k: b[k] for k in ('length', 'width', 'height', 'weight_lb')}
+            return default
+        return spec
+
+    @staticmethod
+    def _cartons_line(s, plan):
+        """'24x18x9 in, 22 lb (USPA PC styles: 28x18x12 in, 22 lb).' for the cartons on this plan."""
+        spec = Agent.box_spec_for(s)
+        used = {}
+        for c in plan['cartons']:
+            b = spec(c.warehouse_sku)
+            key = (b['length'], b['width'], b['height'], b['weight_lb'])
+            used.setdefault(key, set()).add(K.base_of(c.warehouse_sku))
+        if not used:
+            return ''
+        ordered = sorted(used.items(), key=lambda kv: -len(kv[1]))
+        text = lambda k: f'{k[0]}x{k[1]}x{k[2]} in, {k[3]} lb'
+        line = text(ordered[0][0])
+        if len(ordered) > 1:
+            line += ' (' + '; '.join(f"{', '.join(sorted(v))}: {text(k)}" for k, v in ordered[1:]) + ')'
+        return line + '. From your last shipments. Tell me if Transcal\'s cartons are different.'
+
     # ── the daily run ──
-    def run(self, now=None, dry_run=False):
+    def run(self, now=None, dry_run=False, preview=False):
+        """A run. dry_run: plan only (Amazon is read, nothing is set up or sent). preview (with
+        dry_run): also build the email and attachments David would get, without sending them."""
         now = _now(now)
         with self._lock:
             st = self._state()
@@ -170,6 +223,8 @@ class Agent:
             client = self.d['client']()
             if client is None:
                 return self._finish(st, now, 'waiting', 'Amazon has not approved the connection yet', dry_run)
+            if s.get('paused') and not dry_run:
+                return self._finish(st, now, 'paused', 'the agent is paused: nothing goes to Amazon or Transcal')
             cur = st['proposals'].get(st['current']) if st['current'] else None
             if cur and cur['status'] == 'awaiting_ok' and not dry_run:
                 age = now - datetime.strptime(cur['created'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
@@ -191,7 +246,10 @@ class Agent:
                 return self._finish(st, now, 'nothing_to_ship', f"{len(plan['skipped'])} styles checked, none need a shipment",
                                     dry_run, plan=plan)
             if dry_run:
-                return self._finish(st, now, 'dry_run', 'plan only, nothing set up or sent', True, plan=plan)
+                out = self._finish(st, now, 'dry_run', 'plan only, nothing set up or sent', True, plan=plan)
+                if preview:
+                    out['preview'] = self._preview(s, plan, now)
+                return out
             missing = self._missing(s)
             if missing:
                 return self._finish(st, now, 'not_configured', 'settings missing: ' + ', '.join(missing), plan=plan)
@@ -219,38 +277,22 @@ class Agent:
                 'plan': _compact(plan), 'draft': None, 'error': None, 'replies': [], 'replaces': replaces}
         st['proposals'][ref] = prop
         st['current'] = ref
+        spec = self.box_spec_for(s)
         try:
             draft = self.inbound.create_draft(client, f'Versa agent {ref}', s['source_address'], plan['cartons'],
-                                              s['box_spec'], self.inbound.ready_window_start(now))
+                                              spec, self.inbound.ready_window_start(now))
         except Exception as e:                      # Amazon would not set it up: tell David, keep nothing open
             prop.update(status='failed', error=str(e)[:500])
             st['current'] = None
-            subject = f"Amazon shipment could not be set up ({now.month}/{now.day})"
-            text = (f"The agent planned {plan['totals']['cartons']} cartons for Amazon, but Amazon would not set up "
-                    f"the shipment: {e}. The SKU list is attached. Nothing was sent. It will try again on the next run.")
-            self._notify(s, s['david'], subject, f'<p>{_esc(text)}</p>',
+            subject, html, _text = M.failure_email(plan, now, e, ref)
+            self._notify(s, s['david'], subject, html,
                          [_attach(M.sku_list_filename(now), M.sku_list_xlsx(plan, self.d['meta_for']))])
             self._log(st, now, 'draft_failed', str(e))
             self._save(st)
             return {'status': 'draft_failed', 'detail': str(e)[:300], 'ref': ref}
         prop['draft'] = draft
         ticket = T.build_ticket(self.inbound.ticket_shipments(draft))
-        fcs = [(f"PENDING-{x['fc']}", x['fc'], len(x['cartons']),
-                sum(sum(c.values()) for _w, c in x['cartons'])) for x in draft['shipments']]
-        extra = []
-        if note:
-            extra.append(note)
-        extra.append(f"Amazon placement fee: ${draft.get('placement_fee', 0):,.2f}. "
-                     f"UPS (Amazon partnered) shipping: ${draft.get('shipping_cost', 0):,.2f}.")
-        if not s.get('box_spec_confirmed'):
-            b = s['box_spec']
-            extra.append(f"Carton size and weight sent to Amazon: {b['length']}x{b['width']}x{b['height']} in, "
-                         f"{b['weight_lb']} lb. Tell me if Transcal's cartons differ.")
-        if any(x.get('address_source') == 'missing' for x in draft['shipments']):
-            extra.append('One Amazon warehouse is new to me. Its street address will come off the box labels.')
-        for w in draft.get('warnings') or []:
-            extra.append(f'Amazon note: {w}')
-        subject, html, _text = M.proposal_email(plan, now, fcs=fcs, ref=ref, extra=extra)
+        subject, html, _text = self._proposal_email(s, plan, now, ref, draft, note)
         files = [_attach(M.sku_list_filename(now), M.sku_list_xlsx(plan, self.d['meta_for'])),
                  _attach(T.ticket_filename(now, f'Amazon draft {ref}'), ticket)]
         ok, detail = self._notify(s, s['david'], subject, html, files)
@@ -262,6 +304,62 @@ class Agent:
         self._log(st, now, 'proposed', f"{ref}: {plan['totals']['cartons']} cartons, {plan['totals']['units']} units")
         self._save(st)
         return {'status': 'proposed', 'ref': ref, 'totals': plan['totals'], 'email': ok}
+
+    def _proposal_email(self, s, plan, now, ref, draft, note=None):
+        """The proposal email from a plan and its unconfirmed Amazon draft (draft None: a preview)."""
+        fcs, costs, notes, extra = [], None, [], []
+        if note:
+            extra.append(note)
+        if draft:
+            for x in draft['shipments']:
+                a = x.get('address') or {}
+                fcs.append({'fc': x['fc'], 'city': a.get('city', ''), 'state': a.get('state', ''),
+                            'cartons': len(x['cartons']), 'units': sum(sum(c.values()) for _w, c in x['cartons'])})
+            costs = {'placement_fee': draft.get('placement_fee', 0), 'shipping': draft.get('shipping_cost', 0),
+                     'choices': draft.get('placement_choices') or []}
+            spec = self.box_spec_for(s)
+
+            def sent_as(style):
+                b = spec(style)
+                return f"{b['length']}x{b['width']}x{b['height']}"
+            notes = M.amazon_notes(draft.get('warnings'), draft.get('box_names'), sent_as)
+            if any(x.get('address_source') == 'missing' for x in draft['shipments']):
+                notes.append('One Amazon warehouse is new to me. Its street address will come off the box labels.')
+        else:
+            extra.append('Preview only. Amazon has not been asked for warehouses or prices yet.')
+        expires = now + timedelta(days=int(s.get('expire_days') or 3))
+        return M.proposal_email(plan, now, fcs=fcs or None, ref=ref, extra=extra, costs=costs, notes=notes,
+                                meta_for=self.d['meta_for'],
+                                cartons_line=None if s.get('box_spec_confirmed') else self._cartons_line(s, plan),
+                                expires=expires if draft else None)
+
+    def _preview(self, s, plan, now):
+        """What David would get, built from a dry run: the email, the SKU list, a draft pick ticket
+        (the warehouses stay unknown until Amazon is asked) and the Transcal email. Nothing is sent."""
+        subject, html, text = self._proposal_email(s, plan, now, 'PREVIEW', None)
+        pseudo = {'shipments': [{'shipment_id': 'preview', 'fc': 'TBD', 'address_source': 'preview',
+                                 'address': {'line1': 'Amazon picks the warehouse after the OK', 'line2': '',
+                                             'city': 'TBD', 'state': 'TBD', 'zip': 'TBD'},
+                                 'cartons': [[c.warehouse_sku, c.contents] for c in plan['cartons']]}]}
+        ticket = T.build_ticket(self.inbound.ticket_shipments(pseudo))
+        prepacks_only = all(not K.split_sku(c.warehouse_sku).size for c in plan['cartons'])
+        return {'subject': subject, 'html': html, 'text': text,
+                'transcal_subject': f"Original Brands - Amazon Shipment {plan['totals']['units']} pieces",
+                'transcal_html': _transcal_body(prepacks_only),
+                'files': [_attach(M.sku_list_filename(now), M.sku_list_xlsx(plan, self.d['meta_for'])),
+                          _attach(T.ticket_filename(now, 'Amazon preview'), ticket)]}
+
+    def cancel_current(self, now=None, why='cancelled by an admin'):
+        """Cancel the proposal waiting for an answer, and its draft at Amazon. Never ships anything."""
+        now = _now(now)
+        with self._lock:
+            st = self._state()
+            cur = st['proposals'].get(st['current']) if st['current'] else None
+            if not cur or cur['status'] != 'awaiting_ok':
+                return {'status': 'nothing_to_cancel'}
+            self._cancel_quietly(self.d['client'](), cur, st, now, 'cancelled', why)
+            self._save(st)
+            return {'status': 'cancelled', 'ref': cur['id']}
 
     def _email(self, to, subject, html, attachments=None, cc=None, reply_to=None):
         if not to:
@@ -299,10 +397,20 @@ class Agent:
                 self._log(st, now, 'reply_ignored', f'{who} is not an approver')
                 self._save(st)
                 return {'status': 'ignored', 'detail': 'sender is not an approver'}
+            reply = _new_text(text)
+            if _for_someone_else(reply):            # "Sam, don't process these yet": not for the agent
+                self._log(st, now, 'reply_not_for_agent', f'{who}: {reply[:80]}')
+                self._save(st)
+                return {'status': 'not_for_agent'}
+            if s.get('paused'):
+                self._log(st, now, 'reply_while_paused', f'{who}: {reply[:80]}')
+                self._save(st)
+                self._notify(s, who, f'Re: {subject}', '<p>The Amazon agent is paused right now, so nothing was done. '
+                                                    'Nothing goes to Amazon or Transcal until it is switched back on.</p>')
+                return {'status': 'paused'}
             m = _REF.search(subject or '')
             ref = m.group(1) if m else st.get('current')
             prop = st['proposals'].get(ref) if ref else None
-            reply = _new_text(text)
             if not prop:
                 self._notify(s, who, f'Re: {subject}', '<p>There is no Amazon shipment waiting for an answer right now.</p>')
                 return {'status': 'no_proposal'}
@@ -325,6 +433,7 @@ class Agent:
                 self._save(st)
                 self._notify(s, who, f'Re: {subject}', '<p>Cancelled. Nothing was sent to Amazon or Transcal.</p>')
                 return {'status': 'cancelled', 'ref': prop['id']}
+            self._log(st, now, 'reply_not_understood', f'{who}: {reply[:80]}')
             self._save(st)
             self._notify(s, who, f'Re: {subject}', '<p>I did not catch that. Reply YES to send it as it is, NO to cancel, '
                                                'or tell me what to change, for example "drop AMNASU207SLS" or '

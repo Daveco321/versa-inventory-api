@@ -123,8 +123,10 @@ class RunTests(unittest.TestCase):
         self.assertEqual(DAVID, mail['to'])
         self.assertIn('[ref A1123a]', mail['subject'])
         self.assertEqual(['Amazon SKU List 11.23.xlsx', 'Transcal Pick Ticket 11.23 - Amazon draft A1123a.xlsx'], mail['files'])
-        self.assertIn('UPS (Amazon partnered) shipping: $42.50', mail['html'])
-        self.assertIn('Carton size and weight sent to Amazon', mail['html'])
+        self.assertIn('placement fee $0.00 + UPS $42.50 = $42.50', mail['html'])
+        self.assertIn('SWF2 in Yonkers, NY: 20 cartons', mail['html'])
+        self.assertIn('From your last shipments', mail['html'])
+        self.assertIn('the draft is cancelled', mail['html'])
         self.assertEqual([], h.inbound.confirmed)
         ticket = base64.b64decode(mail['attachments'][1]['content'])
         import openpyxl
@@ -226,6 +228,71 @@ class ReplyTests(unittest.TestCase):
         self.assertTrue(st['ready'])
         self.assertEqual('awaiting_ok', st['current']['status'])
         self.assertNotIn('sold', repr(st))
+
+
+class SwitchAndPreviewTests(unittest.TestCase):
+
+    def setUp(self):
+        fixed_clock(self)
+
+    def test_paused_means_nothing_reaches_amazon_or_transcal(self):
+        h = Harness()
+        h.agent.update_settings({'paused': True})
+        out = h.agent.run(NOW)
+        self.assertEqual('paused', out['status'])
+        self.assertEqual(([], []), (h.inbound.created, h.sent))
+        self.assertTrue(h.agent.status()['paused'])
+        self.assertEqual('dry_run', h.agent.run(NOW, dry_run=True)['status'])     # a dry run only reads Amazon
+
+    def test_a_yes_while_paused_does_nothing_and_says_so(self):
+        h = Harness()
+        h.agent.run(NOW)
+        subject = 'Re: ' + h.sent[0]['subject']
+        h.sent.clear()
+        h.agent.update_settings({'paused': True})
+        self.assertEqual('paused', h.agent.handle_reply(DAVID, subject, 'YES')['status'])
+        self.assertEqual([], h.inbound.confirmed)
+        self.assertIn('paused', h.sent[0]['html'])
+
+    def test_a_reply_to_someone_else_is_left_alone(self):
+        h = Harness()
+        h.agent.run(NOW)
+        subject = 'Re: ' + h.sent[0]['subject']
+        h.sent.clear()
+        out = h.agent.handle_reply(DAVID, subject, "Sam, don't process any of these yet")
+        self.assertEqual('not_for_agent', out['status'])
+        self.assertEqual(([], [], []), (h.sent, h.inbound.confirmed, h.inbound.cancelled))
+        self.assertEqual('sent', h.agent.handle_reply(DAVID, subject, 'Yes, send it')['status'])   # YES still works
+
+    def test_preview_builds_the_email_and_files_and_sends_nothing(self):
+        h = Harness()
+        out = h.agent.run(NOW, dry_run=True, preview=True)
+        p = out['preview']
+        self.assertIn('[ref PREVIEW]', p['subject'])
+        self.assertIn('Preview only.', p['html'])
+        self.assertEqual(['Amazon SKU List 11.23.xlsx', 'Transcal Pick Ticket 11.23 - Amazon preview.xlsx'],
+                         [f['filename'] for f in p['files']])
+        self.assertIn('Please note this shipment is only prepacked units.', p['transcal_html'])
+        self.assertEqual(([], []), (h.inbound.created, h.sent))
+
+    def test_cartons_follow_the_style(self):
+        h = Harness()
+        h.agent.update_settings({'box_spec': {'length': 24, 'width': 18, 'height': 9, 'weight_lb': 22},
+                                 'box_specs': [{'prefix': 'AMZZSU902', 'length': 28, 'width': 18, 'height': 12,
+                                                'weight_lb': 22}]})
+        spec = A.Agent.box_spec_for(h.agent.settings())
+        self.assertEqual(28, spec('AMZZSU902SLS')['length'])
+        self.assertEqual(24, spec('AMZZSU901SLS-1515.53233')['length'])
+        h.agent.run(NOW)
+        self.assertIn('AMZZSU902SLS: 28x18x12 in, 22 lb', h.sent[0]['html'])
+
+    def test_cancel_the_waiting_draft(self):
+        h = Harness()
+        self.assertEqual('nothing_to_cancel', h.agent.cancel_current(NOW)['status'])
+        h.agent.run(NOW)
+        self.assertEqual('cancelled', h.agent.cancel_current(LATER)['status'])
+        self.assertEqual(['wf1'], h.inbound.cancelled)
+        self.assertIsNone(h.agent.status()['current'])
 
 
 class AssistantAndTranscalTests(unittest.TestCase):

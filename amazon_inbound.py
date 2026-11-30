@@ -208,17 +208,34 @@ def _fix_owners(owners, message):
 
 
 # ── the draft ────────────────────────────────────────────────────────────────
-def _carton_groups(cartons):
-    """Identical cartons grouped: [(contents dict, count)]."""
+MAX_PLACEMENTS_PRICED = 4          # Amazon usually offers 1 to 3 placement options; UPS is priced for each
+
+
+def _spec_of(box_spec):
+    """box_spec is one {'length','width','height','weight_lb'} for every carton, or a function
+    warehouse SKU -> that dict (USPA PC cartons are bigger than the shirts' 24x18x9)."""
+    if callable(box_spec):
+        return box_spec
+    return lambda _sku: box_spec
+
+
+def _carton_groups(cartons, spec_of=None):
+    """Identical cartons (same contents and same box) grouped: [(contents, count, spec, warehouse SKU)]."""
+    spec_of = spec_of or (lambda _sku: None)
     groups = []
     for c in cartons:
+        spec = spec_of(c.warehouse_sku)
         for g in groups:
-            if g[0] == c.contents:
+            if g[0] == c.contents and g[2] == spec:
                 g[1] += 1
                 break
         else:
-            groups.append([dict(c.contents), 1])
+            groups.append([dict(c.contents), 1, spec, c.warehouse_sku])
     return groups
+
+
+def _quote(option):
+    return float((((option.get('quote') or {}).get('cost') or {}).get('amount')) or 0)
 
 
 def _assign(cartons, shipment_items):
@@ -246,7 +263,11 @@ def _assign(cartons, shipment_items):
 def create_draft(client, name, source_address, cartons, box_spec, ready_start, label_default='NONE'):
     """Set up an UNCONFIRMED inbound plan for these cartons and price it. Confirms nothing.
     source_address: Amazon AddressInput dict (Transcal). box_spec: {'length','width','height',
-    'weight_lb'} for a 36-pc carton. Returns a JSON-safe draft dict."""
+    'weight_lb'} for a 36-pc carton, or a function warehouse SKU -> that dict.
+    Every placement option Amazon offers is priced with its UPS quotes and the cheapest TOTAL
+    (placement fee + UPS) wins: the cheapest fee alone once cost $1,075 more than splitting
+    (Nov 30 2026). Returns a JSON-safe draft dict."""
+    spec_of = _spec_of(box_spec)
     if not cartons:
         raise InboundError('plan', 'no cartons')
     units = {}
@@ -270,7 +291,8 @@ def create_draft(client, name, source_address, cartons, box_spec, ready_start, l
     warnings += w
     plan_id = r.get('inboundPlanId')
     draft = {'inbound_plan_id': plan_id, 'name': str(name)[:40], 'warnings': warnings,
-             'owners': {m: list(v) for m, v in owners.items()}, 'box_spec': dict(box_spec)}
+             'owners': {m: list(v) for m, v in owners.items()},
+             'box_spec': dict(box_spec) if not callable(box_spec) else None}
     try:
         _, w = _post_and_wait(client, f'{API}/inboundPlans/{plan_id}/packingOptions',
                               'generatePackingOptions', 'packing options')
@@ -291,19 +313,26 @@ def create_draft(client, name, source_address, cartons, box_spec, ready_start, l
             rows = _paged(client, f'{API}/inboundPlans/{plan_id}/packingGroups/{gid}/items',
                           'listPackingGroupItems', 'items', 100)
             groups[gid] = {str(x.get('msku')) for x in rows}
-        packings = []
+        packings, box_names = [], {}
         for gid, mskus in groups.items():
             mine = [c for c in cartons if set(c.contents) <= mskus]
             if mine:
+                grouped = _carton_groups(mine, spec_of)
+                n_box = 0
+                for _contents, n, _spec, wh in grouped:           # Amazon names boxes 'P1 - B1', 'P1 - B2', ...
+                    for _ in range(n):
+                        n_box += 1
+                        box_names[f'P{len(packings) + 1} - B{n_box}'] = K.base_of(wh)
                 packings.append({'packingGroupId': gid, 'boxes': [
                     {'contentInformationSource': BOX_CONTENT,
-                     'dimensions': {'length': box_spec['length'], 'width': box_spec['width'],
-                                    'height': box_spec['height'], 'unitOfMeasurement': 'IN'},
-                     'weight': {'unit': 'LB', 'value': box_spec['weight_lb']},
+                     'dimensions': {'length': spec['length'], 'width': spec['width'],
+                                    'height': spec['height'], 'unitOfMeasurement': 'IN'},
+                     'weight': {'unit': 'LB', 'value': spec['weight_lb']},
                      'quantity': n,
                      'items': [{'msku': m, 'quantity': q, 'labelOwner': owners[m][0], 'prepOwner': owners[m][1]}
                                for m, q in sorted(contents.items())]}
-                    for contents, n in _carton_groups(mine)]})
+                    for contents, n, spec, _wh in grouped]})
+        draft['box_names'] = box_names
         boxed = sum(b['quantity'] for p in packings for b in p['boxes'])
         if boxed != len(cartons):
             raise InboundError('box contents', 'Amazon split one carton\'s sizes across packing groups')
@@ -319,9 +348,34 @@ def create_draft(client, name, source_address, cartons, box_spec, ready_start, l
         offered = [o for o in options if o.get('status') == 'OFFERED' and o.get('shipmentIds')]
         if not offered:
             raise InboundError('placement options', 'Amazon offered no placement option')
-        placement = sorted(offered, key=lambda o: (_net_fee(o), len(o['shipmentIds'])))[0]
-        draft.update(placement_option_id=placement['placementOptionId'], placement_fee=_net_fee(placement),
+        offered = sorted(offered, key=lambda o: (_net_fee(o), len(o['shipmentIds'])))[:MAX_PLACEMENTS_PRICED]
+        choices, last_error = [], None
+        for o in offered:                                   # UPS for every option: the total decides
+            try:
+                _, w = _post_and_wait(client, f'{API}/inboundPlans/{plan_id}/transportationOptions',
+                                      'generateTransportationOptions', 'UPS quotes', body={
+                                          'placementOptionId': o['placementOptionId'],
+                                          'shipmentTransportationConfigurations': [
+                                              {'shipmentId': sid, 'readyToShipWindow': {'start': ready_start}}
+                                              for sid in o['shipmentIds']]})
+                transport = _paged(client, f'{API}/inboundPlans/{plan_id}/transportationOptions',
+                                   'listTransportationOptions', 'transportationOptions', 20,
+                                   params={'placementOptionId': o['placementOptionId']})
+                option_picks = _pick_transport(transport, o['shipmentIds'])
+            except Exception as e:
+                last_error = e
+                continue
+            warnings += [x for x in w if x not in warnings]
+            ups = round(sum(_quote(option_picks[sid]) for sid in o['shipmentIds']), 2)
+            choices.append({'option': o, 'picks': option_picks, 'fee': _net_fee(o), 'ups': ups})
+        if not choices:
+            raise last_error or InboundError('UPS quotes', 'Amazon offered no partnered UPS quote')
+        best = min(choices, key=lambda c: (round(c['fee'] + c['ups'], 2), len(c['option']['shipmentIds'])))
+        placement, picks = best['option'], best['picks']
+        draft.update(placement_option_id=placement['placementOptionId'], placement_fee=best['fee'],
                      currency=_currency(placement))
+        draft['placement_choices'] = [{'shipments': len(c['option']['shipmentIds']), 'fee': c['fee'], 'ups': c['ups'],
+                                       'total': round(c['fee'] + c['ups'], 2), 'chosen': c is best} for c in choices]
 
         items_by_shipment, dest = {}, {}
         for sid in placement['shipmentIds']:
@@ -334,18 +388,6 @@ def create_draft(client, name, source_address, cartons, box_spec, ready_start, l
             dest[sid] = (client.call('GET', f'{API}/inboundPlans/{plan_id}/shipments/{sid}', 'getShipment')
                          .get('destination') or {})
         placed = _assign(cartons, items_by_shipment)
-
-        _, w = _post_and_wait(client, f'{API}/inboundPlans/{plan_id}/transportationOptions',
-                              'generateTransportationOptions', 'UPS quotes', body={
-                                  'placementOptionId': placement['placementOptionId'],
-                                  'shipmentTransportationConfigurations': [
-                                      {'shipmentId': sid, 'readyToShipWindow': {'start': ready_start}}
-                                      for sid in placement['shipmentIds']]})
-        warnings += w
-        transport = _paged(client, f'{API}/inboundPlans/{plan_id}/transportationOptions',
-                           'listTransportationOptions', 'transportationOptions', 20,
-                           params={'placementOptionId': placement['placementOptionId']})
-        picks = _pick_transport(transport, placement['shipmentIds'])
 
         draft['shipments'] = []
         for i, sid in enumerate(placement['shipmentIds']):

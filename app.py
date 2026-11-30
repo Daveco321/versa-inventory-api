@@ -12968,8 +12968,10 @@ def authz_gate():
                                              '/admin/pnl-fees', '/admin/color-map/rows',
                                              '/admin/image-audit/build', '/admin/image-audit/verdicts',
                                              # Amazon agent: a run (dry run by default) and its
-                                             # non-secret settings (Nov 23 2026)
-                                             '/admin/amazon/run', '/admin/amazon/settings'):
+                                             # non-secret settings (Nov 23 2026); cancel the
+                                             # waiting draft (Nov 30 2026)
+                                             '/admin/amazon/run', '/admin/amazon/settings',
+                                             '/admin/amazon/cancel'):
                 return None
         if tier == 'oo' and ((method == 'GET' and path in _AUTHZ_CATALOG_READS)
                              or (method == 'POST' and path == '/suppression-overrides')):
@@ -25899,8 +25901,21 @@ try:
                                                 '_skus': [r.get('sku') for r in rows]})
         except Exception:
             color, fit, fab = '', '', ''
-        return {'brand': (rows[0].get('brand_full') or ab) if rows else '', 'color': color,
+        meta = {'brand': (rows[0].get('brand_full') or ab) if rows else '', 'color': color,
                 'fit': fit, 'fabrication': fab}
+        try:                                   # what is on order, for the email's heads-up
+            with _production_lock:
+                lots = [p for p in (_production_data or []) if _amz_skus.base_of(p.get('style')) == base]
+            pants = base[4:6] == 'PT'
+            dated = sorted((d, _amz_int(p.get('units'))) for p in lots
+                           for d in [_apo_prod_arrival(p, pants)] if d)
+            meta['incoming'] = sum(_amz_int(p.get('units')) for p in lots)
+            if dated:
+                meta['next_arrival'] = dated[0][0].strftime('%Y-%m-%d')
+                meta['next_units'] = dated[0][1]
+        except Exception:
+            pass
+        return meta
 
     def _amz_send(to, subject, html, attachments, cc=None, reply_to=None):
         """reply_to: where replies should go when they are for people (the Transcal email);
@@ -25984,13 +25999,14 @@ try:
 
     _amz_job = {'thread': None, 'last': None}
 
-    def _amz_start(dry_run):
+    def _amz_start(dry_run, preview=False):
         if _amz_job['thread'] is not None and _amz_job['thread'].is_alive():
             return False
 
         def work():
             try:
-                _amz_job['last'] = {'dry_run': dry_run, 'result': _amazon_agent.run(dry_run=dry_run),
+                _amz_job['last'] = {'dry_run': dry_run,
+                                    'result': _amazon_agent.run(dry_run=dry_run, preview=bool(preview and dry_run)),
                                     'at': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')}
             except Exception as e:
                 _amz_job['last'] = {'dry_run': dry_run, 'error': f'{type(e).__name__}: {e}'[:400]}
@@ -26025,9 +26041,22 @@ try:
             return jsonify({'error': 'not allowed'}), 403
         body = request.get_json(silent=True) or {}
         dry = body.get('dry_run', True) is not False
-        if not _amz_start(dry):
+        preview = bool(body.get('preview')) and dry          # a preview builds the email, never sends it
+        if not _amz_start(dry, preview):
             return jsonify({'ok': False, 'detail': 'a run is already going'}), 409
-        return jsonify({'ok': True, 'started': True, 'dry_run': dry}), 202
+        return jsonify({'ok': True, 'started': True, 'dry_run': dry, 'preview': preview}), 202
+
+    @app.route('/admin/amazon/cancel', methods=['POST', 'OPTIONS'])
+    def admin_amazon_cancel():
+        """Cancel the proposal that is waiting for an answer, and its unconfirmed draft at Amazon."""
+        if request.method == 'OPTIONS':
+            return '', 204
+        if not _amz_allowed():
+            return jsonify({'error': 'not allowed'}), 403
+        try:
+            return jsonify(_amazon_agent.cancel_current())
+        except Exception as e:
+            return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
 
     @app.route('/admin/amazon/settings', methods=['POST', 'OPTIONS'])
     def admin_amazon_settings():

@@ -283,7 +283,8 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
             ln['days_left'] = _days(at_amz.get(s, 0), sold.get(s, 0))
         units = sum(c.units for c in style_cartons)
         styles.append({'base': base, 'fit': fit, 'tier': tier, 'target': target, 'velocity': velocity,
-                       'at_amazon': at_amazon, 'days_left': days, 'gap': gap,
+                       'at_amazon': at_amazon, 'days_left': days, 'gap': gap, 'cap': cap,
+                       'free_cartons': free_total // K.CARTON_UNITS,
                        'prepack_cartons': k, 'single_cartons': len(style_cartons) - k,
                        'cartons': len(style_cartons), 'units': units, 'lines': lines, 'notes': notes,
                        'why': why_text(velocity, at_amazon, days, tier, target)})

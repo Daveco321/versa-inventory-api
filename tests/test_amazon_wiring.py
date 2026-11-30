@@ -16,7 +16,7 @@ BOX = 'agent-box@example.test'
 
 class FakeAgent:
     def __init__(self):
-        self.runs, self.updates = [], []
+        self.runs, self.updates, self.previews, self.cancels = [], [], [], 0
 
     def settings(self):
         return {'approvers': [APPROVER]}
@@ -24,9 +24,14 @@ class FakeAgent:
     def status(self):
         return {'connected_to_amazon': False, 'ready': False, 'missing_settings': ['transcal_to']}
 
-    def run(self, now=None, dry_run=False):
+    def run(self, now=None, dry_run=False, preview=False):
         self.runs.append(dry_run)
+        self.previews.append(preview)
         return {'status': 'dry_run' if dry_run else 'proposed'}
+
+    def cancel_current(self, now=None):
+        self.cancels += 1
+        return {'status': 'cancelled', 'ref': 'A0101a'}
 
     def update_settings(self, changes):
         self.updates.append(changes)
@@ -53,7 +58,7 @@ class RouteTests(unittest.TestCase):
 
     def test_registered(self):
         rules = {r.rule for r in self.a.app.url_map.iter_rules()}
-        for path in ('/admin/amazon/status', '/admin/amazon/run', '/admin/amazon/settings'):
+        for path in ('/admin/amazon/status', '/admin/amazon/run', '/admin/amazon/settings', '/admin/amazon/cancel'):
             self.assertIn(path, rules)
         self.assertIn('/admin/amazon/status', self.a._AUTHZ_MACHINE_EXTRA)
 
@@ -87,6 +92,30 @@ class RouteTests(unittest.TestCase):
                 break
             time.sleep(0.02)
         self.assertEqual([True, False], self.agent.runs)
+
+    def test_a_preview_is_always_a_dry_run(self):
+        for body, want in (({'preview': True}, (True, True)), ({'dry_run': False, 'preview': True}, (False, False))):
+            r = self.client.post('/admin/amazon/run', json=body)
+            self.assertEqual(202, r.status_code)
+            for _ in range(100):
+                if not self.a._amz_job['thread'].is_alive():
+                    break
+                time.sleep(0.02)
+            self.assertEqual(want, (self.agent.runs[-1], self.agent.previews[-1]))   # never a preview of a real run
+
+    def test_cancel_takes_the_same_gate(self):
+        self.assertEqual('cancelled', self.client.post('/admin/amazon/cancel', json={}).get_json()['status'])
+        self.ident = {'tier': 'staff', 'email': 'colleague@example.test'}
+        self.assertEqual(403, self.client.post('/admin/amazon/cancel', json={}).status_code)
+        self.assertEqual(1, self.agent.cancels)
+        a = self.a
+        saved = a.AUTH_MODE
+        try:
+            a.AUTH_MODE = 'on'
+            self.ident = {'tier': 'machine'}
+            self.assertEqual(200, self.client.post('/admin/amazon/cancel', json={}).status_code)
+        finally:
+            a.AUTH_MODE = saved
 
     def test_settings(self):
         r = self.client.post('/admin/amazon/settings', json={'transcal_to': ['tickets@warehouse.example.test']})
