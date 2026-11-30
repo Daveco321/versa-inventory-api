@@ -24,8 +24,12 @@ How a style is judged (David's team model, the Sep 2026 Q4 replens):
     skipped      240+ days of cover at Amazon, or less than one carton short of the target
     size targets the target split 70% by each size's own sales, 30% by the prepack ratio
     cartons      prepack cartons first, enough for the neediest size (sending extra of the
-                 other sizes is fine), then single-size cartons for sizes still short.
-                 Never more than Transcal has free. Every carton is 36 pieces.
+                 other sizes is fine), then single-size cartons for sizes still short,
+                 neediest size first. Never more than Transcal has free. Every carton is
+                 36 pieces, and a prepack always carries the platform's prepack ratio.
+    cap          a style never gets more cartons than it takes to reach its target
+                 (ceil(gap / 36)). Without it, a fast size that has only 4 pieces in each
+                 prepack pulled in years of stock of every other size (David, Nov 30 2026).
     never sent   -V partial cartons, store accounts' stock (non-AM), AMNASU201WH1/WH2/WH3,
                  sizes without an active Amazon listing
 """
@@ -45,7 +49,13 @@ DEFAULTS = {
     'cover_skip_days': 240,
     'velocity_weight': 0.7,
     'excluded_bases': ('AMNASU201WH1', 'AMNASU201WH2', 'AMNASU201WH3'),
+    'cap_at_target': True,
 }
+
+def _ceil(x):
+    """Whole cartons for x, without float dust: 443.99999/4 must not become 112 cartons."""
+    return int(math.ceil(round(x, 6)))
+
 
 _WORD_SIZE = {'SMALL': 'S', 'MEDIUM': 'M', 'LARGE': 'L', 'X-LARGE': 'XL', 'XLARGE': 'XL',
               'XX-LARGE': 'XXL', 'XXLARGE': 'XXL', 'XXX-LARGE': 'XXXL'}
@@ -188,6 +198,7 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
         if gap < K.CARTON_UNITS:
             skipped.append({'base': base, 'reason': f'Amazon has {at_amazon} of the {target} target'})
             continue
+        cap = _ceil(gap / float(K.CARTON_UNITS)) if cfg.get('cap_at_target', True) else None
 
         ratio = prepack_for(base)
         ratio = dict(ratio) if ratio else None
@@ -210,8 +221,11 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
             if missing:
                 notes.append('prepack not sent: no active Amazon listing for size ' + ', '.join(missing))
             else:
-                wants = [math.ceil(need[s] / ratio[s]) for s in ratio if need.get(s, 0) > 0 and ratio[s] > 0]
+                wants = [_ceil(need[s] / ratio[s]) for s in ratio if need.get(s, 0) > 0 and ratio[s] > 0]
                 k = min(pool_cartons, max(wants) if wants else 0)
+                if cap is not None and k > cap:
+                    k = cap
+                    notes.append(f'held to {cap} cartons so Amazon reaches about its {target:,} target')
         elif pool_cartons and not ratio:
             notes.append('prepack not sent: no prepack rule matches this style')
         sent = {s: k * ratio.get(s, 0) for s in all_sizes} if (k and ratio) else {s: 0 for s in all_sizes}
@@ -224,8 +238,11 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
                 lines.append({'warehouse_sku': base, 'amazon_sku': target_size[s].sku, 'size': s,
                               'kind': 'prepack', 'units': k * ratio[s], 'cartons': k})
 
-        # 2) single-size cartons for sizes still short
-        for s in sorted(all_sizes, key=K.size_rank):
+        # 2) single-size cartons for sizes still short, the neediest first (it matters once the cap bites)
+        room = None if cap is None else cap - k
+        for s in sorted(all_sizes, key=lambda z: (-(need.get(z, 0) - sent.get(z, 0)), K.size_rank(z))):
+            if room is not None and room <= 0:
+                break
             short = need.get(s, 0) - sent.get(s, 0)
             if short <= 0:
                 continue
@@ -237,7 +254,9 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
             if listing is None:
                 notes.append(f'size {s} not sent: no active Amazon listing')
                 continue
-            want = min(int(math.ceil(short / K.CARTON_UNITS)), available)
+            want = min(_ceil(short / K.CARTON_UNITS), available)
+            if room is not None:
+                want = min(want, room)
             for row in rows:
                 if want <= 0:
                     break
@@ -246,6 +265,8 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
                     continue
                 row[1] -= n * K.CARTON_UNITS
                 want -= n
+                if room is not None:
+                    room -= n
                 sent[s] = sent.get(s, 0) + n * K.CARTON_UNITS
                 style_cartons += [Carton(row[0], {listing.sku: K.CARTON_UNITS}) for _ in range(n)]
                 lines.append({'warehouse_sku': row[0], 'amazon_sku': listing.sku, 'size': s,
@@ -254,6 +275,7 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
         if not style_cartons:
             skipped.append({'base': base, 'reason': '; '.join(notes) or 'the sizes Amazon needs are not free at Transcal'})
             continue
+        lines.sort(key=lambda ln: (ln['kind'] != 'prepack', K.size_rank(ln['size'])))
         for ln in lines:
             s = ln['size']
             ln['at_amazon'] = at_amz.get(s, 0)

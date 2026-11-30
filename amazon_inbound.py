@@ -13,11 +13,14 @@ charged or sent until he replies YES.
         confirmPlacementOption -> confirmTransportationOptions -> FBA shipment ids -> box labels.
     cancel_draft(client, inbound_plan_id)
     ticket_shipments(draft, confirmed=None) -> [amazon_pick_ticket.Shipment] for the Transcal ticket
+    packing_list_csv(confirmed_shipment) -> CSV bytes (which SKUs go in which labelled box) or None
 
 Every Amazon step is asynchronous (an operationId to poll). A failed step raises InboundError
 naming the step and Amazon's own problem text, so the email can say exactly what went wrong.
 Written to Amazon's v2024-03-20 reference; the first live drafts are checked by hand.
 """
+import csv
+import io
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -398,6 +401,7 @@ def confirm_draft(client, draft, page_type=DEFAULT_PAGE_TYPE):
         boxes = _paged(client, f"{API}/inboundPlans/{plan_id}/shipments/{s['shipment_id']}/boxes",
                        'listShipmentBoxes', 'boxes', 1000)
         n_boxes = sum(int(b.get('quantity') or 1) for b in boxes) or len(s['cartons'])
+        box_list = _box_list(boxes)
         labels = client.call('GET', LABELS_V0.format(conf), 'getLabels', params={
             'PageType': page_type, 'LabelType': 'UNIQUE', 'NumberOfPackages': n_boxes})
         url = ((labels.get('payload') or {}).get('DownloadURL'))
@@ -405,9 +409,79 @@ def confirm_draft(client, draft, page_type=DEFAULT_PAGE_TYPE):
             raise InboundError('box labels', f'Amazon returned no label file for {conf}')
         pdf = client.download_document({'url': url})        # the link lives 15 seconds: fetch at once
         out.append({'shipment_id': s['shipment_id'], 'confirmation_id': conf, 'fc': fc,
-                    'address': addr, 'address_source': source, 'boxes': n_boxes, 'labels_pdf': pdf})
+                    'address': addr, 'address_source': source, 'boxes': n_boxes, 'labels_pdf': pdf,
+                    'box_list': box_list})
         sleep(0.5)
     return {'shipments': out, 'warnings': warnings}
+
+
+def _box_list(boxes):
+    """Amazon's boxes for one shipment (listShipmentBoxes), JSON-safe, in box-ID order: the order
+    of the label pages. Each: {'box_id', 'quantity', 'items': [{'msku','asin','fnsku','quantity'}],
+    'length', 'width', 'height', 'weight'}."""
+    out = []
+    for b in boxes or []:
+        dims = b.get('dimensions') or {}
+        out.append({'box_id': str(b.get('boxId') or ''), 'quantity': int(b.get('quantity') or 1),
+                    'items': [{'msku': str(i.get('msku') or ''), 'asin': str(i.get('asin') or ''),
+                               'fnsku': str(i.get('fnsku') or ''), 'quantity': int(i.get('quantity') or 0)}
+                              for i in (b.get('items') or [])],
+                    'length': dims.get('length'), 'width': dims.get('width'), 'height': dims.get('height'),
+                    'weight': (b.get('weight') or {}).get('value')})
+    out.sort(key=lambda b: b['box_id'])
+    return out
+
+
+def _num(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return ''
+    return str(int(f)) if f == int(f) else f'{f:g}'
+
+
+def packing_list_csv(shipment):
+    """The packing list Transcal gets with every Amazon shipment (the same layout as the CSV that
+    Send to Amazon gives): which Amazon SKUs go in which box, under the box IDs printed on the
+    labels. Built only from Amazon's own box list, never guessed: a wrong guess would put labels
+    on the wrong boxes. Returns CSV bytes, or None when Amazon did not return box IDs and contents."""
+    boxes = shipment.get('box_list') or []
+    if not boxes or any(not b.get('box_id') or not b.get('items') for b in boxes):
+        return None
+    cols = []
+    for b in boxes:
+        q = max(1, int(b.get('quantity') or 1))
+        cols.append((b['box_id'] if q == 1 else f"{b['box_id']} x{q}", b, q))
+    skus = {}
+    for _name, b, _q in cols:
+        for it in b['items']:
+            row = skus.setdefault(it['msku'], {'asin': it.get('asin', ''), 'fnsku': it.get('fnsku', ''), 'per_box': {}})
+            row['per_box'][_name] = row['per_box'].get(_name, 0) + int(it['quantity'])
+    n_boxes = sum(q for _n, _b, q in cols)
+    total = sum(q * sum(int(i['quantity']) for i in b['items']) for _n, b, q in cols)
+    a = shipment.get('address') or {}
+    ship_to = ', '.join(x for x in (str(a.get('city') or '').upper(), str(a.get('state') or '').upper()) if x)
+    buf = io.StringIO()
+    w = csv.writer(buf, quoting=csv.QUOTE_ALL, lineterminator='\n')
+    w.writerow(['Shipment ID', shipment.get('confirmation_id', '')])
+    w.writerow(['Ship to', f"{shipment.get('fc', '')} {ship_to}".strip()])
+    w.writerow(['Boxes', n_boxes])
+    w.writerow(['SKUs', len(skus)])
+    w.writerow(['Units', total])
+    w.writerow([])
+    w.writerow([f'Individual units ({n_boxes} boxes)'])
+    w.writerow(['SKU', 'ASIN', 'FNSKU', 'Total units'] + [f'Box {i + 1} units' for i in range(len(cols))])
+    for msku in sorted(skus):
+        r = skus[msku]
+        per = [r['per_box'].get(name, '') for name, _b, _q in cols]
+        tot = sum(r['per_box'].get(name, 0) * q for name, _b, q in cols)
+        w.writerow([msku, r['asin'], r['fnsku'], tot] + per)
+    w.writerow([])
+    w.writerow(['', '', '', 'Box ID'] + [name for name, _b, _q in cols])
+    for label, key in (('Box weight (lb):', 'weight'), ('Box length (inch):', 'length'),
+                       ('Box width (inch):', 'width'), ('Box height (inch):', 'height')):
+        w.writerow(['', '', '', label] + [_num(b.get(key)) for _n, b, _q in cols])
+    return buf.getvalue().encode('utf-8')
 
 
 def cancel_draft(client, inbound_plan_id):

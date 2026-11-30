@@ -250,6 +250,11 @@ class MailboxTests(unittest.TestCase):
             self.assertEqual(f'Versa Amazon <{BOX}>', sent['from'])
             self.assertEqual(BOX, sent['reply_to'])                    # a YES comes back to the Amazon box
             sent.clear()
+            EA._send_reply('d@example.test', 'S', '<p>x</p>', [],
+                           {'always_cc': [], 'reply_to': ['p1@example.test', 'p2@example.test']}, cc=[],
+                           sender=f'Versa Amazon <{BOX}>')
+            self.assertEqual(['p1@example.test', 'p2@example.test'], sent['reply_to'])   # the warehouse's answers reach people
+            sent.clear()
             EA._send_reply('c@example.test', 'S', '<p>x</p>', [], {'always_cc': [], 'reply_to': BOX}, cc=[])
             self.assertEqual('inventory-box@example.test', sent['reply_to'])   # the inventory mailbox is unchanged
         finally:

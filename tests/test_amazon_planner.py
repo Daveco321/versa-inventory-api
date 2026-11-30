@@ -47,6 +47,26 @@ class PlanTests(unittest.TestCase):
                                                  m_line['sold30'], m_line['days_left']))
         self.assertIn('Sold 320 in the last 30 days', st['why'])
 
+    def test_a_style_stops_at_its_target(self):
+        # one fast size with only 4 pieces in each prepack used to pull in years of every other size
+        sold = {'S': 2, 'M': 2, 'MT': 2, 'L': 50, 'LT': 2, 'XL': 2}                  # 60 sold: MODERATE, 720
+        lst = [P.Listing(f'{BASE}-{s}-FBA', f'B0ZZ{s}', 'B0ZZPARENT', 0 if s == 'L' else 60, 0, q) for s, q in sold.items()]
+        stock = [P.StockRow(BASE, 4320, 0)]                                          # 120 prepack cartons free
+        st = plan(lst, stock)['styles'][0]
+        self.assertEqual((720, 300), (st['target'], st['at_amazon']))
+        self.assertEqual((12, 12, 432), (st['cartons'], st['prepack_cartons'], st['units']))   # ceil(420 / 36)
+        self.assertTrue(any('held to 12 cartons' in n for n in st['notes']))
+        self.assertEqual(111, plan(lst, stock, cap_at_target=False)['styles'][0]['cartons'])   # the old rule
+
+    def test_inside_the_cap_single_sizes_go_to_the_neediest_size(self):
+        sold = {'S': 2, 'M': 2, 'MT': 2, 'L': 50, 'LT': 2, 'XL': 2}
+        lst = [P.Listing(f'{BASE}-{s}-FBA', f'B0ZZ{s}', 'B0ZZPARENT', 0 if s == 'L' else 60, 0, q) for s, q in sold.items()]
+        stock = [P.StockRow(BASE, 180, 0), P.StockRow(f'{BASE}-1616.53233', 720, 0)]  # 5 prepacks, 20 single L
+        st = plan(lst, stock)['styles'][0]
+        self.assertEqual((12, 5, 7), (st['cartons'], st['prepack_cartons'], st['single_cartons']))
+        self.assertEqual({'L'}, {ln['size'] for ln in st['lines'] if ln['kind'] == 'single'})
+        self.assertEqual('prepack', st['lines'][0]['kind'])                             # prepack lines first
+
     def test_units_promised_to_other_customers_stay(self):
         stock = [P.StockRow(BASE, 360, 340)]                   # 20 free: not one whole carton
         res = plan(listings(), stock)

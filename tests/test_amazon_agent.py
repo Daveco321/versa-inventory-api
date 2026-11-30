@@ -6,6 +6,7 @@ import os
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -16,10 +17,18 @@ import amazon_inbound as I  # noqa: E402
 import amazon_planner as P  # noqa: E402
 
 DAVID = 'owner@example.test'
+ASSISTANT = 'helper@example.test'
 STRANGER = 'someone@example.test'
 TRANSCAL = 'tickets@warehouse.example.test'
 SLIM = {'S': 4, 'M': 8, 'MT': 4, 'L': 4, 'LT': 8, 'XL': 8}
 NOW = datetime(2026, 11, 23, 13, 0, tzinfo=timezone.utc)
+LATER = NOW + timedelta(hours=1)          # when David answers; the tests never read the real clock
+
+
+def fixed_clock(case):
+    p = mock.patch.object(A, '_now', lambda now=None: now or LATER)
+    p.start()
+    case.addCleanup(p.stop)
 
 
 def snapshot():
@@ -37,9 +46,10 @@ class FakeInbound:
     ready_window_start = staticmethod(I.ready_window_start)
     ticket_shipments = staticmethod(I.ticket_shipments)
 
-    def __init__(self, fail_create=False):
+    def __init__(self, fail_create=False, box_list=True):
         self.created, self.cancelled, self.confirmed = [], [], []
         self.fail_create = fail_create
+        self.box_list = box_list
 
     def create_draft(self, client, name, source, cartons, box_spec, ready):
         if self.fail_create:
@@ -55,23 +65,28 @@ class FakeInbound:
 
     def confirm_draft(self, client, draft):
         self.confirmed.append(draft['inbound_plan_id'])
+        cartons = draft['shipments'][0]['cartons']
+        boxes = [{'box_id': f'FBATESTZZZZU{i + 1:06d}', 'quantity': 1, 'length': 24, 'width': 18, 'height': 9, 'weight': 22,
+                  'items': [{'msku': m, 'asin': 'B0ZZ', 'fnsku': 'B0ZZ', 'quantity': q} for m, q in contents.items()]}
+                 for i, (_wh, contents) in enumerate(cartons)] if self.box_list else []
         return {'shipments': [{'shipment_id': draft['shipments'][0]['shipment_id'], 'confirmation_id': 'FBATESTZZZZ',
                                'fc': 'SWF2', 'address': draft['shipments'][0]['address'], 'address_source': 'label-verified',
-                               'boxes': len(draft['shipments'][0]['cartons']), 'labels_pdf': b'%PDF fake'}], 'warnings': []}
+                               'boxes': len(cartons), 'labels_pdf': b'%PDF fake', 'box_list': boxes}], 'warnings': []}
 
     def cancel_draft(self, client, plan_id):
         self.cancelled.append(plan_id)
 
 
 class Harness:
-    def __init__(self, connected=True, configured=True, fail_create=False):
+    def __init__(self, connected=True, configured=True, fail_create=False, box_list=True, stock=None):
         self.store = {}
         self.sent = []
-        self.inbound = FakeInbound(fail_create)
+        self.inbound = FakeInbound(fail_create, box_list)
+        rows = stock or [P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU902SLS', 360, 0)]
         self.agent = A.Agent({
             'client': (lambda: object()) if connected else (lambda: None),
             'store_get': lambda n: self.store.get(n), 'store_put': self.store.__setitem__,
-            'stock_rows': lambda: [P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU902SLS', 360, 0)],
+            'stock_rows': lambda: list(rows),
             'prepack_resolver': lambda: (lambda base: SLIM),
             'meta_for': lambda base: {'brand': 'Testbrand'},
             'send_email': self._send, 'pull': lambda client: snapshot(), 'inbound': self.inbound})
@@ -79,9 +94,9 @@ class Harness:
             self.agent.update_settings({'david': DAVID, 'approvers': [DAVID.upper()], 'transcal_to': [TRANSCAL],
                                         'source_address': {'name': 'Test Warehouse'}})
 
-    def _send(self, to, subject, html, attachments, cc=None):
+    def _send(self, to, subject, html, attachments, cc=None, reply_to=None):
         self.sent.append({'to': to, 'subject': subject, 'html': html, 'files': [a['filename'] for a in attachments],
-                          'attachments': attachments, 'cc': cc})
+                          'attachments': attachments, 'cc': cc, 'reply_to': reply_to})
         return True, 'ok'
 
     def ref(self):
@@ -139,6 +154,7 @@ class RunTests(unittest.TestCase):
 class ReplyTests(unittest.TestCase):
 
     def setUp(self):
+        fixed_clock(self)
         self.h = Harness()
         self.h.agent.run(NOW)
         self.subject = 'Re: ' + self.h.sent[0]['subject']
@@ -151,8 +167,18 @@ class ReplyTests(unittest.TestCase):
         to_transcal, to_david = self.h.sent
         self.assertEqual([TRANSCAL], to_transcal['to'])
         self.assertTrue(to_transcal['subject'].startswith('Original Brands - Amazon Shipment'))
-        self.assertEqual(['Transcal Pick Ticket 11.23 - Amazon (1 FBA).xlsx', 'FBATESTZZZZ box labels.pdf'], to_transcal['files'])
+        self.assertEqual(['Transcal Pick Ticket 11.23 - Amazon (1 FBA).xlsx', 'FBATESTZZZZ box labels.pdf', 'FBATESTZZZZ.csv'],
+                         to_transcal['files'])
+        # the office's own wording; every carton is a prepack, so it says so
+        for line in ('Hi Transcal,', 'Please prep the cartons to include both FBA and shipping labels.',
+                     'No individual unit preparation is required!', 'Please note this shipment is only prepacked units.'):
+            self.assertIn(line, to_transcal['html'])
+        self.assertEqual([DAVID], to_transcal['reply_to'])              # Transcal's answers reach a person
+        packing = base64.b64decode(to_transcal['attachments'][2]['content']).decode('utf-8')
+        self.assertIn('"Shipment ID","FBATESTZZZZ"', packing)
+        self.assertIn('FBATESTZZZZU000001', packing)
         self.assertIn('FBATESTZZZZ (SWF2)', to_david['html'])
+        self.assertNotIn('box list', to_david['html'])
         self.assertEqual('sent', self.h.store['state']['proposals']['A1123a']['status'])
         again = self.h.agent.handle_reply(DAVID, self.subject, 'yes')
         self.assertEqual('not_waiting', again['status'])                 # a second YES does nothing
@@ -200,6 +226,50 @@ class ReplyTests(unittest.TestCase):
         self.assertTrue(st['ready'])
         self.assertEqual('awaiting_ok', st['current']['status'])
         self.assertNotIn('sold', repr(st))
+
+
+class AssistantAndTranscalTests(unittest.TestCase):
+
+    def setUp(self):
+        fixed_clock(self)
+
+    def test_the_assistant_sees_everything_and_transcal_answers_reach_people(self):
+        h = Harness()
+        h.agent.update_settings({'watchers': [ASSISTANT], 'transcal_cc': ['office@example.test']})
+        h.agent.run(NOW)
+        proposal = h.sent[0]
+        self.assertEqual((DAVID, [ASSISTANT]), (proposal['to'], proposal['cc']))
+        self.assertIsNone(proposal['reply_to'])                         # David's YES comes back to the agent
+        h.sent.clear()
+        out = h.agent.handle_reply(DAVID, 'Re: ' + proposal['subject'], 'YES')
+        self.assertEqual('sent', out['status'])
+        to_transcal, to_david = h.sent
+        self.assertEqual(['office@example.test'], to_transcal['cc'])
+        self.assertEqual([DAVID, ASSISTANT], to_transcal['reply_to'])
+        self.assertEqual([ASSISTANT], to_david['cc'])
+        # the assistant's own reply is not an approval (yet)
+        self.assertEqual('ignored', h.agent.handle_reply(ASSISTANT, 'Re: x', 'YES')['status'])
+
+    def test_no_box_list_from_amazon_means_no_packing_list_and_david_hears_why(self):
+        h = Harness(box_list=False)
+        h.agent.run(NOW)
+        subject = 'Re: ' + h.sent[0]['subject']
+        h.sent.clear()
+        h.agent.handle_reply(DAVID, subject, 'yes')
+        to_transcal, to_david = h.sent
+        self.assertFalse(any(f.endswith('.csv') for f in to_transcal['files']))
+        self.assertIn('did not return the box list for FBATESTZZZZ', to_david['html'])
+
+    def test_a_shipment_with_single_sizes_does_not_say_prepacks_only(self):
+        h = Harness(stock=[P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU901SLS-1515.53233', 144, 0),
+                           P.StockRow('AMZZSU902SLS', 360, 0)])
+        h.agent.run(NOW)
+        self.assertTrue(any('-' in w for w in h.inbound.created[0]))     # a single-size carton is on it
+        subject = 'Re: ' + h.sent[0]['subject']
+        h.sent.clear()
+        h.agent.handle_reply(DAVID, subject, 'yes')
+        self.assertNotIn('only prepacked units', h.sent[0]['html'])
+        self.assertIn('No individual unit preparation is required!', h.sent[0]['html'])
 
 
 if __name__ == '__main__':

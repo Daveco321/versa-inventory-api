@@ -28,6 +28,10 @@ deps (a dict, so the server and the tests wire different things):
     pull(client)         optional, default amazon_sync.pull
     inbound              optional, default the amazon_inbound module (tests pass a fake)
 
+Every email to David is copied to the watchers (his Amazon assistant). The Transcal email uses the
+office's own wording, carries the pick ticket, the box labels and Amazon's packing lists, and
+Transcal's replies go to David and the watchers, never to the agent's mailbox (Nov 30 2026).
+
 No email address, account id or Amazon number is written in this file: settings and state live
 encrypted, and this repository is public.
 """
@@ -51,8 +55,10 @@ LOG_MAX = 300
 DEFAULT_SETTINGS = {
     'david': '',                 # who gets every proposal
     'approvers': [],             # whose reply can ship (lower case)
+    'watchers': [],              # copied on every email the agent sends an approver (David's assistant)
     'transcal_to': [],           # Transcal's pick-ticket inbox
     'transcal_cc': [],           # copied on the Transcal email
+    'transcal_reply_to': [],     # where Transcal's replies go (people, never the agent's own mailbox)
     'source_address': None,      # Amazon AddressInput for Transcal (name, addressLine1, city, ..., phoneNumber)
     'box_spec': {'length': 24, 'width': 18, 'height': 9, 'weight_lb': 25},
     'box_spec_confirmed': False, # until Transcal's real carton is known, the email says what was used
@@ -222,8 +228,8 @@ class Agent:
             subject = f"Amazon shipment could not be set up ({now.month}/{now.day})"
             text = (f"The agent planned {plan['totals']['cartons']} cartons for Amazon, but Amazon would not set up "
                     f"the shipment: {e}. The SKU list is attached. Nothing was sent. It will try again on the next run.")
-            self._email(s['david'], subject, f'<p>{_esc(text)}</p>',
-                        [_attach(M.sku_list_filename(now), M.sku_list_xlsx(plan, self.d['meta_for']))])
+            self._notify(s, s['david'], subject, f'<p>{_esc(text)}</p>',
+                         [_attach(M.sku_list_filename(now), M.sku_list_xlsx(plan, self.d['meta_for']))])
             self._log(st, now, 'draft_failed', str(e))
             self._save(st)
             return {'status': 'draft_failed', 'detail': str(e)[:300], 'ref': ref}
@@ -247,7 +253,7 @@ class Agent:
         subject, html, _text = M.proposal_email(plan, now, fcs=fcs, ref=ref, extra=extra)
         files = [_attach(M.sku_list_filename(now), M.sku_list_xlsx(plan, self.d['meta_for'])),
                  _attach(T.ticket_filename(now, f'Amazon draft {ref}'), ticket)]
-        ok, detail = self._email(s['david'], subject, html, files)
+        ok, detail = self._notify(s, s['david'], subject, html, files)
         prop['email'] = {'ok': ok, 'detail': str(detail)[:200]}
         if not ok:                                  # David never saw it: do not leave a draft waiting on him
             self._cancel_quietly(client, prop, st, now, 'failed', f'email to David failed: {detail}')
@@ -257,10 +263,19 @@ class Agent:
         self._save(st)
         return {'status': 'proposed', 'ref': ref, 'totals': plan['totals'], 'email': ok}
 
-    def _email(self, to, subject, html, attachments=None, cc=None):
+    def _email(self, to, subject, html, attachments=None, cc=None, reply_to=None):
         if not to:
             return False, 'no recipient set'
+        if reply_to:
+            return self.d['send_email'](to, subject, html, attachments or [], cc=cc, reply_to=reply_to)
         return self.d['send_email'](to, subject, html, attachments or [], cc=cc)
+
+    def _notify(self, s, to, subject, html, attachments=None):
+        """An email to David (or another approver), with the watchers copied so his assistant
+        sees every proposal and every answer. Replies still come back to the agent's mailbox."""
+        me = str(to or '').strip().lower()
+        cc = [w for w in (s.get('watchers') or []) if str(w).strip() and str(w).strip().lower() != me]
+        return self._email(to, subject, html, attachments, cc=cc or None)
 
     def _cancel_quietly(self, client, prop, st, now, status, why):
         try:
@@ -289,12 +304,12 @@ class Agent:
             prop = st['proposals'].get(ref) if ref else None
             reply = _new_text(text)
             if not prop:
-                self._email(who, f'Re: {subject}', '<p>There is no Amazon shipment waiting for an answer right now.</p>')
+                self._notify(s, who, f'Re: {subject}', '<p>There is no Amazon shipment waiting for an answer right now.</p>')
                 return {'status': 'no_proposal'}
             prop['replies'].append({'at': _iso(now), 'from': who, 'text': reply[:500]})
             if prop['status'] != 'awaiting_ok':
                 self._save(st)
-                self._email(who, f'Re: {subject}', f"<p>Shipment {prop['id']} is already {prop['status'].replace('_', ' ')}. "
+                self._notify(s, who, f'Re: {subject}', f"<p>Shipment {prop['id']} is already {prop['status'].replace('_', ' ')}. "
                                                     'Nothing else was done.</p>')
                 return {'status': 'not_waiting', 'ref': prop['id']}
             client = self.d['client']()
@@ -308,10 +323,10 @@ class Agent:
             if _NO.match(first):
                 self._cancel_quietly(client, prop, st, now, 'cancelled', f'{who} said no')
                 self._save(st)
-                self._email(who, f'Re: {subject}', '<p>Cancelled. Nothing was sent to Amazon or Transcal.</p>')
+                self._notify(s, who, f'Re: {subject}', '<p>Cancelled. Nothing was sent to Amazon or Transcal.</p>')
                 return {'status': 'cancelled', 'ref': prop['id']}
             self._save(st)
-            self._email(who, f'Re: {subject}', '<p>I did not catch that. Reply YES to send it as it is, NO to cancel, '
+            self._notify(s, who, f'Re: {subject}', '<p>I did not catch that. Reply YES to send it as it is, NO to cancel, '
                                                'or tell me what to change, for example "drop AMNASU207SLS" or '
                                                '"only 5 cartons of AMUSCD179RFB".</p>')
             return {'status': 'not_understood', 'ref': prop['id']}
@@ -327,24 +342,29 @@ class Agent:
             st['current'] = None
             self._log(st, now, 'confirm_failed', f"{prop['id']}: {e}")
             self._save(st)
-            self._email(s['david'], f'Re: {subject}', f'<p>Amazon would not confirm the shipment: {_esc(str(e))}</p>'
-                                                      '<p>Nothing was sent to Transcal. Please check Send to Amazon in Seller Central.</p>')
+            self._notify(s, s['david'], f'Re: {subject}', f'<p>Amazon would not confirm the shipment: {_esc(str(e))}</p>'
+                                                          '<p>Nothing was sent to Transcal. Please check Send to Amazon in Seller Central.</p>')
             return {'status': 'confirm_failed', 'detail': str(e)[:300]}
         prop['status'] = 'confirmed'
         prop['confirmed'] = {'shipments': [{k: x[k] for k in ('shipment_id', 'confirmation_id', 'fc', 'boxes', 'address_source')}
                                            for x in done['shipments']], 'at': _iso(now)}
         ticket = T.build_ticket(self.inbound.ticket_shipments(draft, done))
         units = prop['totals']['units']
-        cartons = prop['totals']['cartons']
         ids = ', '.join(f"{x['confirmation_id']} ({x['fc']})" for x in done['shipments'])
         files = [_attach(T.ticket_filename(now, f"Amazon ({len(done['shipments'])} FBA)"), ticket)]
         files += [_attach(f"{x['confirmation_id']} box labels.pdf", x['labels_pdf']) for x in done['shipments']]
-        body = (f'<p>Please pick and ship the attached Amazon order: {cartons} cartons, {units:,} pieces, '
-                f"in {len(done['shipments'])} shipments: {_esc(ids)}.</p>"
-                '<p>The pick ticket and the Amazon box labels are attached, one label per carton. '
-                'Ship by UPS on the Amazon labels.</p><p>Thank you,<br>Versa</p>')
-        ok, detail = self._email(s['transcal_to'], f'Original Brands - Amazon Shipment {units} pieces', body, files,
-                                 cc=s.get('transcal_cc') or None)
+        packing_list = getattr(self.inbound, 'packing_list_csv', _inbound_module.packing_list_csv)
+        no_list = []
+        for x in done['shipments']:
+            data = packing_list(x)
+            if data:
+                files.append(_attach(f"{x['confirmation_id']}.csv", data))
+            else:
+                no_list.append(x['confirmation_id'])
+        prepacks_only = all(not K.split_sku(wh).size for x in draft['shipments'] for wh, _c in x['cartons'])
+        reply_to = [a for a in (s.get('transcal_reply_to') or [s['david']] + list(s.get('watchers') or [])) if a]
+        ok, detail = self._email(s['transcal_to'], f'Original Brands - Amazon Shipment {units} pieces',
+                                 _transcal_body(prepacks_only), files, cc=s.get('transcal_cc') or None, reply_to=reply_to)
         prop['status'] = 'sent' if ok else 'confirmed'
         st['current'] = None
         self._log(st, now, 'sent_to_transcal' if ok else 'transcal_email_failed', f"{prop['id']}: {ids} {detail}")
@@ -352,7 +372,10 @@ class Agent:
         note = ('<p>Done. Amazon confirmed the shipment and Transcal has the pick ticket and box labels.</p>' if ok else
                 f'<p>Amazon confirmed the shipment, but the email to Transcal failed ({_esc(str(detail))}). '
                 'The ticket and labels are attached so you can forward them.</p>')
-        self._email(s['david'], f'Re: {subject}', note + f'<p>FBA shipments: {_esc(ids)}.</p>', files if not ok else files[:1])
+        if no_list:
+            note += (f"<p>Amazon did not return the box list for {_esc(', '.join(no_list))}, so no packing list went with "
+                     'it. It can be downloaded from Send to Amazon in Seller Central.</p>')
+        self._notify(s, s['david'], f'Re: {subject}', note + f'<p>FBA shipments: {_esc(ids)}.</p>', files if not ok else files[:1])
         return {'status': prop['status'], 'ref': prop['id'], 'shipments': ids}
 
     def _change(self, client, st, s, prop, drops, caps, now, subject):
@@ -370,14 +393,14 @@ class Agent:
         unknown = sorted((drops | set(caps)) - bases)
         if unknown:
             self._save(st)
-            self._email(s['david'], f'Re: {subject}', f"<p>{_esc(', '.join(unknown))} is not on this shipment. "
-                                                      'Nothing was changed.</p>')
+            self._notify(s, s['david'], f'Re: {subject}', f"<p>{_esc(', '.join(unknown))} is not on this shipment. "
+                                                          'Nothing was changed.</p>')
             return {'status': 'not_on_shipment', 'unknown': unknown}
         new_plan = _trim(plan, drops, caps)
         self._cancel_quietly(client, prop, st, now, 'replaced', 'David asked for changes')
         if not new_plan['cartons']:
             self._save(st)
-            self._email(s['david'], f'Re: {subject}', '<p>That leaves nothing to ship, so the shipment is cancelled.</p>')
+            self._notify(s, s['david'], f'Re: {subject}', '<p>That leaves nothing to ship, so the shipment is cancelled.</p>')
             return {'status': 'cancelled', 'ref': prop['id']}
         changes = [f'dropped {b}' for b in sorted(drops)] + [f'{b} cut to {n} cartons' for b, n in sorted(caps.items())]
         return self._propose(client, st, s, new_plan, now, note='Updated as you asked: ' + ', '.join(changes) + '.',
@@ -392,6 +415,18 @@ def _esc(text):
 
 def _attach(filename, data):
     return {'filename': filename, 'content': base64.b64encode(data).decode('ascii')}
+
+
+def _transcal_body(prepacks_only):
+    """The Transcal email in the words Transcal already gets from the office (the Nov 17 2026
+    shipment email), so nothing about it looks new to them."""
+    lines = ['Hi Transcal,', 'Please see the attached new shipment for Amazon.',
+             'Please prep the cartons to include both FBA and shipping labels.',
+             'No individual unit preparation is required!']
+    if prepacks_only:
+        lines.append('Please note this shipment is only prepacked units.')
+    lines.append('Let us know if you need us to schedule a wally pickup once this is ready.')
+    return ''.join(f'<p>{_esc(x)}</p>' for x in lines) + '<p>Thanks,<br>Versa Amazon team</p>'
 
 
 def _compact(plan):

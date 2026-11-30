@@ -25902,11 +25902,13 @@ try:
         return {'brand': (rows[0].get('brand_full') or ab) if rows else '', 'color': color,
                 'fit': fit, 'fabrication': fab}
 
-    def _amz_send(to, subject, html, attachments, cc=None):
+    def _amz_send(to, subject, html, attachments, cc=None, reply_to=None):
+        """reply_to: where replies should go when they are for people (the Transcal email);
+        by default a reply comes back to the Amazon mailbox, which is how David's YES arrives."""
         from email_agent import _send_reply
         if not AMAZON_AGENT_FROM:
             return False, 'AMAZON_AGENT_FROM not set on the server'
-        return _send_reply(to, subject, html, attachments, {'always_cc': [], 'reply_to': AMAZON_MAILBOX},
+        return _send_reply(to, subject, html, attachments, {'always_cc': [], 'reply_to': reply_to or AMAZON_MAILBOX},
                            cc=list(cc or []), sender=AMAZON_AGENT_FROM)
 
     _amazon_agent = _amz.Agent({'client': _amz_client, 'store_get': _amz_get, 'store_put': _amz_put,

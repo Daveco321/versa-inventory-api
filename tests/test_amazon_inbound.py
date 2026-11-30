@@ -1,6 +1,8 @@
 """amazon_inbound.py: the unconfirmed Amazon draft (plan, box contents, cheapest placement, UPS
 quotes) and the confirm step after David's YES, against a fake Amazon that follows the
 v2024-03-20 shapes. Synthetic SKUs, ids and addresses only."""
+import csv
+import io
 import os
 import sys
 import unittest
@@ -190,6 +192,34 @@ class ConfirmTests(unittest.TestCase):
         final = I.ticket_shipments(d, done)
         self.assertEqual(['FBATESTAAAA', 'FBATESTBBBB'], [s.shipment_id for s in final])
         self.assertEqual(144, final[0].expected_units)          # 2 prepack + 2 single-size cartons
+        # this fake's boxes carry no box IDs or contents, so no packing list is guessed
+        self.assertIsNone(I.packing_list_csv(got['SWF2']))
+
+
+class PackingListTests(unittest.TestCase):
+
+    def test_packing_list_follows_amazons_boxes_in_label_order(self):
+        dims = {'length': 24, 'width': 18, 'height': 9, 'unitOfMeasurement': 'IN'}
+        boxes = I._box_list([
+            {'boxId': 'FBATESTAAAAU000002', 'quantity': 1, 'dimensions': dims, 'weight': {'unit': 'LB', 'value': 22},
+             'items': [{'msku': 'AMZZSU903SLS - M', 'asin': 'B0ZZ3M', 'fnsku': 'B0ZZ3M', 'quantity': 36}]},
+            {'boxId': 'FBATESTAAAAU000001', 'quantity': 1, 'dimensions': dims, 'weight': {'unit': 'LB', 'value': 22.5},
+             'items': [{'msku': m, 'asin': 'B0ZZ1', 'fnsku': 'B0ZZ1', 'quantity': q} for m, q in PREPACK.items()]}])
+        self.assertEqual(['FBATESTAAAAU000001', 'FBATESTAAAAU000002'], [b['box_id'] for b in boxes])   # label order
+        ship = {'confirmation_id': 'FBATESTAAAA', 'fc': 'SWF2', 'address': {'city': 'Yonkers', 'state': 'NY'},
+                'box_list': boxes}
+        rows = list(csv.reader(io.StringIO(I.packing_list_csv(ship).decode('utf-8'))))
+        self.assertEqual(['Shipment ID', 'FBATESTAAAA'], rows[0])
+        self.assertEqual(['Ship to', 'SWF2 YONKERS, NY'], rows[1])
+        self.assertEqual((['Boxes', '2'], ['SKUs', '7'], ['Units', '72']), (rows[2], rows[3], rows[4]))
+        self.assertEqual(['SKU', 'ASIN', 'FNSKU', 'Total units', 'Box 1 units', 'Box 2 units'], rows[7])
+        by_sku = {r[0]: r for r in rows[8:15]}
+        self.assertEqual(['AMZZSU901SLS-M', 'B0ZZ1', 'B0ZZ1', '8', '8', ''], by_sku['AMZZSU901SLS-M'])
+        self.assertEqual(['AMZZSU903SLS - M', 'B0ZZ3M', 'B0ZZ3M', '36', '', '36'], by_sku['AMZZSU903SLS - M'])
+        tail = {r[3]: r[4:] for r in rows if len(r) > 4 and r[3]}
+        self.assertEqual(['FBATESTAAAAU000001', 'FBATESTAAAAU000002'], tail['Box ID'])
+        self.assertEqual(['22.5', '22'], tail['Box weight (lb):'])
+        self.assertEqual(['9', '9'], tail['Box height (inch):'])
 
 
 class HelperTests(unittest.TestCase):
