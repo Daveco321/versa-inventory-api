@@ -302,7 +302,7 @@ def proposal_email(plan, when=None, fcs=None, ref=None, extra=None, costs=None, 
     drop_ex, cap_ex = _examples(plan)
     answer = [('YES', 'to send it. The agent confirms it at Amazon and sends Transcal the pick ticket and box labels.'),
               ('NO', 'to cancel it. Nothing ships.'),
-              ('Or say what to change', f'for example {drop_ex} or {cap_ex}.')]
+              ('Or say what to change,', f'for example {drop_ex} or {cap_ex}.')]
     after = 'Attached: the Amazon SKU list and the Transcal pick ticket. The FBA shipment numbers fill in after your YES.'
     expiry = (f'If there is no answer by {expires:%A, %B} {expires.day}, the draft is cancelled and nothing ships.'
               if expires else '')
