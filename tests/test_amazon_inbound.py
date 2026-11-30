@@ -32,10 +32,12 @@ class Config:
 
 
 class FakeAmazon:
-    def __init__(self, fail_op=None, bad_split=False):
+    def __init__(self, fail_op=None, bad_split=False, prep_details=None, prep_reject=()):
         self.config = Config()
         self.fail_op = fail_op
         self.bad_split = bad_split
+        self.prep_details = prep_details        # msku -> Amazon's prep detail (None: Amazon has none)
+        self.prep_reject = set(prep_reject)     # Amazon refuses prepOwner NONE for these
         self.calls = []
         self.bodies = {}
         self.op_step = {}
@@ -74,9 +76,15 @@ class FakeAmazon:
             return {'operationStatus': 'SUCCESS', 'operationProblems': [
                 {'code': 'W1', 'message': 'just a warning', 'severity': 'WARNING'}] if name == 'op-create' else []}
         if op == 'listPrepDetails':
+            if self.prep_details:
+                return {'mskuPrepDetails': [d for d in (self.prep_details(m) for m in params['mskus']) if d]}
             return {'mskuPrepDetails': [{'msku': m, 'prepCategory': 'TEXTILE', 'prepTypes': ['ITEM_POLYBAGGING']}
                                         for m in params['mskus']]}
         if op == 'createInboundPlan':
+            for it in body['items']:                         # Amazon reports one refused item at a time
+                if it['msku'] in self.prep_reject and it['prepOwner'] == 'NONE':
+                    raise RuntimeError(f"createInboundPlan: HTTP 400 BadRequest (ERROR: {it['msku']} requires prepOwner "
+                                       'but NONE was assigned. Accepted values: [AMAZON, SELLER])')
             return dict(self._op('op-create'), inboundPlanId='wfTESTPLAN')
         if op == 'cancelInboundPlan':
             self.cancelled = True
@@ -194,6 +202,46 @@ class ConfirmTests(unittest.TestCase):
         self.assertEqual(144, final[0].expected_units)          # 2 prepack + 2 single-size cartons
         # this fake's boxes carry no box IDs or contents, so no packing list is guessed
         self.assertIsNone(I.packing_list_csv(got['SWF2']))
+
+
+class OwnerTests(unittest.TestCase):
+
+    def test_every_am_sku_is_seller_prepped_unless_amazon_says_no_prep(self):
+        details = {
+            'A-FC': {'prepCategory': 'FC_PROVIDED', 'prepTypes': []},             # shirts: Amazon still wants an owner
+            'A-BAG': {'prepCategory': 'TEXTILE', 'prepTypes': ['ITEM_POLYBAGGING']},
+            'A-NOPREP': {'prepCategory': 'NONE', 'prepTypes': ['ITEM_NO_PREP']},
+            'A-NONECAT': {'prepCategory': 'NONE', 'prepTypes': []},
+            'A-ONLYNONE': {'prepCategory': 'TEXTILE', 'prepTypes': ['ITEM_POLYBAGGING'], 'prepOwnerConstraint': 'NONE_ONLY'},
+            'A-SELLERLABEL': {'prepCategory': 'FC_PROVIDED', 'prepTypes': [], 'labelOwnerConstraint': 'SELLER_ONLY'},
+        }
+        amz = FakeAmazon(prep_details=lambda m: dict(details[m], msku=m) if m in details else None)
+        owners = I.owners_for(amz, list(details) + ['A-MISSING'])
+        self.assertEqual(('NONE', 'SELLER'), owners['A-FC'])
+        self.assertEqual(('NONE', 'SELLER'), owners['A-BAG'])
+        self.assertEqual(('NONE', 'NONE'), owners['A-NOPREP'])
+        self.assertEqual(('NONE', 'NONE'), owners['A-NONECAT'])
+        self.assertEqual(('NONE', 'NONE'), owners['A-ONLYNONE'])          # Amazon's constraint wins
+        self.assertEqual(('SELLER', 'SELLER'), owners['A-SELLERLABEL'])
+        self.assertEqual(('NONE', 'SELLER'), owners['A-MISSING'])          # no detail: ready to ship, seller
+
+    def test_an_item_amazon_names_is_fixed_and_the_plan_tried_again(self):
+        no_prep = lambda m: {'msku': m, 'prepCategory': 'NONE', 'prepTypes': ['ITEM_NO_PREP']}
+        amz = FakeAmazon(prep_details=no_prep, prep_reject={'AMZZSU901SLS-M', 'AMZZSU903SLS - M'})
+        d = I.create_draft(amz, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
+        self.assertEqual(3, sum(1 for c in amz.calls if c[2] == 'createInboundPlan'))   # two refusals, then it took
+        items = {x['msku']: x for x in amz.bodies['createInboundPlan']['items']}
+        self.assertEqual('SELLER', items['AMZZSU901SLS-M']['prepOwner'])
+        self.assertEqual('SELLER', items['AMZZSU903SLS - M']['prepOwner'])    # a SKU with spaces is matched too
+        self.assertEqual('NONE', items['AMZZSU901SLS-S']['prepOwner'])
+        self.assertEqual(['SELLER', 'SELLER'], sorted(d['owners'][m][1] for m in ('AMZZSU901SLS-M', 'AMZZSU903SLS - M')))
+
+    def test_a_refusal_that_names_no_owner_fix_still_stops(self):
+        self.assertEqual([], I._fix_owners({'X-M': ('NONE', 'NONE')}, 'createInboundPlan: HTTP 400 (ERROR: address is invalid)'))
+        owners = {'X-M': ('NONE', 'NONE')}
+        self.assertEqual(['X-M'], I._fix_owners(owners, 'ERROR: X-M requires labelOwner but NONE was assigned. '
+                                                        'Accepted values: [AMAZON, SELLER]'))
+        self.assertEqual(('SELLER', 'NONE'), owners['X-M'])
 
 
 class PackingListTests(unittest.TestCase):

@@ -21,6 +21,7 @@ Written to Amazon's v2024-03-20 reference; the first live drafts are checked by 
 """
 import csv
 import io
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -152,10 +153,19 @@ def ready_window_start(now=None, days_ahead=1):
 
 
 # ── owners (US: never AMAZON) ────────────────────────────────────────────────
+_NO_PREP = ('ITEM_NO_PREP', 'NONE')
+_OWNER_PROBLEM = re.compile(r'(?:^|[\s:;(])([^\s:;(][^:;()]*?) requires (prepOwner|labelOwner) but (\w+) was assigned\.?'
+                            r'\s*Accepted values:\s*\[([A-Z_,\s]*)\]')
+OWNER_RETRIES = 12
+
+
 def owners_for(client, mskus, label_default='NONE'):
-    """{msku: (labelOwner, prepOwner)} from Amazon's prep details. Versa ships manufacturer
-    barcodes (no FNSKU sticker, David Aug 2026), so labels default to NONE unless Amazon says the
-    SKU must carry a seller label. Prep is SELLER when Amazon lists a prep type, else NONE."""
+    """{msku: (labelOwner, prepOwner)} from Amazon's prep details.
+    Prep: every AM SKU leaves Transcal already prepped, labelled and ready to ship (David, Nov 30
+    2026), so prep is SELLER unless Amazon says the item needs no prep at all. Shirts come back
+    as FC_PROVIDED with no prep type listed, and Amazon still wants an owner for those.
+    Labels: Versa ships manufacturer barcodes (no FNSKU sticker, David Aug 2026), so labels are
+    NONE unless Amazon asks for a seller label. Amazon's own constraints always win."""
     out = {}
     mskus = list(dict.fromkeys(mskus))
     for i in range(0, len(mskus), 100):
@@ -163,21 +173,38 @@ def owners_for(client, mskus, label_default='NONE'):
         body = client.call('GET', f'{API}/items/prepDetails', 'listPrepDetails',
                            params={'marketplaceId': client.config.marketplace_id, 'mskus': chunk})
         for d in body.get('mskuPrepDetails') or []:
-            types = [t for t in (d.get('prepTypes') or []) if t not in ('ITEM_NO_PREP', 'NONE')]
-            prep = 'SELLER' if types else 'NONE'
-            if d.get('prepOwnerConstraint') == 'NONE_ONLY':
-                prep = 'NONE'
-            elif d.get('prepOwnerConstraint') == 'SELLER_ONLY':
-                prep = 'SELLER'
-            label = label_default
-            if d.get('labelOwnerConstraint') == 'SELLER_ONLY':
-                label = 'SELLER'
-            elif d.get('labelOwnerConstraint') == 'NONE_ONLY':
-                label = 'NONE'
+            raw = list(d.get('prepTypes') or [])
+            category = str(d.get('prepCategory') or '').upper()
+            no_prep = (raw and all(t in _NO_PREP for t in raw)) or (not raw and category == 'NONE')
+            prep = 'NONE' if no_prep else 'SELLER'
+            prep = {'NONE_ONLY': 'NONE', 'SELLER_ONLY': 'SELLER', 'AMAZON_ONLY': 'AMAZON'}.get(
+                d.get('prepOwnerConstraint'), prep)
+            label = {'NONE_ONLY': 'NONE', 'SELLER_ONLY': 'SELLER', 'AMAZON_ONLY': 'AMAZON'}.get(
+                d.get('labelOwnerConstraint'), label_default)
             out[str(d.get('msku'))] = (label, prep)
     for m in mskus:
-        out.setdefault(m, (label_default, 'NONE'))
+        out.setdefault(m, (label_default, 'SELLER'))
     return out
+
+
+def _fix_owners(owners, message):
+    """Amazon refused an owner and said which values it takes ("X requires prepOwner but NONE was
+    assigned. Accepted values: [AMAZON, SELLER]"). Take SELLER when it is allowed (the units leave
+    ready and labelled), else NONE, AMAZON only when it is the one choice. Returns what changed."""
+    changed = []
+    for sku, field, _given, accepted in _OWNER_PROBLEM.findall(str(message or '')):
+        sku = sku.strip()
+        m = sku if sku in owners else next((k for k in owners if K.norm_sku(k) == K.norm_sku(sku)), None)
+        ok = [a.strip() for a in accepted.split(',') if a.strip()]
+        if m is None or not ok:
+            continue
+        pick = 'SELLER' if 'SELLER' in ok else ('NONE' if 'NONE' in ok else ok[0])
+        label, prep = owners[m]
+        new = (pick, prep) if field == 'labelOwner' else (label, pick)
+        if new != owners[m]:
+            owners[m] = new
+            changed.append(m)
+    return changed
 
 
 # ── the draft ────────────────────────────────────────────────────────────────
@@ -227,13 +254,19 @@ def create_draft(client, name, source_address, cartons, box_spec, ready_start, l
         for m, q in c.contents.items():
             units[m] = units.get(m, 0) + q
     owners = owners_for(client, list(units), label_default)
-    items = [{'msku': m, 'quantity': q, 'labelOwner': owners[m][0], 'prepOwner': owners[m][1]}
-             for m, q in sorted(units.items())]
     warnings = []
 
-    r, w = _post_and_wait(client, f'{API}/inboundPlans', 'createInboundPlan', 'create the plan', body={
-        'destinationMarketplaces': [client.config.marketplace_id], 'sourceAddress': source_address,
-        'items': items, 'name': str(name)[:40]})
+    for attempt in range(OWNER_RETRIES + 1):
+        items = [{'msku': m, 'quantity': q, 'labelOwner': owners[m][0], 'prepOwner': owners[m][1]}
+                 for m, q in sorted(units.items())]
+        try:
+            r, w = _post_and_wait(client, f'{API}/inboundPlans', 'createInboundPlan', 'create the plan', body={
+                'destinationMarketplaces': [client.config.marketplace_id], 'sourceAddress': source_address,
+                'items': items, 'name': str(name)[:40]})
+            break
+        except Exception as e:                  # Amazon names an item whose owner it will not take: fix, retry
+            if attempt >= OWNER_RETRIES or not _fix_owners(owners, str(e)):
+                raise
     warnings += w
     plan_id = r.get('inboundPlanId')
     draft = {'inbound_plan_id': plan_id, 'name': str(name)[:40], 'warnings': warnings,
