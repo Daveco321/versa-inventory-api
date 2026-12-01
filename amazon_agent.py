@@ -85,6 +85,7 @@ DEFAULT_SETTINGS = {
 }
 SALES_MONTHS = 'sales_months'    # {'months': {'YYYY-MM': {seller SKU: units}}, 'fetched': {'YYYY-MM': iso}}
 ASIN_PARENTS = 'asin_parents'    # {ASIN: parent ASIN, '' for a standalone listing}
+PRODUCTION_PREVIEW = 'production_preview'   # the last dry run of the production check (email + sheet)
 
 _YES = re.compile(r'^\s*(yes|yep|yeah|y|ok|okay|approved?|go ahead|good to go|go|send it|send|confirm(ed)?|'
                   r'do it|ship it|sure|looks good|sounds good|perfect|great)\b', re.I)
@@ -627,11 +628,12 @@ class Agent:
         if client is None:
             return {'status': 'waiting', 'detail': 'Amazon has not approved the connection yet'}
         s = self.settings()
-        if not dry_run:
-            with self._lock:
-                st = self._state()
+        with self._lock:
+            st = self._state()
+            if not dry_run:
                 st.setdefault('production', {})['tried'] = _iso(now)
-                self._save(st)
+            self._log(st, now, 'production_started', 'dry run' if dry_run else 'for David and the watchers')
+            self._save(st)
         snap = self.pull(client)
         months, problems = self._sales_months(client, AP.months_needed(now), now)
         problems = list(snap.get('problems') or []) + list(problems)
@@ -676,7 +678,15 @@ class Agent:
                'less': [[x['base'], x['cut']] for x in result['less']]}
         if dry_run:
             out.update(subject=subject, html=html, files=files, skipped=result['skipped'][:80],
-                       no_sales_yet=[{k: x[k] for k in ('base', 'why', 'coming')} for x in result['no_sales_yet']])
+                       no_sales_yet=[{k: x[k] for k in ('base', 'why', 'coming')} for x in result['no_sales_yet']],
+                       at=_iso(now))
+            self.d['store_put'](PRODUCTION_PREVIEW, out)       # any worker can show it, a restart keeps it
+            with self._lock:
+                st = self._state()
+                t = result['totals']
+                self._log(st, now, 'production_preview', f"more {t['more_styles']} styles / {t['more_units']} u, "
+                                                         f"less {t['less_styles']} / {t['less_units']} u")
+                self._save(st)
             return out
         ok, detail = self._notify(s, s['david'], subject, html, files)
         with self._lock:
@@ -693,6 +703,10 @@ class Agent:
         out['status'] = 'sent' if ok else 'email_failed'
         return out
 
+    def production_preview(self):
+        """The last dry run of the production check, from the store (any worker, any restart)."""
+        return self.d['store_get'](PRODUCTION_PREVIEW) or {'status': 'none'}
+
     def _sales_months(self, client, months, now):
         """Monthly sales per seller SKU for these months, kept (encrypted) in the store: only months
         never read, and the last two (late orders, cancellations), are asked of Amazon again."""
@@ -702,13 +716,17 @@ class Agent:
         recent = {AP.add_months(this, -1), AP.add_months(this, -2)}
         ask = [m for m in months if m not in have or m in recent]
         problems = []
+        cutoff = AP.add_months(this, -26)
+
+        def keep(m, sums):                      # each month is kept as it arrives: a restart loses nothing
+            have[m], fetched[m] = sums, _iso(now)
+            self.d['store_put'](SALES_MONTHS, {'months': {k: have[k] for k in sorted(have) if k >= cutoff},
+                                               'fetched': {k: fetched[k] for k in fetched if k >= cutoff}})
         if ask:
-            got, problems = self.d.get('monthly_sales', Y.monthly_sales)(client, ask, now)
+            got, problems = self.d.get('monthly_sales', Y.monthly_sales)(client, ask, now, on_month=keep)
             for m, v in got.items():
-                have[m], fetched[m] = v, _iso(now)
-            cutoff = AP.add_months(this, -26)
-            self.d['store_put'](SALES_MONTHS, {'months': {m: have[m] for m in sorted(have) if m >= cutoff},
-                                               'fetched': {m: fetched[m] for m in fetched if m >= cutoff}})
+                if have.get(m) is not v:
+                    keep(m, v)
         return {m: have.get(m) or {} for m in months}, problems
 
     def _asin_parents(self, client, asins, problems):

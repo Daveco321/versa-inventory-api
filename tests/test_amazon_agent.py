@@ -154,9 +154,13 @@ class Harness:
                           'attachments': attachments, 'cc': cc, 'reply_to': reply_to})
         return True, 'ok'
 
-    def _months(self, client, months, now):
+    def _months(self, client, months, now, on_month=None):
         self.asked.append(list(months))
-        return {m: {} for m in months}, []
+        got = {m: {} for m in months}
+        for m, v in got.items():
+            if on_month:
+                on_month(m, v)
+        return got, []
 
     def ref(self):
         return self.store['state']['current']
@@ -858,6 +862,8 @@ class ProductionCheckTests(unittest.TestCase):
         out = self.h.agent.production_report(NOW, dry_run=True)
         self.assertEqual(('dry_run', []), (out['status'], self.h.sent))
         self.assertTrue(out['html'] and out['files'])
+        self.assertEqual(out['subject'], self.h.agent.production_preview()['subject'])   # kept for any worker
+        self.assertEqual(13, len(self.h.store[A.SALES_MONTHS]['months']))               # kept month by month
         self.assertEqual(13, len(self.h.asked[0]))          # Oct 2025 to Oct 2026, the first time
         self.h.agent.production_report(NOW, dry_run=True)
         self.assertEqual(['2026-09', '2026-10'], self.h.asked[1])   # then only the last two are asked again

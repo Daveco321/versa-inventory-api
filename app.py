@@ -12202,7 +12202,9 @@ _AUTHZ_MACHINE_EXTRA = {'/export-apo-brandcolor', '/apo-dollar-summary', '/expor
                         # Amazon agent audit view (Dec 1 2026; read-only, same gate as status)
                         '/admin/amazon/audit',
                         # Amazon agent live draft check (Dec 1 2026; read-only GETs at Amazon)
-                        '/admin/amazon/verify'}
+                        '/admin/amazon/verify',
+                        # the last production-check dry run (Dec 1 2026; read-only)
+                        '/admin/amazon/production/last'}
 # POST endpoints a customer catalog page legitimately uses (Excel/PDF exports
 # of the already-scoped data the page holds). Anonymous access still requires
 # a valid catalog_slug, like the reads.
@@ -26627,6 +26629,19 @@ try:
         if not _amz_start_production(dry):
             return jsonify({'ok': False, 'detail': 'a run is already going'}), 409
         return jsonify({'ok': True, 'started': True, 'dry_run': dry}), 202
+
+    @app.route('/admin/amazon/production/last', methods=['GET', 'OPTIONS'])
+    def admin_amazon_production_last():
+        """The last dry run of the production check (email html, sheet, totals), from the store,
+        so any worker answers it and a restart keeps it (Dec 1 2026)."""
+        if request.method == 'OPTIONS':
+            return '', 204
+        if not _amz_allowed():
+            return jsonify({'error': 'not allowed'}), 403
+        try:
+            return jsonify(_amazon_agent.production_preview())
+        except Exception as e:
+            return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
 
     @app.route('/admin/amazon/leftovers', methods=['POST', 'OPTIONS'])
     def admin_amazon_leftovers():

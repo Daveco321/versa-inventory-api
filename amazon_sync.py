@@ -105,12 +105,13 @@ def _month_range(month, now):
     return start, min(nxt, now)
 
 
-def monthly_sales(client, months, now=None, poll_every=20.0, timeout=2400.0):
+def monthly_sales(client, months, now=None, poll_every=20.0, timeout=2400.0, on_month=None):
     """({'YYYY-MM': {seller SKU: units ordered}}, problems) for each calendar month asked (the
     current one up to now), for the weekly production check. Every month's orders report is
     requested first and then collected, so Amazon builds them side by side. Summed per SKU in
     memory like pull(): no order number, city or zip is kept. A month Amazon cancels (no orders)
-    comes back empty; one that fails is left out and named in problems."""
+    comes back empty; one that fails is left out and named in problems. on_month(month, sums) is
+    called as each month arrives, so the caller can keep it even if the server restarts."""
     now = now or datetime.now(timezone.utc)
     pending, out, problems = {}, {}, []
     for m in months:
@@ -136,6 +137,8 @@ def monthly_sales(client, months, now=None, poll_every=20.0, timeout=2400.0):
                     problems.append(f'orders report {m}: Amazon could not build it')
                 else:
                     continue
+                if on_month and m in out:
+                    on_month(m, out[m])
             except S.SpApiError as e:
                 problems.append(f'orders report {m}: {e}')
             del pending[m]
