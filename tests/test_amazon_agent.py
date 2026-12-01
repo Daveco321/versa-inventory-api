@@ -397,6 +397,16 @@ class ReplyTests(unittest.TestCase):
         self.assertTrue(body.endswith('<p>Thanks,</p><p>--<br>Test Person | Test Title<br>Test Street 1</p>'))
         self.assertIn('Versa Amazon team', A._transcal_body({'prepacks'}))           # no signature set yet
 
+    def test_the_greeting_follows_the_clock_in_new_york(self):
+        utc = timezone.utc
+        self.assertEqual('Good morning', A._greeting(datetime(2026, 12, 1, 14, 0, tzinfo=utc)))      # 9:00am EST
+        self.assertEqual('Good afternoon', A._greeting(datetime(2026, 12, 1, 20, 48, tzinfo=utc)))   # 3:48pm EST
+        self.assertEqual('Good evening', A._greeting(datetime(2026, 12, 1, 23, 30, tzinfo=utc)))     # 6:30pm EST
+        self.assertEqual('Good morning', A._greeting(datetime(2026, 7, 6, 15, 30, tzinfo=utc)))      # 11:30am EDT
+        self.assertEqual('Good afternoon', A._greeting(datetime(2026, 7, 6, 16, 30, tzinfo=utc)))    # 12:30pm EDT
+        self.assertTrue(A._transcal_body({'prepacks'}, now=datetime(2026, 12, 1, 20, 48, tzinfo=utc))
+                        .startswith('<p>Good afternoon Transcal,</p>'))
+
     def test_a_cut_under_five_cartons_goes_in_the_leftover_shipment_and_says_so(self):
         out = self.h.agent.handle_reply(DAVID, self.subject, 'only 2 cartons of AMZZSU902SLS')
         self.assertEqual('proposed', out['status'])

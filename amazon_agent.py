@@ -429,7 +429,8 @@ class Agent:
                                  T.build_ticket(self.inbound.ticket_shipments(pseudo))))
             kinds = {'sizes' if K.split_sku(c.warehouse_sku).size else 'prepacks' for c in cartons}
             emails.append({'subject': f"Original Brands - Amazon Shipment {sum(c.units for c in cartons)} pieces",
-                           'html': _transcal_body(kinds, name == 'LEFTOVERS', None, s.get('transcal_signature'))})
+                           'html': _transcal_body(kinds, name == 'LEFTOVERS', None, s.get('transcal_signature'),
+                                                  now=now)})
         return {'subject': subject, 'html': html, 'text': text,
                 'transcal_subject': emails[0]['subject'] if emails else '',
                 'transcal_html': emails[0]['html'] if emails else '',
@@ -782,7 +783,7 @@ class Agent:
             kinds = {'sizes' if K.split_sku(wh).size else 'prepacks' for x in d['shipments'] for wh, _c in x['cartons']}
             subject_t = f'Original Brands - Amazon Shipment {units} pieces'
             ok, detail = self._email(to, subject_t, _transcal_body(kinds, len(ships) == 1, missing,
-                                                                   s.get('transcal_signature')),
+                                                                   s.get('transcal_signature'), now=now),
                                      files, reply_to=reply_to)
             all_ok = all_ok and ok
             these = ', '.join(f"{x['confirmation_id']} ({x['fc']})" for x in ships)
@@ -900,13 +901,29 @@ def _attach(filename, data):
     return {'filename': filename, 'content': base64.b64encode(data).decode('ascii')}
 
 
-def _transcal_body(kinds, single_facility=False, ups_to_follow=None, signature=None):
+def _greeting(now=None):
+    """'Good morning' before noon, 'Good afternoon' until 5pm, then 'Good evening', on David's
+    clock in New York (Dec 1 2026: "why is it saying good morning its 4pm")."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+        hour = now.astimezone(ZoneInfo('America/New_York')).hour
+    except Exception:                               # no time zone data: Eastern standard time
+        hour = (now.astimezone(timezone.utc).hour - 5) % 24
+    return 'Good morning' if hour < 12 else ('Good afternoon' if hour < 17 else 'Good evening')
+
+
+def _transcal_body(kinds, single_facility=False, ups_to_follow=None, signature=None, now=None):
     """David's own Amazon email to Transcal, line for line (Sep 1 2026; the same since July): one
     email per Amazon plan. kinds: {'prepacks', 'sizes'} = how the cartons are packed;
     single_facility: the plan goes to one Amazon warehouse (David's Jul 6 line); ups_to_follow: FBA
     shipment ids whose UPS labels Amazon did not return with the box labels. signature: the
-    settings' transcal_signature lines (kept out of this public repo), else the agent's name."""
-    lines = ['Good morning Transcal,', 'Please see the attached new shipment for Amazon.',
+    settings' transcal_signature lines (kept out of this public repo), else the agent's name.
+    now: when it is sent, for the greeting (his emails say "Good morning" because he sends them
+    in the morning)."""
+    lines = [f'{_greeting(now)} Transcal,', 'Please see the attached new shipment for Amazon.',
              'Please prep the cartons to include both FBA and shipping labels.',
              'No individual unit preparation is required!']
     kinds = set(kinds or ())
