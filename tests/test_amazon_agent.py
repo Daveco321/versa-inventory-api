@@ -394,6 +394,23 @@ class SwitchAndPreviewTests(unittest.TestCase):
                                                          'shipments': [{'carrier': 'Other Freight'}]}))
         self.assertEqual([{'x': 1}], A._drafts({'draft': {'x': 1}}))                # a proposal from before Dec 1
 
+    def test_the_audit_view_shows_the_proposal_its_inputs_and_what_was_skipped(self):
+        h = Harness(stock=[P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU902SLS', 360, 0),
+                           P.StockRow('AMZZSU903SLS', 360, 0)])            # 903 is not listed on Amazon
+        h.agent.run(NOW)
+        before = (list(h.inbound.created), list(h.inbound.cancelled), list(h.sent))
+        view = h.agent.audit_view()
+        self.assertEqual('A1123a', view['ref'])
+        self.assertEqual('awaiting_ok', view['proposal']['status'])
+        self.assertEqual(['wf1'], [d['inbound_plan_id'] for d in view['proposal']['drafts']])
+        self.assertEqual(12, len(view['amazon']))                          # every AM listing the run read
+        self.assertEqual({'AMZZSU901SLS', 'AMZZSU902SLS', 'AMZZSU903SLS'}, {r['sku'] for r in view['transcal']})
+        self.assertEqual(SLIM, view['prepacks']['AMZZSU901SLS'])
+        self.assertEqual([{'base': 'AMZZSU903SLS', 'reason': 'not listed on Amazon'}], view['replan']['skipped'])
+        self.assertEqual(20, view['replan']['totals']['cartons'])
+        self.assertEqual(before, (h.inbound.created, h.inbound.cancelled, h.sent))     # read-only
+        self.assertIsNone(Harness().agent.audit_view()['proposal'])
+
     def test_cancel_the_waiting_draft(self):
         h = Harness()
         self.assertEqual('nothing_to_cancel', h.agent.cancel_current(NOW)['status'])

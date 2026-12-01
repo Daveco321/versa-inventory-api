@@ -394,6 +394,36 @@ class Agent:
                 'files': [_attach(M.sku_list_filename(now), M.sku_list_xlsx(plan, self.d['meta_for'])),
                           _attach(T.ticket_filename(now, 'Amazon preview'), ticket)]}
 
+    def audit_view(self, ref=None):
+        """Everything behind a proposal, for checking it by hand. Read-only: nothing at Amazon or
+        Transcal changes. The proposal (plan + Amazon drafts: fees, offers, warehouses, UPS,
+        warnings), the Amazon snapshot the run planned from (AM SKUs only), Transcal's AM stock
+        now, and the plan recomputed from those two with what it skipped or held back, and why."""
+        with self._lock:
+            st = self._state()
+            s = self.settings()
+            if not ref:
+                ref = st.get('current') or (sorted(st['proposals'])[-1] if st['proposals'] else None)
+            prop = st['proposals'].get(ref) if ref else None
+            snap = self.d['store_get'](SNAPSHOT) or {}
+        listings = Y.listings_from(snap) if snap else []
+        stock = list(self.d['stock_rows']())
+        resolver = self.d['prepack_resolver']()
+        replan = P.plan_shipment(listings, stock, resolver, s.get('planner') or None) if snap else None
+        bases = sorted({K.split_sku(r.sku).base for r in stock if K.is_amazon_stock(K.norm_sku(r.sku))})
+        out = {'ref': ref, 'proposal': prop, 'snapshot_at': snap.get('at'), 'snapshot_problems': snap.get('problems'),
+               'amazon': [dict(x._asdict()) for x in listings if K.split_sku(x.sku).base.startswith(K.AMAZON_PREFIX)],
+               'transcal': [dict(r._asdict()) for r in stock],
+               'prepacks': {b: resolver(b) for b in bases},
+               'settings': {k: s.get(k) for k in ('box_spec', 'box_specs', 'planner', 'expire_days', 'paused')},
+               'replan': None}
+        if replan is not None:
+            compact = _compact(replan)
+            out['replan'] = {'totals': replan['totals'], 'styles': replan['styles'], 'held': replan['held'],
+                             'skipped': replan['skipped'], 'unreadable_sizes': replan['unreadable_sizes'],
+                             'cartons': compact['cartons'], 'leftovers': compact['leftovers']}
+        return out
+
     def cancel_current(self, now=None, why='cancelled by an admin'):
         """Cancel the proposal waiting for an answer, and its draft at Amazon. Never ships anything."""
         now = _now(now)

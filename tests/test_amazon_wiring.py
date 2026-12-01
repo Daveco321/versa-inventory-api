@@ -37,6 +37,9 @@ class FakeAgent:
         self.updates.append(changes)
         return {'approvers': [APPROVER], **changes}
 
+    def audit_view(self, ref=None):
+        return {'ref': ref or 'A0101a', 'proposal': {'id': 'A0101a'}}
+
 
 class RouteTests(unittest.TestCase):
     @classmethod
@@ -58,9 +61,18 @@ class RouteTests(unittest.TestCase):
 
     def test_registered(self):
         rules = {r.rule for r in self.a.app.url_map.iter_rules()}
-        for path in ('/admin/amazon/status', '/admin/amazon/run', '/admin/amazon/settings', '/admin/amazon/cancel'):
+        for path in ('/admin/amazon/status', '/admin/amazon/run', '/admin/amazon/settings', '/admin/amazon/cancel',
+                     '/admin/amazon/audit'):
             self.assertIn(path, rules)
         self.assertIn('/admin/amazon/status', self.a._AUTHZ_MACHINE_EXTRA)
+        self.assertIn('/admin/amazon/audit', self.a._AUTHZ_MACHINE_EXTRA)
+
+    def test_the_audit_view_is_read_only_and_gated(self):
+        self.assertEqual('A0101a', self.client.get('/admin/amazon/audit').get_json()['ref'])
+        self.assertEqual('A1201b', self.client.get('/admin/amazon/audit?ref=A1201b').get_json()['ref'])
+        self.ident = {'tier': 'staff', 'email': 'colleague@example.test'}
+        self.assertEqual(403, self.client.get('/admin/amazon/audit').status_code)
+        self.assertEqual(405, self.client.post('/admin/amazon/audit', json={}).status_code)
 
     def test_who_may_call(self):
         self.assertEqual(200, self.client.get('/admin/amazon/status').status_code)

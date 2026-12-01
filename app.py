@@ -12188,7 +12188,9 @@ _AUTHZ_MACHINE_EXTRA = {'/export-apo-brandcolor', '/apo-dollar-summary', '/expor
                         # Missing Image and Mismatch Report, Monday email (Oct 15 2026)
                         '/export-image-audit', '/admin/image-audit/status',
                         # Amazon agent status (Nov 23 2026; counts and settings only)
-                        '/admin/amazon/status'}
+                        '/admin/amazon/status',
+                        # Amazon agent audit view (Dec 1 2026; read-only, same gate as status)
+                        '/admin/amazon/audit'}
 # POST endpoints a customer catalog page legitimately uses (Excel/PDF exports
 # of the already-scoped data the page holds). Anonymous access still requires
 # a valid catalog_slug, like the reads.
@@ -26045,6 +26047,20 @@ try:
         if not _amz_start(dry, preview):
             return jsonify({'ok': False, 'detail': 'a run is already going'}), 409
         return jsonify({'ok': True, 'started': True, 'dry_run': dry, 'preview': preview}), 202
+
+    @app.route('/admin/amazon/audit', methods=['GET', 'OPTIONS'])
+    def admin_amazon_audit():
+        """Read-only: a proposal with its Amazon drafts, the Amazon snapshot and Transcal stock it
+        planned from, and the plan recomputed with what it skipped and why (Dec 1 2026: David asked
+        for a full audit of the agent's first report before he answers it)."""
+        if request.method == 'OPTIONS':
+            return '', 204
+        if not _amz_allowed():
+            return jsonify({'error': 'not allowed'}), 403
+        try:
+            return jsonify(_amazon_agent.audit_view(request.args.get('ref') or None))
+        except Exception as e:
+            return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
 
     @app.route('/admin/amazon/cancel', methods=['POST', 'OPTIONS'])
     def admin_amazon_cancel():
