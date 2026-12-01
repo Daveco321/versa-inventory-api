@@ -52,6 +52,7 @@ from datetime import datetime, timedelta, timezone
 import amazon_inbound as _inbound_module
 import amazon_pick_ticket as T
 import amazon_planner as P
+import amazon_production as AP
 import amazon_proposal as M
 import amazon_skus as K
 import amazon_sync as Y
@@ -77,7 +78,13 @@ DEFAULT_SETTINGS = {
     'paused': False,             # True: nothing reaches Amazon or Transcal; dry runs and previews still work
     'expire_days': 3,            # an unanswered proposal is cancelled after this many days
     'planner': {},               # overrides for amazon_planner.DEFAULTS
+    'production_weekly': True,   # the weekly MORE / LESS production check to David and the watchers
+    'production_day': 0,         # Monday (New York)
+    'production_hour': 8,        # from 8am New York
+    'production_rules': {},      # overrides for amazon_production.DEFAULTS
 }
+SALES_MONTHS = 'sales_months'    # {'months': {'YYYY-MM': {seller SKU: units}}, 'fetched': {'YYYY-MM': iso}}
+ASIN_PARENTS = 'asin_parents'    # {ASIN: parent ASIN, '' for a standalone listing}
 
 _YES = re.compile(r'^\s*(yes|yep|yeah|y|ok|okay|approved?|go ahead|good to go|go|send it|send|confirm(ed)?|'
                   r'do it|ship it|sure|looks good|sounds good|perfect|great)\b', re.I)
@@ -592,6 +599,131 @@ class Agent:
             self._log(st, now, 'transcal_replied', f"{prop['id']}: {entry['subject']} ({who})")
             self._save(st)
             return {'status': 'transcal_reply_recorded', 'ref': prop['id'], 'first': first}
+
+    # ── the weekly production check (David, Dec 1 2026) ──
+    def production_due(self, now=None):
+        """True once a week: on the set weekday in New York, from the set hour to 5pm, when this
+        week has no check yet and the last try is at least two hours old."""
+        now = _now(now)
+        s = self.settings()
+        if not s.get('production_weekly', True):
+            return False
+        t = _ny(now)
+        if t.weekday() != int(s.get('production_day') or 0) or not int(s.get('production_hour') or 8) <= t.hour < 17:
+            return False
+        last = self._state().get('production') or {}
+        if last.get('at') and _ny(_parse(last['at'])).isocalendar()[:2] == t.isocalendar()[:2]:
+            return False
+        return not (last.get('tried') and now - _parse(last['tried']) < timedelta(hours=2))
+
+    def production_report(self, now=None, dry_run=False):
+        """The weekly production check: what needs MORE production and what could use LESS, for
+        David with the watchers copied (Mark) and nobody else (David, Dec 1 2026: "production
+        requests should only go to me and mark for now"). Reads Amazon (listings, stock, 30-day
+        sales, monthly sales back to last Q4, parent ASINs), every AM warehouse row and the
+        production in Versa Docs. Orders nothing. dry_run: built and returned, not sent."""
+        now = _now(now)
+        client = self.d['client']()
+        if client is None:
+            return {'status': 'waiting', 'detail': 'Amazon has not approved the connection yet'}
+        s = self.settings()
+        if not dry_run:
+            with self._lock:
+                st = self._state()
+                st.setdefault('production', {})['tried'] = _iso(now)
+                self._save(st)
+        snap = self.pull(client)
+        months, problems = self._sales_months(client, AP.months_needed(now), now)
+        problems = list(snap.get('problems') or []) + list(problems)
+        fba, sold = snap.get('fba') or {}, snap.get('sold') or {}
+        rows, seen = [], set()
+        for sku, asin, _status, _channel, _title in snap.get('listings') or []:
+            if sku not in seen:
+                seen.add(sku)
+                rows.append((sku, asin))
+        rows += [(sku, '') for sku in fba if sku not in seen]
+        parents = self._asin_parents(client, [a for _s, a in rows if a], problems)
+        listings = []
+        for sku, asin in rows:
+            f = fba.get(sku) or [0, 0, 0, 0]
+            listings.append({'sku': sku, 'asin': asin, 'parent': parents.get(str(asin).upper()) or '', 'sellable': f[0],
+                             'inbound': f[1], 'sold30': sold.get(sku, 0),
+                             'months': {m: v[sku] for m, v in months.items() if sku in v}})
+        result = AP.plan(listings, self.d['warehouse_rows'](), self.d['production_lots'](),
+                         self.d['prepack_resolver'](), _ny(now).date(), s.get('production_rules') or None)
+        prev = (self._state().get('production') or {}).get('more') or {}
+        for x in result['more']:
+            if x['base'] in prev and prev[x['base']].get('first'):
+                first = _ny(_parse(prev[x['base']]['first']))
+                x['repeat_since'] = f'{first:%b} {first.day}'
+        meta = {}
+
+        def meta_for(base):
+            if base not in meta:
+                try:
+                    meta[base] = self.d['meta_for'](base) or {}
+                except Exception:
+                    meta[base] = {}
+            return meta[base]
+        notes = []
+        if problems:
+            notes.append('Amazon did not answer every report, so some numbers may be low: ' + '; '.join(problems[:3]))
+        subject, html = AP.email(result, _ny(now), meta_for, notes)
+        files = [_attach(f'Amazon Production Check {_ny(now).month}.{_ny(now).day}.xlsx',
+                         AP.workbook(result, _ny(now), meta_for))]
+        out = {'status': 'dry_run', 'totals': result['totals'], 'problems': problems[:10],
+               'more': [[x['base'], x['units'], x['cartons']] for x in result['more']],
+               'less': [[x['base'], x['cut']] for x in result['less']]}
+        if dry_run:
+            out.update(subject=subject, html=html, files=files, skipped=result['skipped'][:80],
+                       no_sales_yet=[{k: x[k] for k in ('base', 'why', 'coming')} for x in result['no_sales_yet']])
+            return out
+        ok, detail = self._notify(s, s['david'], subject, html, files)
+        with self._lock:
+            st = self._state()
+            first = {b: v.get('first') for b, v in ((st.get('production') or {}).get('more') or {}).items()}
+            st['production'] = {'at': _iso(now), 'tried': _iso(now), 'email': bool(ok), 'totals': result['totals'],
+                                'more': {x['base']: {'units': x['units'], 'first': first.get(x['base']) or _iso(now)}
+                                         for x in result['more']}}
+            t = result['totals']
+            self._log(st, now, 'production_check' if ok else 'production_email_failed',
+                      f"more {t['more_styles']} styles / {t['more_units']} u, less {t['less_styles']} / {t['less_units']} u"
+                      + ('' if ok else f': {detail}'))
+            self._save(st)
+        out['status'] = 'sent' if ok else 'email_failed'
+        return out
+
+    def _sales_months(self, client, months, now):
+        """Monthly sales per seller SKU for these months, kept (encrypted) in the store: only months
+        never read, and the last two (late orders, cancellations), are asked of Amazon again."""
+        cache = self.d['store_get'](SALES_MONTHS) or {}
+        have, fetched = dict(cache.get('months') or {}), dict(cache.get('fetched') or {})
+        this = AP.ym(_ny(now).date())
+        recent = {AP.add_months(this, -1), AP.add_months(this, -2)}
+        ask = [m for m in months if m not in have or m in recent]
+        problems = []
+        if ask:
+            got, problems = self.d.get('monthly_sales', Y.monthly_sales)(client, ask, now)
+            for m, v in got.items():
+                have[m], fetched[m] = v, _iso(now)
+            cutoff = AP.add_months(this, -26)
+            self.d['store_put'](SALES_MONTHS, {'months': {m: have[m] for m in sorted(have) if m >= cutoff},
+                                               'fetched': {m: fetched[m] for m in fetched if m >= cutoff}})
+        return {m: have.get(m) or {} for m in months}, problems
+
+    def _asin_parents(self, client, asins, problems):
+        """{ASIN: parent ASIN or ''} from Amazon's catalog, kept in the store (a parent rarely changes)."""
+        cache = dict(self.d['store_get'](ASIN_PARENTS) or {})
+        missing = sorted({str(a).strip().upper() for a in asins if a} - set(cache))
+        if missing:
+            try:
+                found = self.d.get('catalog', lambda c, a: c.catalog_items(a))(client, missing)
+                for a in missing:
+                    cache[a] = ((found or {}).get(a) or {}).get('parent') or ''
+                self.d['store_put'](ASIN_PARENTS, cache)
+            except Exception as e:
+                problems.append(f'catalog: {e}')
+        return {str(k).upper(): v for k, v in cache.items()}
 
     def follow_up_transcal(self, now=None):
         """Weekdays 9am to 5pm New York. FOLLOW_UP_DAYS business days after a shipment email with

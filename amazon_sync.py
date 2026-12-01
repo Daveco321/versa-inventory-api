@@ -99,6 +99,54 @@ def pull(client, now=None, days=30):
     return snap
 
 
+def _month_range(month, now):
+    start = datetime(int(month[:4]), int(month[5:7]), 1, tzinfo=timezone.utc)
+    nxt = datetime(start.year + start.month // 12, start.month % 12 + 1, 1, tzinfo=timezone.utc)
+    return start, min(nxt, now)
+
+
+def monthly_sales(client, months, now=None, poll_every=20.0, timeout=2400.0):
+    """({'YYYY-MM': {seller SKU: units ordered}}, problems) for each calendar month asked (the
+    current one up to now), for the weekly production check. Every month's orders report is
+    requested first and then collected, so Amazon builds them side by side. Summed per SKU in
+    memory like pull(): no order number, city or zip is kept. A month Amazon cancels (no orders)
+    comes back empty; one that fails is left out and named in problems."""
+    now = now or datetime.now(timezone.utc)
+    pending, out, problems = {}, {}, []
+    for m in months:
+        start, end = _month_range(m, now)
+        if start >= now:
+            continue
+        try:
+            pending[m] = client.create_report(S.REPORT_ORDERS_BY_DATE, start, end)
+        except S.SpApiError as e:
+            problems.append(f'orders report {m}: {e}')
+    deadline = client._clock() + float(timeout)
+    while pending:
+        for m, report_id in list(pending.items()):
+            try:
+                rep = client.get_report(report_id)
+                status = str(rep.get('processingStatus') or '')
+                if status == 'DONE':
+                    data = client.download_document(client.get_report_document(rep.get('reportDocumentId')))
+                    out[m] = _sold_rows(S.parse_tsv(data))
+                elif status == 'CANCELLED':
+                    out[m] = {}
+                elif status == 'FATAL':
+                    problems.append(f'orders report {m}: Amazon could not build it')
+                else:
+                    continue
+            except S.SpApiError as e:
+                problems.append(f'orders report {m}: {e}')
+            del pending[m]
+        if pending:
+            if client._clock() >= deadline:
+                problems += [f'orders report {m}: too slow' for m in sorted(pending)]
+                break
+            client._sleep(float(poll_every))
+    return out, problems
+
+
 def listings_from(snapshot):
     """Planner rows: one per seller SKU in the All Listings report, plus any FBA SKU it lacks.
     Only an 'Active' listing can receive a shipment."""

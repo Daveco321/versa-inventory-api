@@ -129,6 +129,9 @@ class Harness:
         self.sent = []
         self.inbound = FakeInbound(fail_create, box_list, fee, fail_leftovers=fail_leftovers)
         self.rows = stock or [P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU902SLS', 360, 0)]
+        self.incoming = {}                      # warehouse SKU -> production in Versa Docs not landed yet
+        self.lots = []
+        self.asked = []                         # the months the production check asked Amazon for
         self.agent = A.Agent({
             'client': (lambda: object()) if connected else (lambda: None),
             'store_get': lambda n: self.store.get(n), 'store_put': self.store.__setitem__,
@@ -136,7 +139,12 @@ class Harness:
             'prepack_resolver': lambda: (lambda base: SLIM),
             'meta_for': lambda base: {'brand': 'Testbrand'},
             'send_email': self._send, 'pull': lambda client: snapshot(), 'inbound': self.inbound,
-            'mailbox': AGENT_BOX})
+            'mailbox': AGENT_BOX,
+            'warehouse_rows': lambda: [{'sku': r.sku, 'on': r.transcal, 'incoming': self.incoming.get(r.sku, 0),
+                                        'committed': r.hold, 'allocated': 0, 'amazon_apo': 0} for r in self.rows],
+            'production_lots': lambda: list(self.lots),
+            'monthly_sales': self._months,
+            'catalog': lambda client, asins: {a: {'parent': 'B0ZZPARENT'} for a in asins}})
         if configured:
             self.agent.update_settings({'david': DAVID, 'approvers': [DAVID.upper()], 'transcal_to': [TRANSCAL],
                                         'source_address': {'name': 'Test Warehouse'}})
@@ -145,6 +153,10 @@ class Harness:
         self.sent.append({'to': to, 'subject': subject, 'html': html, 'files': [a['filename'] for a in attachments],
                           'attachments': attachments, 'cc': cc, 'reply_to': reply_to})
         return True, 'ok'
+
+    def _months(self, client, months, now):
+        self.asked.append(list(months))
+        return {m: {} for m in months}, []
 
     def ref(self):
         return self.store['state']['current']
@@ -815,6 +827,51 @@ class TranscalFollowUpTests(unittest.TestCase):
         self.assertEqual(datetime(2026, 3, 11, 13, 0, tzinfo=timezone.utc), A._add_business_days(march, 3))  # 9am EDT
         self.assertTrue(A.transcal_thread('RE: [External] Original Brands - Amazon Shipment 1440 pieces'))
         self.assertFalse(A.transcal_thread('Re: Amazon shipment for your OK: 33 cartons, 1,188 units [ref A0101a]'))
+
+
+class ProductionCheckTests(unittest.TestCase):
+    """The weekly MORE / LESS production check (David, Dec 1 2026): David and the watchers only."""
+
+    def setUp(self):
+        self.h = Harness()
+        self.h.agent.update_settings({'watchers': [ASSISTANT]})
+
+    def test_the_weekly_check_goes_to_david_and_the_watchers_only(self):
+        out = self.h.agent.production_report(NOW)
+        self.assertEqual('sent', out['status'])
+        (mail,) = self.h.sent
+        self.assertEqual((DAVID, [ASSISTANT]), (mail['to'], mail['cc']))
+        self.assertTrue(mail['subject'].startswith('Amazon production check: 2 styles need more, 0 could use less'))
+        self.assertEqual(['Amazon Production Check 11.23.xlsx'], mail['files'])
+        self.assertIn('Nothing has been ordered.', mail['html'])
+        # 240 a month for 901SLS: 8 months (x 243/240) = 1,944 against 30 at Amazon + 360 at Transcal
+        self.assertEqual([['AMZZSU901SLS', 1584, 44], ['AMZZSU902SLS', 1080, 30]], out['more'])
+
+    def test_production_placed_in_versa_docs_is_not_asked_for_again_and_a_repeat_says_so(self):
+        self.h.agent.production_report(NOW)
+        self.h.incoming = {'AMZZSU901SLS': 1584}            # placed: Versa Docs now has it coming
+        out = self.h.agent.production_report(NOW + timedelta(days=7))
+        self.assertEqual([['AMZZSU902SLS', 1080, 30]], out['more'])
+        self.assertIn('also on the Nov 23 list, not in Versa Docs yet', self.h.sent[-1]['html'])
+
+    def test_a_dry_run_sends_nothing_and_sales_months_are_kept(self):
+        out = self.h.agent.production_report(NOW, dry_run=True)
+        self.assertEqual(('dry_run', []), (out['status'], self.h.sent))
+        self.assertTrue(out['html'] and out['files'])
+        self.assertEqual(13, len(self.h.asked[0]))          # Oct 2025 to Oct 2026, the first time
+        self.h.agent.production_report(NOW, dry_run=True)
+        self.assertEqual(['2026-09', '2026-10'], self.h.asked[1])   # then only the last two are asked again
+
+    def test_it_is_due_once_a_week_on_monday_morning_new_york(self):
+        monday_8am = NOW                                      # Nov 23 2026, 13:00 UTC = 8am EST
+        self.assertTrue(self.h.agent.production_due(monday_8am))
+        self.assertFalse(self.h.agent.production_due(monday_8am - timedelta(hours=1)))   # 7am
+        self.assertFalse(self.h.agent.production_due(monday_8am + timedelta(days=1)))    # Tuesday
+        self.h.agent.production_report(monday_8am)
+        self.assertFalse(self.h.agent.production_due(monday_8am + timedelta(hours=3)))   # done this week
+        self.assertTrue(self.h.agent.production_due(monday_8am + timedelta(days=7)))
+        self.h.agent.update_settings({'production_weekly': False})
+        self.assertFalse(self.h.agent.production_due(monday_8am + timedelta(days=7)))
 
 
 if __name__ == '__main__':

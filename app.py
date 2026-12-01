@@ -12979,6 +12979,8 @@ def authz_gate():
                                              '/admin/amazon/run', '/admin/amazon/settings',
                                              '/admin/amazon/cancel', '/admin/amazon/finish',
                                              '/admin/amazon/leftovers',
+                                             # the weekly production check on demand (Dec 1 2026)
+                                             '/admin/amazon/production',
                                              # track a Transcal email sent before the agent
                                              # tracked them (Dec 1 2026)
                                              '/admin/amazon/track-transcal'):
@@ -25940,12 +25942,56 @@ try:
         return _send_reply(to, subject, html, attachments, {'always_cc': [], 'reply_to': reply_to or AMAZON_MAILBOX},
                            cc=list(cc or []), sender=AMAZON_AGENT_FROM)
 
+    def _amz_warehouse_rows():
+        """Every exact AM row for the weekly production check (Dec 1 2026): on hand in every
+        warehouse, incoming (production in Versa Docs not landed yet: the platform's own number),
+        committed, allocated, and Amazon's own APO (supply, never a hold)."""
+        items = list(_inventory.get('items') or [])
+        with _apo_lock:
+            apo = list(_apo_data or [])
+        amazon_apo = {}
+        for a in apo:
+            if _amz_is_amazon_customer(a.get('customer')):
+                k = _amz_skus.norm_sku(a.get('style'))
+                amazon_apo[k] = amazon_apo.get(k, 0) + _amz_int(a.get('qty'))
+        rows = []
+        for r in items:
+            sku = _amz_skus.norm_sku(r.get('sku'))
+            if sku.startswith(_amz_skus.AMAZON_PREFIX):
+                rows.append({'sku': sku, 'on': _amz_int(r.get('total_warehouse')), 'incoming': _amz_int(r.get('incoming')),
+                             'committed': _amz_int(r.get('committed')), 'allocated': _amz_int(r.get('allocated')),
+                             'amazon_apo': amazon_apo.get(sku, 0)})
+        return rows
+
+    def _amz_production_lots():
+        """Open production lots of AM styles from the served ledger (Versa Docs drives it): style,
+        units, ETD, arrival by the platform's own rule, production ref, factory, PO name. A lot that
+        already landed (arrival passed) or is an FOB pickup is left out: it is not coming in."""
+        with _production_lock:
+            lots = [p for p in (_production_data or []) if str(p.get('style') or '').upper().startswith('AM')]
+        today = datetime.utcnow().date()
+        out = []
+        for p in lots:
+            if p.get('fob_pickup'):
+                continue
+            style = str(p.get('style') or '').upper()
+            arrival = _apo_prod_arrival(p, style[4:6] == 'PT')
+            if arrival and arrival <= today:
+                continue
+            ref = str(p.get('production') or '').strip().upper()
+            out.append({'style': style, 'units': _amz_int(p.get('units')), 'etd': _apo_parse_date(p.get('etd')),
+                        'arrival': _apo_parse_date(p.get('arrival')), 'ref': ref,
+                        'factory': FACTORY_NAMES.get(ref[:2], ''), 'po': str(p.get('poName') or '')})
+        return out
+
     _amazon_agent = _amz.Agent({'client': _amz_client, 'store_get': _amz_get, 'store_put': _amz_put,
                                 'stock_rows': _amz_stock_rows, 'prepack_resolver': _amz_prepack_resolver,
                                 'meta_for': _amz_meta_for, 'send_email': _amz_send,
                                 # its own mailbox goes on the Transcal email's Reply-To, so Transcal's
                                 # answer reaches it and it knows not to chase them (Dec 1 2026)
-                                'mailbox': AMAZON_MAILBOX})
+                                'mailbox': AMAZON_MAILBOX,
+                                # the weekly production check (Dec 1 2026)
+                                'warehouse_rows': _amz_warehouse_rows, 'production_lots': _amz_production_lots})
     # The Amazon mailbox rides email_agent.add_mailbox (the same hand-off the invoice mailbox
     # uses): the webhook checks Resend's signature, the claim stops a second delivery, and the
     # reply is read on a background thread so Resend gets its 200 at once.
@@ -26036,6 +26082,24 @@ try:
         _amz_job['thread'].start()
         return True
 
+    def _amz_start_production(dry_run):
+        """The weekly production check in the background (it reads Amazon for a few minutes).
+        A dry run builds the email and the sheet and keeps them in job.last; nothing is sent."""
+        if _amz_job['thread'] is not None and _amz_job['thread'].is_alive():
+            return False
+
+        def work():
+            try:
+                _amz_job['last'] = {'production': True, 'dry_run': dry_run,
+                                    'result': _amazon_agent.production_report(dry_run=dry_run),
+                                    'at': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')}
+            except Exception as e:
+                _amz_job['last'] = {'production': True, 'dry_run': dry_run, 'error': f'{type(e).__name__}: {e}'[:400]}
+                print(f'[Amazon] production check failed: {type(e).__name__}: {e}', flush=True)
+        _amz_job['thread'] = threading.Thread(target=work, daemon=True, name='amazon-agent-production')
+        _amz_job['thread'].start()
+        return True
+
     @app.route('/admin/amazon/status', methods=['GET', 'OPTIONS'])
     def admin_amazon_status():
         if request.method == 'OPTIONS':
@@ -26111,6 +26175,20 @@ try:
             return jsonify(_amazon_agent.finish(ref))
         except Exception as e:
             return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
+
+    @app.route('/admin/amazon/production', methods=['POST', 'OPTIONS'])
+    def admin_amazon_production():
+        """The weekly production check on demand (Dec 1 2026): {"dry_run": true} (the default)
+        builds the email and the sheet and keeps them in /admin/amazon/status job.last, sending
+        nothing; {"dry_run": false} sends it to David and the watchers like the Monday run."""
+        if request.method == 'OPTIONS':
+            return '', 204
+        if not _amz_allowed():
+            return jsonify({'error': 'not allowed'}), 403
+        dry = (request.get_json(silent=True) or {}).get('dry_run', True) is not False
+        if not _amz_start_production(dry):
+            return jsonify({'ok': False, 'detail': 'a run is already going'}), 409
+        return jsonify({'ok': True, 'started': True, 'dry_run': dry}), 202
 
     @app.route('/admin/amazon/leftovers', methods=['POST', 'OPTIONS'])
     def admin_amazon_leftovers():
@@ -26190,6 +26268,9 @@ try:
                     out = _amazon_agent.follow_up_transcal()
                     if (out or {}).get('done'):
                         print(f"[Amazon] Transcal follow-ups: {out['done']}", flush=True)
+                    # the weekly production check, Monday morning New York (Dec 1 2026)
+                    if _amazon_agent.production_due() and _amz_start_production(False):
+                        print('[Amazon] weekly production check started', flush=True)
             except Exception as e:
                 print(f'[Amazon] follow-ups: {type(e).__name__}: {e}', flush=True)
 
