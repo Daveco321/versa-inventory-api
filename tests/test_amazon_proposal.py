@@ -95,12 +95,16 @@ class EmailTests(unittest.TestCase):
         _s, body, text = self.email(single_m=144)                    # only 4 single M cartons free
         self.assertIn('Waiting for a later shipment:\nEvery carton type ships as 5 or more identical cartons, so the '
                       'placement fee is $0. These could not make that this time:\n'
-                      f'- {BASE} size M: only 4 free at Transcal.', text)
+                      f'- {BASE}: only M 4 cartons free at Transcal.', text)
         self.assertIn('<b>Waiting for a later shipment</b>', body)
-        held = [{'base': 'AMZZ1', 'what': 'S', 'why': 'x'}, {'base': 'AMZZ1', 'what': 'XL', 'why': 'x'},
-                {'base': 'AMZZ1', 'what': 'prepacks', 'why': 'y'}, {'base': 'AMZZ2', 'what': 'M', 'why': 'x'}]
-        self.assertEqual(['AMZZ1 sizes S and XL: x.', 'AMZZ1 prepacks: y.', 'AMZZ2 size M: x.'],
-                         M.waiting_lines({'held': held}))
+        held = [{'base': 'AMZZ1', 'what': 'XL', 'why': 'x'}, {'base': 'AMZZ1', 'what': 'S', 'why': 'x'},
+                {'base': 'AMZZ1', 'what': 'prepacks', 'why': 'y'}, {'base': 'AMZZ2', 'what': 'M', 'why': 'x'},
+                {'base': 'AMZZ3', 'what': 'L', 'why': 'only 4 free at Transcal'},
+                {'base': 'AMZZ3', 'what': 'S', 'why': 'only 2 free at Transcal'},
+                {'base': 'AMZZ4', 'what': 'prepacks', 'why': 'only 3 free at Transcal'}]
+        self.assertEqual(['AMZZ1 sizes S and XL: x.', 'AMZZ1 prepacks: y.', 'AMZZ2 size M: x.',
+                          'AMZZ3: only S 2 and L 4 cartons free at Transcal.',
+                          'AMZZ4 prepacks: only 3 free at Transcal.'], M.waiting_lines({'held': held}))
 
     def test_html_is_escaped(self):
         _s, body, _t = self.email(meta_for=lambda b: {'brand': 'A&B <x>'})

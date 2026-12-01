@@ -24,6 +24,8 @@ import io
 import re
 from datetime import date, datetime
 
+import amazon_skus as K
+
 COLUMNS = ('Warehouse SKU', 'Amazon SKU', 'Size', 'Brand', 'Color', 'Fit', 'Fabrication', 'Packed as',
            'Qty Selected', '# of box', 'At Amazon now', 'Sold last 30 days', 'Days left', 'Why')
 WIDTHS = (26, 26, 7, 16, 26, 14, 30, 28, 12, 9, 13, 15, 10, 60)
@@ -268,18 +270,34 @@ def _and(items):
     return items[0] if len(items) == 1 else ', '.join(items[:-1]) + ' and ' + items[-1]
 
 
+_ONLY_FREE = re.compile(r'^only (\d+) free at Transcal$')
+
+
 def waiting_lines(plan):
     """Carton types left for a later shipment because they could not go as 5+ identical cartons
-    (Amazon's rule for a $0 placement fee): one line per style and reason."""
-    groups = {}
-    for h in plan.get('held') or []:
-        groups.setdefault((h['base'], h['why']), []).append(h['what'])
+    (Amazon's rule for a $0 placement fee). One line per style: the sizes Transcal has too few of
+    ('AMZZ1: only S 2 and L 4 cartons free at Transcal.'), then one line per other reason."""
+    held = plan.get('held') or []
+    free, groups = {}, {}
+    for h in held:
+        m = _ONLY_FREE.match(str(h.get('why') or ''))
+        if m and h['what'] != 'prepacks':
+            free.setdefault(h['base'], []).append((h['what'], int(m.group(1))))
+        else:
+            groups.setdefault((h['base'], h['why']), []).append(h['what'])
     out = []
-    for (base, why), whats in groups.items():
-        sizes = [w for w in whats if w != 'prepacks']
-        bits = (['prepacks'] if 'prepacks' in whats else []) + (
-            [('size ' if len(sizes) == 1 else 'sizes ') + _and(sizes)] if sizes else [])
-        out.append(f"{base} {' and '.join(bits)}: {why}.")
+    for base in dict.fromkeys(h['base'] for h in held):
+        if base in free:
+            sizes = sorted(free[base], key=lambda x: K.size_rank(x[0]))
+            out.append(f"{base}: only {_and([f'{s} {n}' for s, n in sizes])} "
+                       f"carton{'' if len(sizes) == 1 and sizes[0][1] == 1 else 's'} free at Transcal.")
+        for (b, why), whats in groups.items():
+            if b != base:
+                continue
+            sizes = sorted((w for w in whats if w != 'prepacks'), key=K.size_rank)
+            bits = (['prepacks'] if 'prepacks' in whats else []) + (
+                [('size ' if len(sizes) == 1 else 'sizes ') + _and(sizes)] if sizes else [])
+            out.append(f"{base} {' and '.join(bits)}: {why}.")
     return out
 
 
@@ -337,8 +355,9 @@ def proposal_email(plan, when=None, fcs=None, ref=None, extra=None, costs=None, 
     lines += extra + ([''] if extra else [])
     lines += [f'{k}: {v}' for k, v in summary] + ['']
     for base, look, packs, ctn, units, sold, at_amz, days_txt in rows:
+        left = '' if not days_txt else (', out of stock' if days_txt == 'out' else f', days left {days_txt}')
         lines.append(f'{base}' + (f' ({look})' if look else '') + f': {packs}. {ctn} cartons, {units:,} units. '
-                     f'Sold {sold:,} in 30 days, {at_amz:,} at Amazon' + (f', days left {days_txt}' if days_txt else '') + '.')
+                     f'Sold {sold:,} in 30 days, {at_amz:,} at Amazon{left}.')
     if heads:
         lines += ['', 'Heads-up:'] + [f'- {h}' for h in heads]
     if waiting:
