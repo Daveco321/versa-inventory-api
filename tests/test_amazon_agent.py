@@ -46,34 +46,45 @@ class FakeInbound:
     ready_window_start = staticmethod(I.ready_window_start)
     ticket_shipments = staticmethod(I.ticket_shipments)
 
-    def __init__(self, fail_create=False, box_list=True, fee=0.0):
-        self.created, self.cancelled, self.confirmed, self.minimums = [], [], [], []
+    def __init__(self, fail_create=False, box_list=True, fee=0.0, leftover_fee=25.0, fail_leftovers=False):
+        self.created, self.cancelled, self.confirmed, self.minimums, self.kinds = [], [], [], [], []
         self.fail_create = fail_create
         self.box_list = box_list
-        self.fee = fee
+        self.fee = fee                          # placement fee of the main draft (0 under the $0 rule)
+        self.leftover_fee = leftover_fee        # the leftover draft pays one
+        self.fail_leftovers = fail_leftovers
 
-    def create_draft(self, client, name, source, cartons, box_spec, ready, min_identical=1):
+    def create_draft(self, client, name, source, cartons, box_spec, ready, min_identical=1, free_only=True):
         self.minimums.append(min_identical)
         if self.fail_create:
             raise self.fail_create if isinstance(self.fail_create, Exception) else I.InboundError(
                 'placement options', 'Amazon refused')
+        if self.fail_leftovers and not free_only:
+            raise I.InboundError('placement options', 'Amazon refused the small one')
         self.created.append([c.warehouse_sku for c in cartons])
+        self.kinds.append('free' if free_only else 'leftovers')
         n = len(self.created)
-        return {'inbound_plan_id': f'wf{n}', 'placement_option_id': f'pl{n}', 'placement_fee': self.fee,
-                'shipping_cost': 42.5, 'warnings': [], 'shipments': [
-                    {'shipment_id': f'sh{n}', 'fc': 'SWF2', 'address': {'line1': '557 Tuckahoe Road', 'line2': '',
-                                                                       'city': 'Yonkers', 'state': 'NY', 'zip': '10710'},
+        fc, addr = (('SWF2', {'line1': '557 Tuckahoe Road', 'line2': '', 'city': 'Yonkers', 'state': 'NY', 'zip': '10710'})
+                    if free_only else
+                    ('RDU2', {'line1': '2150 US HWY 70 Business West', 'line2': '', 'city': 'Smithfield', 'state': 'NC',
+                              'zip': '27577'}))
+        return {'inbound_plan_id': f'wf{n}', 'placement_option_id': f'pl{n}', 'kind': 'free' if free_only else 'leftovers',
+                'placement_fee': self.fee if free_only else self.leftover_fee,
+                'shipping_cost': 42.5 if free_only else 10.0, 'warnings': [], 'shipments': [
+                    {'shipment_id': f'sh{n}', 'fc': fc, 'address': addr,
                      'address_source': 'label-verified', 'cartons': [[c.warehouse_sku, c.contents] for c in cartons],
-                     'transport_option_id': f'to{n}', 'carrier': 'UPS', 'shipping_cost': 42.5}]}
+                     'transport_option_id': f'to{n}', 'carrier': 'UPS', 'shipping_cost': 42.5 if free_only else 10.0}]}
 
     def confirm_draft(self, client, draft):
         self.confirmed.append(draft['inbound_plan_id'])
         cartons = draft['shipments'][0]['cartons']
-        boxes = [{'box_id': f'FBATESTZZZZU{i + 1:06d}', 'quantity': 1, 'length': 24, 'width': 18, 'height': 9, 'weight': 22,
+        conf = 'FBATESTZZZZ' if draft.get('kind', 'free') == 'free' else 'FBATESTLEFT'
+        boxes = [{'box_id': f'{conf}U{i + 1:06d}', 'quantity': 1, 'length': 24, 'width': 18, 'height': 9, 'weight': 22,
                   'items': [{'msku': m, 'asin': 'B0ZZ', 'fnsku': 'B0ZZ', 'quantity': q} for m, q in contents.items()]}
                  for i, (_wh, contents) in enumerate(cartons)] if self.box_list else []
-        return {'shipments': [{'shipment_id': draft['shipments'][0]['shipment_id'], 'confirmation_id': 'FBATESTZZZZ',
-                               'fc': 'SWF2', 'address': draft['shipments'][0]['address'], 'address_source': 'label-verified',
+        return {'shipments': [{'shipment_id': draft['shipments'][0]['shipment_id'], 'confirmation_id': conf,
+                               'fc': draft['shipments'][0]['fc'], 'address': draft['shipments'][0]['address'],
+                               'address_source': 'label-verified',
                                'boxes': len(cartons), 'labels_pdf': b'%PDF fake', 'box_list': boxes}], 'warnings': []}
 
     def cancel_draft(self, client, plan_id):
@@ -81,10 +92,11 @@ class FakeInbound:
 
 
 class Harness:
-    def __init__(self, connected=True, configured=True, fail_create=False, box_list=True, stock=None, fee=0.0):
+    def __init__(self, connected=True, configured=True, fail_create=False, box_list=True, stock=None, fee=0.0,
+                 fail_leftovers=False):
         self.store = {}
         self.sent = []
-        self.inbound = FakeInbound(fail_create, box_list, fee)
+        self.inbound = FakeInbound(fail_create, box_list, fee, fail_leftovers=fail_leftovers)
         rows = stock or [P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU902SLS', 360, 0)]
         self.agent = A.Agent({
             'client': (lambda: object()) if connected else (lambda: None),
@@ -226,11 +238,15 @@ class ReplyTests(unittest.TestCase):
         self.assertTrue(any(w.startswith('AMZZSU901SLS') for w in new))
         self.assertIn('AMZZSU902SLS cut to 6 cartons', self.h.sent[0]['html'])
 
-    def test_a_cut_under_five_cartons_leaves_the_style_out_and_says_why(self):
+    def test_a_cut_under_five_cartons_goes_in_the_leftover_shipment_and_says_so(self):
         out = self.h.agent.handle_reply(DAVID, self.subject, 'only 2 cartons of AMZZSU902SLS')
         self.assertEqual('proposed', out['status'])
-        self.assertFalse(any(w.startswith('AMZZSU902SLS') for w in self.h.inbound.created[-1]))
-        self.assertIn('AMZZSU902SLS left out, because 2 cartons is under the 5 identical cartons', self.h.sent[0]['html'])
+        free, left = self.h.inbound.created[-2:]
+        self.assertFalse(any(w.startswith('AMZZSU902SLS') for w in free))
+        self.assertEqual(['AMZZSU902SLS', 'AMZZSU902SLS'], left)
+        self.assertEqual(['free', 'leftovers'], self.h.inbound.kinds[-2:])
+        self.assertIn('AMZZSU902SLS cut to 2 cartons. That is under 5 identical cartons, so they go in the leftover '
+                      'shipment, which pays a placement fee', self.h.sent[0]['html'])
 
     def test_a_style_not_on_the_shipment_changes_nothing(self):
         out = self.h.agent.handle_reply(DAVID, self.subject, 'drop AMZZSU999SLS')
@@ -319,6 +335,64 @@ class SwitchAndPreviewTests(unittest.TestCase):
         self.assertIn('UPS only with a $0 placement fee', h.sent[0]['html'])
         self.assertEqual('', A._breaks_rules({'placement_fee': 0, 'shipments': [{'carrier': 'United Parcel Service Inc.'}]}))
         self.assertIn('instead of UPS', A._breaks_rules({'placement_fee': 0, 'shipments': [{'carrier': 'FedEx'}]}))
+
+    def test_leftovers_go_in_a_second_draft_that_pays_the_fee(self):
+        # 4 single M cartons of 901: fewer than 5 at Transcal, so they go apart (David, Dec 1 2026)
+        h = Harness(stock=[P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU901SLS-1515.53233', 144, 0),
+                           P.StockRow('AMZZSU902SLS', 360, 0)])
+        self.assertEqual('proposed', h.agent.run(NOW)['status'])
+        self.assertEqual(['free', 'leftovers'], h.inbound.kinds)
+        self.assertEqual([5, 1], h.inbound.minimums)
+        self.assertEqual(['AMZZSU901SLS-1515.53233'] * 3, h.inbound.created[1])   # only what Amazon is short
+        self.assertTrue(all('-' not in w for w in h.inbound.created[0]))          # the $0 shipment: prepacks only
+        mail = h.sent[0]
+        for part in ('Shipment 1: no placement fee', 'Shipment 2: leftovers, with a placement fee',
+                     'UPS $10.00 + placement fee $25.00 = $35.00', 'Placement fee $0.00.', 'NO LEFTOVERS',
+                     'RDU2 in Smithfield, NC: 3 cartons'):
+            self.assertIn(part, mail['html'])
+        ticket = base64.b64decode(mail['attachments'][1]['content'])
+        import openpyxl
+        refs = {c.value for c in openpyxl.load_workbook(io.BytesIO(ticket))['Order Import Template']['A'] if c.value}
+        self.assertTrue({'PENDING-SWF2-A', 'PENDING-RDU2-B'} <= refs)              # one ticket, letters run on
+        subject = 'Re: ' + mail['subject']
+        h.sent.clear()
+        out = h.agent.handle_reply(DAVID, subject, 'YES')
+        self.assertEqual('sent', out['status'])
+        self.assertEqual(['wf1', 'wf2'], h.inbound.confirmed)
+        to_transcal = h.sent[0]
+        self.assertEqual(['Transcal Pick Ticket 11.23 - Amazon (2 FBA).xlsx', 'FBATESTZZZZ box labels.pdf',
+                          'FBATESTLEFT box labels.pdf', 'FBATESTZZZZ.csv', 'FBATESTLEFT.csv'], to_transcal['files'])
+        self.assertEqual('Original Brands - Amazon Shipment 828 pieces', to_transcal['subject'])
+        self.assertNotIn('only prepacked units', to_transcal['html'])
+
+    def test_no_leftovers_sends_only_the_free_shipment(self):
+        h = Harness(stock=[P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU901SLS-1515.53233', 144, 0),
+                           P.StockRow('AMZZSU902SLS', 360, 0)])
+        h.agent.run(NOW)
+        subject = 'Re: ' + h.sent[0]['subject']
+        h.sent.clear()
+        out = h.agent.handle_reply(DAVID, subject, 'No leftovers please')
+        self.assertEqual('proposed', out['status'])                     # "no leftovers" is not a NO
+        self.assertEqual(['wf1', 'wf2'], h.inbound.cancelled)
+        self.assertEqual(['free', 'leftovers', 'free'], h.inbound.kinds)
+        self.assertIn('the leftover shipment is dropped, so there is no placement fee', h.sent[0]['html'])
+        self.assertNotIn('NO LEFTOVERS', h.sent[0]['html'])
+
+    def test_a_leftover_draft_amazon_refuses_still_sends_the_free_one(self):
+        h = Harness(stock=[P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU901SLS-1515.53233', 144, 0),
+                           P.StockRow('AMZZSU902SLS', 360, 0)], fail_leftovers=True)
+        self.assertEqual('proposed', h.agent.run(NOW)['status'])
+        self.assertEqual(['free'], h.inbound.kinds)
+        self.assertIn('The leftover shipment could not be set up at Amazon', h.sent[0]['html'])
+        self.assertIn('Amazon refused the small one', h.sent[0]['html'])
+        self.assertEqual(20, h.store['state']['proposals']['A1123a']['totals']['cartons'])
+
+    def test_a_leftover_draft_may_carry_a_fee_but_not_another_carrier(self):
+        self.assertEqual('', A._breaks_rules({'kind': 'leftovers', 'placement_fee': 61.2, 'shipments': [{'carrier': 'UPS'}]}))
+        self.assertIn('placement fee', A._breaks_rules({'kind': 'free', 'placement_fee': 61.2, 'shipments': []}))
+        self.assertIn('instead of UPS', A._breaks_rules({'kind': 'leftovers', 'placement_fee': 5,
+                                                         'shipments': [{'carrier': 'Other Freight'}]}))
+        self.assertEqual([{'x': 1}], A._drafts({'draft': {'x': 1}}))                # a proposal from before Dec 1
 
     def test_cancel_the_waiting_draft(self):
         h = Harness()

@@ -11,10 +11,15 @@ in placement fees". Amazon's free placement ("Amazon-optimized splits", usually 
 5 or more identical cartons of every carton type, so a plan that breaks that is never sent to
 Amazon, only a $0 placement option is ever taken, and only Amazon's partnered UPS quotes are used.
 When Amazon offers no such option the draft is cancelled and RuleError says why.
+The one exception (David, same day): cartons Transcal has fewer than 5 of go in a separate
+LEFTOVER draft (free_only=False) that may pay a placement fee; it takes the cheapest total
+(placement fee + UPS), still UPS only, so the fees stay apart from the $0 shipment.
 
-    create_draft(client, name, source_address, cartons, box_spec, ready_start, min_identical=5)
-        createInboundPlan -> packing option -> box contents -> the $0 placement option
-        -> UPS partnered small-parcel quotes. Returns a JSON-safe draft; confirms NOTHING.
+    create_draft(client, name, source_address, cartons, box_spec, ready_start, min_identical=5,
+                 free_only=True)
+        createInboundPlan -> packing option -> box contents -> the $0 placement option (or, for
+        leftovers, the cheapest total) -> UPS partnered small-parcel quotes. Returns a JSON-safe
+        draft with kind 'free' or 'leftovers'; confirms NOTHING.
     confirm_draft(client, draft)
         confirmPlacementOption -> confirmTransportationOptions -> FBA shipment ids -> box labels.
     cancel_draft(client, inbound_plan_id)
@@ -297,14 +302,16 @@ def short_types(cartons, minimum):
     return out
 
 
-def create_draft(client, name, source_address, cartons, box_spec, ready_start, label_default='NONE', min_identical=5):
+def create_draft(client, name, source_address, cartons, box_spec, ready_start, label_default='NONE', min_identical=5,
+                 free_only=True):
     """Set up an UNCONFIRMED inbound plan for these cartons and price it. Confirms nothing.
     source_address: Amazon AddressInput dict (Transcal). box_spec: {'length','width','height',
     'weight_lb'} for a 36-pc carton, or a function warehouse SKU -> that dict.
-    Only a $0 placement option is taken (Amazon's free split, David Dec 1 2026); when Amazon
-    offers several, each is priced with its partnered UPS quotes and the cheapest UPS wins.
-    A carton type with fewer than min_identical identical cartons stops the plan before
-    Amazon is asked. Returns a JSON-safe draft dict."""
+    free_only (the main shipment): only a $0 placement option is taken (Amazon's free split,
+    David Dec 1 2026); when Amazon offers several, the cheapest UPS wins. free_only=False (the
+    leftovers, fewer than 5 cartons at Transcal): every offered option is priced and the
+    cheapest total (placement fee + UPS) wins. A carton type with fewer than min_identical
+    identical cartons stops the plan before Amazon is asked. Returns a JSON-safe draft dict."""
     spec_of = _spec_of(box_spec)
     if not cartons:
         raise InboundError('plan', 'no cartons')
@@ -333,6 +340,7 @@ def create_draft(client, name, source_address, cartons, box_spec, ready_start, l
     warnings += w
     plan_id = r.get('inboundPlanId')
     draft = {'inbound_plan_id': plan_id, 'name': str(name)[:40], 'warnings': warnings,
+             'kind': 'free' if free_only else 'leftovers',
              'owners': {m: list(v) for m, v in owners.items()},
              'box_spec': dict(box_spec) if not callable(box_spec) else None}
     try:
@@ -392,15 +400,18 @@ def create_draft(client, name, source_address, cartons, box_spec, ready_start, l
             raise InboundError('placement options', 'Amazon offered no placement option')
         draft['placement_offers'] = sorted(({'shipments': len(o['shipmentIds']), 'fee': _net_fee(o)} for o in offered),
                                            key=lambda x: (x['fee'], -x['shipments']))
-        free = [o for o in offered if _net_fee(o) <= FREE]          # $0 placement only (David, Dec 1 2026)
-        if not free:
-            cheapest = draft['placement_offers'][0]
-            raise RuleError('placement options',
-                            f"Amazon offered no placement without a fee. The cheapest was ${cheapest['fee']:,.2f} for "
-                            f"{cheapest['shipments']} warehouse{'' if cheapest['shipments'] == 1 else 's'}")
-        offered = sorted(free, key=lambda o: -len(o['shipmentIds']))[:MAX_PLACEMENTS_PRICED]
+        if free_only:
+            free = [o for o in offered if _net_fee(o) <= FREE]      # $0 placement only (David, Dec 1 2026)
+            if not free:
+                cheapest = draft['placement_offers'][0]
+                raise RuleError('placement options',
+                                f"Amazon offered no placement without a fee. The cheapest was ${cheapest['fee']:,.2f} "
+                                f"for {cheapest['shipments']} warehouse{'' if cheapest['shipments'] == 1 else 's'}")
+            offered = sorted(free, key=lambda o: -len(o['shipmentIds']))[:MAX_PLACEMENTS_PRICED]
+        else:                                               # leftovers: the fee is expected, the total decides
+            offered = sorted(offered, key=lambda o: (_net_fee(o), len(o['shipmentIds'])))[:MAX_PLACEMENTS_PRICED]
         choices, last_error = [], None
-        for o in offered:                                   # UPS for every $0 option: the cheapest UPS wins
+        for o in offered:                                   # UPS for every option priced: the cheapest total wins
             try:
                 _, w = _post_and_wait(client, f'{API}/inboundPlans/{plan_id}/transportationOptions',
                                       'generateTransportationOptions', 'UPS quotes', body={
@@ -420,7 +431,7 @@ def create_draft(client, name, source_address, cartons, box_spec, ready_start, l
             choices.append({'option': o, 'picks': option_picks, 'fee': _net_fee(o), 'ups': ups})
         if not choices:
             raise last_error or RuleError('UPS quotes', 'Amazon offered no partnered UPS quote')
-        best = min(choices, key=lambda c: (round(c['fee'] + c['ups'], 2), -len(c['option']['shipmentIds'])))
+        best = min(choices, key=lambda c: (round(c['fee'] + c['ups'], 2), len(c['option']['shipmentIds'])))
         placement, picks = best['option'], best['picks']
         draft.update(placement_option_id=placement['placementOptionId'], placement_fee=best['fee'],
                      currency=_currency(placement))

@@ -37,7 +37,14 @@ How a style is judged (David's team model, the Sep 2026 Q4 replens):
                  "Amazon-optimized" split; every 5-warehouse shipment Jul-Sep 2026 had it). A type
                  that needs fewer is raised to 5 when Transcal has 5 free, the style's cap has
                  room, and (one size) 5 cartons are not more than a year of that size's sales.
-                 Otherwise it waits for a later shipment and plan['held'] says why.
+    leftovers    when Transcal has fewer than 5 cartons of a type, what Amazon needs of it goes
+                 in a SECOND shipment that pays the placement fee (David, Dec 1 2026: "it CAN
+                 ignore the 5 carton rule if we dont have enough in the warehouse ... make those
+                 into 1 shipment with placement fees. this way we can seperate which ones will
+                 have a placement and which dont"). plan['cartons'] = the $0 shipment,
+                 plan['leftovers'] = the shipment with a fee, plan['totals'] = both.
+                 Anything else short of 5 (a slow size, a style nearly at its target) waits for
+                 a later shipment, and plan['held'] says why.
     never sent   -V partial cartons, store accounts' stock (non-AM), AMNASU201WH1/WH2/WH3,
                  sizes without an active Amazon listing
 """
@@ -60,6 +67,7 @@ DEFAULTS = {
     'cap_at_target': True,
     'min_identical_cartons': 5,     # Amazon's free split needs 5+ identical cartons of each carton type
     'round_up_max_days': 365,       # a size is raised to 5 cartons only if that is at most this many days of its sales
+    'leftover_shipment': True,      # types Transcal has fewer than 5 of go in a second shipment that pays the fee
 }
 
 
@@ -212,6 +220,7 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
     w = float(cfg['velocity_weight'])
     minimum = min_cartons(settings)
     max_days = cfg.get('round_up_max_days')
+    use_leftovers = bool(cfg.get('leftover_shipment', True)) and minimum > 1
 
     # Amazon side, by style and letter size
     by_base = {}
@@ -241,7 +250,7 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
             continue
         singles.setdefault(parts.base, {}).setdefault(size, []).append([sku, free])
 
-    styles, cartons, skipped, held_list = [], [], [], []
+    styles, cartons, leftovers, skipped, held_list = [], [], [], [], []
     bases = sorted(set(pool) | set(singles))
     for base in bases:
         free_total = pool.get(base, 0) + sum(f for rows in singles.get(base, {}).values() for _s, f in rows)
@@ -287,8 +296,8 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
         target_size = {s: listing for s, listing in ((s, _pick_listing(sizes.get(s, []))) for s in all_sizes) if listing}
         notes, held = [], []
 
-        # 1) prepack cartons from the style's pool
-        k = 0
+        # 1) prepack cartons from the style's pool (k for the $0 shipment, k_left for the leftovers)
+        k = k_left = 0
         pool_cartons = pool.get(base, 0) // K.CARTON_UNITS
         if ratio and pool_cartons:
             missing = sorted((s for s in ratio if s not in target_size), key=K.size_rank)
@@ -300,7 +309,9 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
                 capped = cap is not None and want > cap
                 if capped:
                     want = cap
-                if 0 < want < minimum:
+                if 0 < want < minimum and pool_cartons < minimum and use_leftovers:
+                    k_left = want                          # Transcal has fewer than 5: the leftover shipment
+                elif 0 < want < minimum:
                     k, why = _round_up(want, minimum, pool_cartons, cap, at_amazon, velocity, max_days, False)
                     if not k:
                         held.append({'what': 'prepacks', 'cartons': want, 'why': why})
@@ -310,19 +321,22 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
                         notes.append(f'held to {cap} cartons so Amazon reaches about its {target:,} target')
         elif pool_cartons and not ratio:
             notes.append('prepack not sent: no prepack rule matches this style')
-        sent = {s: k * ratio.get(s, 0) for s in all_sizes} if (k and ratio) else {s: 0 for s in all_sizes}
-        style_cartons = []
+        sent = ({s: (k + k_left) * ratio.get(s, 0) for s in all_sizes} if ((k or k_left) and ratio)
+                else {s: 0 for s in all_sizes})
+        style_cartons, style_leftovers = [], []
         lines = []
-        if k:
+        for n, leftover in ((k, False), (k_left, True)):
+            if not n:
+                continue
             contents = {target_size[s].sku: ratio[s] for s in sorted(ratio, key=K.size_rank)}
-            style_cartons += [Carton(base, contents) for _ in range(k)]
+            (style_leftovers if leftover else style_cartons).extend(Carton(base, contents) for _ in range(n))
             for s in sorted(ratio, key=K.size_rank):
                 lines.append({'warehouse_sku': base, 'amazon_sku': target_size[s].sku, 'size': s,
-                              'kind': 'prepack', 'units': k * ratio[s], 'cartons': k})
+                              'kind': 'prepack', 'units': n * ratio[s], 'cartons': n, 'leftover': leftover})
 
         # 2) single-size cartons for sizes still short, the neediest first (it matters once the cap
         #    bites); each size goes as at least `minimum` identical cartons or waits
-        room = None if cap is None else cap - k
+        room = None if cap is None else cap - k - k_left
         for s in sorted(all_sizes, key=lambda z: (-(need.get(z, 0) - sent.get(z, 0)), K.size_rank(z))):
             short = need.get(s, 0) - sent.get(s, 0)
             if short <= 0:
@@ -339,13 +353,18 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
             want = wanted if room is None else min(wanted, room)
             if want <= 0:
                 continue                               # the style's cap is used up
+            leftover = False
             if want < minimum:
                 if short < K.CARTON_UNITS:
                     continue                           # short less than one carton: never worth 5
-                want, why = _round_up(want, minimum, available, room, at_amz.get(s, 0), sold.get(s, 0), max_days, True)
-                if not want:
-                    held.append({'what': s, 'cartons': wanted, 'why': why})
-                    continue
+                if available < minimum and use_leftovers:
+                    leftover = True                    # Transcal has fewer than 5: the leftover shipment
+                else:
+                    want, why = _round_up(want, minimum, available, room, at_amz.get(s, 0), sold.get(s, 0),
+                                          max_days, True)
+                    if not want:
+                        held.append({'what': s, 'cartons': wanted, 'why': why})
+                        continue
             for row in rows:
                 if want <= 0:
                     break
@@ -357,34 +376,38 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
                 if room is not None:
                     room -= n
                 sent[s] = sent.get(s, 0) + n * K.CARTON_UNITS
-                style_cartons += [Carton(row[0], {listing.sku: K.CARTON_UNITS}) for _ in range(n)]
+                (style_leftovers if leftover else style_cartons).extend(
+                    Carton(row[0], {listing.sku: K.CARTON_UNITS}) for _ in range(n))
                 lines.append({'warehouse_sku': row[0], 'amazon_sku': listing.sku, 'size': s,
-                              'kind': 'single', 'units': n * K.CARTON_UNITS, 'cartons': n})
+                              'kind': 'single', 'units': n * K.CARTON_UNITS, 'cartons': n, 'leftover': leftover})
 
         held_list += [dict(h, base=base) for h in held]
-        if not style_cartons:
+        if not style_cartons and not style_leftovers:
             reason = '; '.join(notes + [f"{h['what']} wait ({h['why']})" for h in held])
             skipped.append({'base': base, 'reason': reason or 'the sizes Amazon needs are not free at Transcal'})
             continue
-        lines.sort(key=lambda ln: (ln['kind'] != 'prepack', K.size_rank(ln['size'])))
+        lines.sort(key=lambda ln: (ln['leftover'], ln['kind'] != 'prepack', K.size_rank(ln['size'])))
         for ln in lines:
             s = ln['size']
             ln['at_amazon'] = at_amz.get(s, 0)
             ln['sold30'] = sold.get(s, 0)
             ln['days_left'] = _days(at_amz.get(s, 0), sold.get(s, 0))
-        units = sum(c.units for c in style_cartons)
+        every = style_cartons + style_leftovers
         styles.append({'base': base, 'fit': fit, 'tier': tier, 'target': target, 'velocity': velocity,
                        'at_amazon': at_amazon, 'days_left': days, 'gap': gap, 'cap': cap,
                        'free_cartons': free_total // K.CARTON_UNITS,
-                       'prepack_cartons': k, 'single_cartons': len(style_cartons) - k,
-                       'cartons': len(style_cartons), 'units': units, 'lines': lines, 'notes': notes,
+                       'prepack_cartons': k + k_left, 'single_cartons': len(every) - k - k_left,
+                       'leftover_cartons': len(style_leftovers),
+                       'cartons': len(every), 'units': sum(c.units for c in every), 'lines': lines, 'notes': notes,
                        'held': held, 'why': why_text(velocity, at_amazon, days, tier, target)})
         cartons += style_cartons
+        leftovers += style_leftovers
 
     styles.sort(key=lambda st: (st['days_left'] if st['days_left'] is not None else 10 ** 6, st['base']))
-    return {'styles': styles, 'cartons': cartons, 'skipped': skipped, 'unreadable_sizes': unreadable,
-            'held': held_list, 'min_cartons': minimum,
-            'totals': {'styles': len(styles), 'cartons': len(cartons), 'units': sum(c.units for c in cartons)}}
+    every = cartons + leftovers
+    return {'styles': styles, 'cartons': cartons, 'leftovers': leftovers, 'skipped': skipped,
+            'unreadable_sizes': unreadable, 'held': held_list, 'min_cartons': minimum,
+            'totals': {'styles': len(styles), 'cartons': len(every), 'units': sum(c.units for c in every)}}
 
 
 def why_text(velocity, at_amazon, days, tier, target):

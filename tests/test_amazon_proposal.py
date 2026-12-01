@@ -47,8 +47,19 @@ class SkuListTests(unittest.TestCase):
         self.assertEqual(['Total', 576, 16], [total[0], total[col['Qty Selected']], total[col['# of box']]])
         single = [r for r in body if r[col['Warehouse SKU']] == f'{BASE}-1515.53233'][0]
         self.assertEqual('36 of size M', single[col['Packed as']])
-        self.assertEqual([216, 6, 10, 100, 3], single[col['Qty Selected']:col['Days left'] + 1])
+        self.assertEqual([216, 6, 'No placement fee', 10, 100, 3], single[col['Qty Selected']:col['Days left'] + 1])
         self.assertTrue(any(str(m) == 'A3:A7' or str(m).startswith('A2:') for m in ws.merged_cells.ranges))
+
+    def test_leftover_lines_say_so_and_get_their_own_subtotal(self):
+        import openpyxl
+        ws = openpyxl.load_workbook(io.BytesIO(M.sku_list_xlsx(sample_plan(144), META.get))).active
+        col = {name: i for i, name in enumerate(M.COLUMNS)}
+        rows = [[c.value for c in r] for r in ws.iter_rows(min_row=2)]
+        single = [r for r in rows if r[col['Warehouse SKU']] == f'{BASE}-1515.53233'][0]
+        self.assertEqual('Leftovers, fee', single[col['Shipment']])
+        self.assertEqual(['Total, no placement fee', 360, 10], [rows[-3][0], rows[-3][col['Qty Selected']], rows[-3][col['# of box']]])
+        self.assertEqual(['Total, leftovers, fee', 144, 4], [rows[-2][0], rows[-2][col['Qty Selected']], rows[-2][col['# of box']]])
+        self.assertEqual(['Total', 504, 14], [rows[-1][0], rows[-1][col['Qty Selected']], rows[-1][col['# of box']]])
 
     def test_filename(self):
         self.assertEqual('Amazon SKU List 11.23.xlsx', M.sku_list_filename(date(2026, 11, 23)))
@@ -57,8 +68,8 @@ class SkuListTests(unittest.TestCase):
 class EmailTests(unittest.TestCase):
 
     def email(self, **kw):
-        args = dict(fcs=[{'fc': 'TST1', 'city': 'TESTVILLE', 'state': 'ca', 'cartons': 16, 'units': 576}],
-                    costs={'placement_fee': 0, 'shipping': 57.6, 'warehouses': 1},
+        args = dict(parts=[{'kind': 'free', 'placement_fee': 0, 'shipping': 57.6,
+                            'fcs': [{'fc': 'TST1', 'city': 'TESTVILLE', 'state': 'ca', 'cartons': 16, 'units': 576}]}],
                     meta_for=META.get, cartons_line='24x18x9 in, 22 lb.',
                     expires=datetime(2026, 11, 26, 13, 0))
         plan = sample_plan(kw.pop('single_m', 216))
@@ -69,7 +80,9 @@ class EmailTests(unittest.TestCase):
         subject, body, text = self.email()
         self.assertEqual('Amazon shipment for your OK: 16 cartons, 576 units (11/23)', subject)
         self.assertIn('Nothing has been sent yet.', text)
-        self.assertIn('Amazon warehouse: TST1 in Testville, CA: 16 cartons, 576 units', text)
+        self.assertIn('Shipment: 16 cartons, 576 units, 1 style, from Transcal.', text)
+        self.assertIn('Amazon warehouse: TST1 in Testville, CA: 16 cartons', text)
+        self.assertNotIn('NO LEFTOVERS', text)                       # one shipment: nothing to drop
         self.assertIn('Cost: UPS $57.60, $0.10 a unit. Placement fee $0.00.', text)
         self.assertNotIn('Other choices', text)                     # $0 placement only: there is no choice to show
         self.assertIn(f'{BASE} (Testbrand, White Solid): 10 prepacks (S4 M8 MT4 L4 LT8 XL8) + by size: M 6. '
@@ -91,12 +104,24 @@ class EmailTests(unittest.TestCase):
         _s, _b, text = self.email(meta_for=lambda b: {})
         self.assertIn('Nothing more is on order.', text)
 
-    def test_carton_types_under_five_are_listed_as_waiting(self):
-        _s, body, text = self.email(single_m=144)                    # only 4 single M cartons free
-        self.assertIn('Waiting for a later shipment:\nEvery carton type ships as 5 or more identical cartons, so the '
-                      'placement fee is $0. These could not make that this time:\n'
-                      f'- {BASE}: only M 4 cartons free at Transcal.', text)
-        self.assertIn('<b>Waiting for a later shipment</b>', body)
+    def test_short_stock_goes_in_the_leftover_shipment(self):
+        parts = [{'kind': 'free', 'placement_fee': 0, 'shipping': 30.0,
+                  'fcs': [{'fc': 'TST1', 'city': 'TESTVILLE', 'state': 'CA', 'cartons': 10, 'units': 360}]},
+                 {'kind': 'leftovers', 'placement_fee': 25.0, 'shipping': 10.0,
+                  'fcs': [{'fc': 'TST2', 'city': 'OTHERTON', 'state': 'NV', 'cartons': 4, 'units': 144}]}]
+        _s, body, text = self.email(single_m=144, parts=parts)      # only 4 single M cartons free
+        for part in ('Total: 14 cartons, 504 units, 1 style, from Transcal, in 2 shipments',
+                     'Shipment 1: 10 cartons, 360 units. No placement fee.',
+                     'Shipment 2: 4 cartons, 144 units. Transcal has fewer than 5 cartons of each of these, so Amazon '
+                     'charges a placement fee.',
+                     'Cost: UPS $10.00 + placement fee $25.00 = $35.00, $0.24 a unit.',
+                     'Amazon warehouse: TST2 in Otherton, NV: 4 cartons',
+                     'Shipment 2: leftovers, with a placement fee:\n'
+                     f'{BASE} (Testbrand, White Solid): by size: M 4. 4 cartons, 144 units.',
+                     'NO LEFTOVERS to send only shipment 1, with no placement fee.'):
+            self.assertIn(part, text)
+        self.assertIn('<b>Shipment 1: no placement fee</b>', body)
+        self.assertNotIn('Waiting for a later shipment', text)
         held = [{'base': 'AMZZ1', 'what': 'XL', 'why': 'x'}, {'base': 'AMZZ1', 'what': 'S', 'why': 'x'},
                 {'base': 'AMZZ1', 'what': 'prepacks', 'why': 'y'}, {'base': 'AMZZ2', 'what': 'M', 'why': 'x'},
                 {'base': 'AMZZ3', 'what': 'L', 'why': 'only 4 free at Transcal'},

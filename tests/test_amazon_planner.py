@@ -77,10 +77,14 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(5, plan(listings(), stock)['totals']['cartons'])
         stock = [P.StockRow(BASE, 360, 300)]                   # 60 free: 1 carton, under Amazon's 5
         res = plan(listings(), stock)
-        self.assertEqual(0, res['totals']['cartons'])
-        self.assertEqual([{'base': BASE, 'what': 'prepacks', 'cartons': 1, 'why': 'only 1 free at Transcal'}], res['held'])
-        self.assertIn('prepacks wait (only 1 free at Transcal)', res['skipped'][0]['reason'])
-        self.assertEqual(1, plan(listings(), stock, min_identical_cartons=1)['totals']['cartons'])   # without the rule
+        self.assertEqual((1, 0, 1), (res['totals']['cartons'], len(res['cartons']), len(res['leftovers'])))
+        self.assertEqual([], res['held'])                      # it goes in the leftover shipment (with a fee)
+        no_leftovers = plan(listings(), stock, leftover_shipment=False)
+        self.assertEqual(0, no_leftovers['totals']['cartons'])
+        self.assertEqual([{'base': BASE, 'what': 'prepacks', 'cartons': 1, 'why': 'only 1 free at Transcal'}],
+                         no_leftovers['held'])
+        self.assertIn('prepacks wait (only 1 free at Transcal)', no_leftovers['skipped'][0]['reason'])
+        self.assertEqual(1, len(plan(listings(), stock, min_identical_cartons=1)['cartons']))   # without the rule
 
     def test_store_account_stock_and_partial_cartons_never_ship(self):
         stock = [P.StockRow('ROZZSU901SLS', 3600, 0), P.StockRow(f'{BASE}-V', 30, 0), P.StockRow('AMZZSU901SLS-V', 72, 0)]
@@ -158,13 +162,31 @@ class FiveCartonTests(unittest.TestCase):
         self.assertEqual([{'base': BASE, 'what': 'S', 'cartons': 2, 'why': '5 cartons would be more than a year of its sales'}],
                          res['held'])
 
-    def test_fewer_than_five_free_waits(self):
-        res = plan(listings(), [P.StockRow(BASE, 360, 0), P.StockRow(M_ROW, 144, 0)])
+    def test_fewer_than_five_free_go_in_the_leftover_shipment(self):
+        # David, Dec 1 2026: what Transcal cannot make 5 of goes in one more shipment that pays the fee
+        stock = [P.StockRow(BASE, 360, 0), P.StockRow(M_ROW, 144, 0)]
+        res = plan(listings(), stock)
         st = res['styles'][0]
-        self.assertEqual((10, 0), (st['prepack_cartons'], st['single_cartons']))
-        self.assertEqual([{'base': BASE, 'what': 'M', 'cartons': 4, 'why': 'only 4 free at Transcal'}], res['held'])
-        self.assertEqual(4, plan(listings(), [P.StockRow(BASE, 360, 0), P.StockRow(M_ROW, 144, 0)],
-                                 min_identical_cartons=1)['styles'][0]['single_cartons'])
+        self.assertEqual((10, 4, 4, 14), (st['prepack_cartons'], st['single_cartons'], st['leftover_cartons'], st['cartons']))
+        self.assertEqual(10, len(res['cartons']))
+        self.assertTrue(all(c.is_prepack for c in res['cartons']))                # the $0 shipment
+        self.assertEqual([M_ROW] * 4, [c.warehouse_sku for c in res['leftovers']])  # the shipment with a fee
+        self.assertEqual({'cartons': 14, 'units': 504, 'styles': 1}, res['totals'])
+        self.assertEqual([], res['held'])
+        self.assertEqual([False] * 6 + [True], [ln['leftover'] for ln in st['lines']])  # $0 lines first
+        held = plan(listings(), stock, leftover_shipment=False)
+        self.assertEqual([{'base': BASE, 'what': 'M', 'cartons': 4, 'why': 'only 4 free at Transcal'}], held['held'])
+        self.assertEqual(4, plan(listings(), stock, min_identical_cartons=1)['styles'][0]['single_cartons'])
+
+    def test_leftovers_need_only_what_amazon_is_short(self):
+        # XL short 3 cartons with 4 free: 3 go as leftovers, not all 4; the cap still holds
+        lst = by_size({'M': 360, 'L': 200, 'XL': 160})
+        stock = [P.StockRow(M_ROW, 216, 0), P.StockRow(XL_ROW, 144, 0)]
+        res = plan(lst, stock)
+        self.assertEqual(['M'] * 5, [c.contents and next(iter(c.contents)).split('-')[1] for c in res['cartons']])
+        self.assertEqual(3, len(res['leftovers']))
+        self.assertEqual({f'{BASE}-XL-FBA': 36}, res['leftovers'][0].contents)
+        self.assertTrue(all(n >= 5 for _c, n, _w in P.carton_types(res['cartons'])))
 
     def test_a_style_within_five_cartons_of_its_target_waits(self):
         res = plan(listings(available=235), [P.StockRow(BASE, 360, 0)])    # 1,410 of 1,512: 3 cartons short

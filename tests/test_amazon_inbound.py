@@ -194,6 +194,21 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(('plSPLIT', 0.0, 900.0), (d['placement_option_id'], d['placement_fee'], d['shipping_cost']))
         self.assertEqual(['SWF2', 'ZZT1'], sorted(x['fc'] for x in d['shipments']))
 
+    def test_the_leftover_draft_takes_the_cheapest_total_and_may_pay_a_fee(self):
+        # cartons Transcal has fewer than 5 of go apart and may pay a placement fee (David, Dec 1 2026)
+        d = I.create_draft(FakeAmazon(split_ups=(500.0, 400.0)), 'Versa agent test leftovers', SOURCE, cartons(), BOX,
+                           '2026-11-24T16:00Z', min_identical=1, free_only=False)
+        self.assertEqual(('leftovers', 'plMINIMAL', 61.2, 30.0), (d['kind'], d['placement_option_id'], d['placement_fee'],
+                                                                 d['shipping_cost']))
+        self.assertEqual(['ONE1'], [x['fc'] for x in d['shipments']])
+        self.assertEqual([(1, 61.2, 30.0, 91.2, True), (2, 0.0, 900.0, 900.0, False)],
+                         sorted(((c['shipments'], c['fee'], c['ups'], c['total'], c['chosen']) for c in d['placement_choices']),
+                                key=lambda c: c[3]))
+        cheap = I.create_draft(FakeAmazon(), 'Versa agent test leftovers', SOURCE, cartons(), BOX, '2026-11-24T16:00Z',
+                               min_identical=1, free_only=False)
+        self.assertEqual(('plSPLIT', 0.0), (cheap['placement_option_id'], cheap['placement_fee']))   # free when cheaper
+        self.assertEqual('free', I.create_draft(FakeAmazon(), 'x', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')['kind'])
+
     def test_no_free_placement_means_no_draft(self):
         amz = FakeAmazon(split_fee=25.0)
         with self.assertRaises(I.RuleError) as ctx:

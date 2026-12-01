@@ -16,12 +16,15 @@ Replies reach it through the amazon@ mailbox (email_agent.py checks the sender i
     NO / cancel                      cancel the draft; nothing goes anywhere
     drop <style>                     a new draft without that style and a new email
     only N cartons of <style>        the same, with that style cut to about N cartons (each carton
-                                     type keeps 5 or more, or the style is left out)
+                                     type keeps 5 or more; under 5, they go in the leftover shipment)
+    no leftovers                     the same, without the leftover shipment (no placement fee at all)
     anything else                    a short note on what it can do
 
-Shipping rules (David, Dec 1 2026): UPS only and a $0 placement fee, every time. The planner
-sends 5+ identical cartons of every carton type, amazon_inbound only takes Amazon's $0 placement
-and its partnered UPS quotes, and a YES on a draft that has a fee or another carrier is refused.
+Shipping rules (David, Dec 1 2026): UPS only and a $0 placement fee. The planner sends 5+
+identical cartons of every carton type, amazon_inbound only takes Amazon's $0 placement and its
+partnered UPS quotes, and a YES on a draft that has a fee or another carrier is refused. The one
+exception: what Transcal has fewer than 5 cartons of goes in a second, LEFTOVER draft that may pay
+a placement fee (cheapest total, still UPS), so the email shows which shipment pays and which not.
 
 deps (a dict, so the server and the tests wire different things):
     client()             SpApiClient, or None while Amazon has not approved the app
@@ -80,6 +83,8 @@ _NO = re.compile(r'^\s*(no|nope|cancel|stop|hold|don\'?t|do not|kill it)\b', re.
 _STYLE = r'([A-Z]*\d[A-Z0-9]*)'
 _DROP = re.compile(r'\b(?:drop|remove|skip|take\s+out|leave\s+out)\s+' + _STYLE + r'\b', re.I)
 _CAP = re.compile(r'\b(?:only\s+)?(\d{1,4})\s*(?:cartons?|ctns?|boxes|box)\s+(?:of|for)\s+' + _STYLE + r'\b', re.I)
+_NO_LEFTOVERS = re.compile(r'\b(?:no|drop|skip|remove|cancel|without|leave\s+out|take\s+out)\s+(?:the\s+)?'
+                           r'left\s*overs?\b', re.I)
 _REF = re.compile(r'\[ref\s+([A-Z0-9-]{4,20})\]', re.I)
 
 
@@ -204,7 +209,7 @@ class Agent:
         """'24x18x9 in, 22 lb (USPA PC styles: 28x18x12 in, 22 lb).' for the cartons on this plan."""
         spec = Agent.box_spec_for(s)
         used = {}
-        for c in plan['cartons']:
+        for c in _all_cartons(plan):
             b = spec(c.warehouse_sku)
             key = (b['length'], b['width'], b['height'], b['weight_lb'])
             used.setdefault(key, set()).add(K.base_of(c.warehouse_sku))
@@ -247,7 +252,7 @@ class Agent:
                                    s.get('planner') or None)
             if snap.get('problems'):
                 self._log(st, now, 'amazon_problems', '; '.join(snap['problems']))
-            if not plan['cartons']:
+            if not _all_cartons(plan):
                 return self._finish(st, now, 'nothing_to_ship', f"{len(plan['skipped'])} styles checked, none need a shipment",
                                     dry_run, plan=plan)
             if dry_run:
@@ -266,6 +271,8 @@ class Agent:
             out['totals'] = plan['totals']
             out['styles'] = [{k: x[k] for k in ('base', 'cartons', 'units', 'why')} for x in plan['styles']]
             out['held'] = plan.get('held') or []
+            left = plan.get('leftovers') or []
+            out['leftovers'] = {'cartons': len(left), 'units': sum(c.units for c in left)}
         if not dry_run:
             st['last_run'] = {'at': _iso(now), 'status': status, 'detail': detail}
             self._log(st, now, 'run', f'{status}: {detail}')
@@ -278,18 +285,42 @@ class Agent:
         return f'{stem}{chr(ord("a") + n % 26)}'
 
     def _propose(self, client, st, s, plan, now, note=None, replaces=None):
+        """Up to two unconfirmed Amazon drafts, then one email to David: the $0 placement shipment
+        (5+ identical cartons of every type) and, apart from it, the leftovers Transcal has fewer
+        than 5 cartons of, which may pay a placement fee (David, Dec 1 2026)."""
         ref = self._ref(st, now)
         prop = {'id': ref, 'status': 'awaiting_ok', 'created': _iso(now), 'totals': plan['totals'],
-                'plan': _compact(plan), 'draft': None, 'error': None, 'replies': [], 'replaces': replaces}
+                'plan': _compact(plan), 'drafts': [], 'error': None, 'replies': [], 'replaces': replaces}
         st['proposals'][ref] = prop
         st['current'] = ref
         spec = self.box_spec_for(s)
+        ready = self.inbound.ready_window_start(now)
+        notes = [note] if note else []
         try:
-            draft = self.inbound.create_draft(client, f'Versa agent {ref}', s['source_address'], plan['cartons'],
-                                              spec, self.inbound.ready_window_start(now),
-                                              min_identical=P.min_cartons(s.get('planner')))
+            if plan['cartons']:
+                prop['drafts'].append(self.inbound.create_draft(
+                    client, f'Versa agent {ref}', s['source_address'], plan['cartons'], spec, ready,
+                    min_identical=P.min_cartons(s.get('planner'))))
+            if plan.get('leftovers'):
+                try:
+                    prop['drafts'].append(self.inbound.create_draft(
+                        client, f'Versa agent {ref} leftovers', s['source_address'], plan['leftovers'], spec, ready,
+                        min_identical=1, free_only=False))
+                except Exception as e:
+                    if not prop['drafts']:
+                        raise
+                    plan, _kept, _moved = _trim(plan, set(), {}, no_leftovers=True)   # the $0 shipment still goes
+                    prop.update(plan=_compact(plan), totals=plan['totals'])
+                    notes.append('The leftover shipment could not be set up at Amazon, so this is only the '
+                                 f'shipment with no placement fee. Amazon said: {M.amazon_reason(e)}')
+                    self._log(st, now, 'leftovers_failed', str(e))
         except Exception as e:                      # Amazon would not set it up: tell David, keep nothing open
-            prop.update(status='failed', error=str(e)[:500])
+            for d in prop['drafts']:
+                try:
+                    self.inbound.cancel_draft(client, d['inbound_plan_id'])
+                except Exception:
+                    pass
+            prop.update(status='failed', error=str(e)[:500], drafts=[])
             st['current'] = None
             subject, html, _text = M.failure_email(plan, now, e, ref)
             self._notify(s, s['david'], subject, html,
@@ -297,9 +328,9 @@ class Agent:
             self._log(st, now, 'draft_failed', str(e))
             self._save(st)
             return {'status': 'draft_failed', 'detail': str(e)[:300], 'ref': ref}
-        prop['draft'] = draft
-        ticket = T.build_ticket(self.inbound.ticket_shipments(draft))
-        subject, html, _text = self._proposal_email(s, plan, now, ref, draft, note)
+        drafts = prop['drafts']
+        ticket = T.build_ticket([sh for d in drafts for sh in self.inbound.ticket_shipments(d)])
+        subject, html, _text = self._proposal_email(s, plan, now, ref, drafts, ' '.join(notes) or None)
         files = [_attach(M.sku_list_filename(now), M.sku_list_xlsx(plan, self.d['meta_for'])),
                  _attach(T.ticket_filename(now, f'Amazon draft {ref}'), ticket)]
         ok, detail = self._notify(s, s['david'], subject, html, files)
@@ -312,44 +343,51 @@ class Agent:
         self._save(st)
         return {'status': 'proposed', 'ref': ref, 'totals': plan['totals'], 'email': ok}
 
-    def _proposal_email(self, s, plan, now, ref, draft, note=None):
-        """The proposal email from a plan and its unconfirmed Amazon draft (draft None: a preview)."""
-        fcs, costs, notes, extra = [], None, [], []
+    def _proposal_email(self, s, plan, now, ref, drafts, note=None):
+        """The proposal email from a plan and its unconfirmed Amazon drafts (none: a preview)."""
+        parts, notes, extra = [], [], []
         if note:
             extra.append(note)
-        if draft:
-            for x in draft['shipments']:
-                a = x.get('address') or {}
-                fcs.append({'fc': x['fc'], 'city': a.get('city', ''), 'state': a.get('state', ''),
-                            'cartons': len(x['cartons']), 'units': sum(sum(c.values()) for _w, c in x['cartons'])})
-            costs = {'placement_fee': draft.get('placement_fee', 0), 'shipping': draft.get('shipping_cost', 0),
-                     'warehouses': len(draft['shipments'])}
+        if drafts:
             spec = self.box_spec_for(s)
 
             def sent_as(style):
                 b = spec(style)
                 return f"{b['length']}x{b['width']}x{b['height']}"
-            notes = M.amazon_notes(draft.get('warnings'), draft.get('box_names'), sent_as)
-            if any(x.get('address_source') == 'missing' for x in draft['shipments']):
+            for d in drafts:
+                fcs = []
+                for x in d['shipments']:
+                    a = x.get('address') or {}
+                    fcs.append({'fc': x['fc'], 'city': a.get('city', ''), 'state': a.get('state', ''),
+                                'cartons': len(x['cartons']), 'units': sum(sum(c.values()) for _w, c in x['cartons'])})
+                parts.append({'kind': d.get('kind') or 'free', 'fcs': fcs, 'placement_fee': d.get('placement_fee', 0),
+                              'shipping': d.get('shipping_cost', 0)})
+                for n in M.amazon_notes(d.get('warnings'), d.get('box_names'), sent_as):
+                    if n not in notes:
+                        notes.append(n)
+            if any(x.get('address_source') == 'missing' for d in drafts for x in d['shipments']):
                 notes.append('One Amazon warehouse is new to me. Its street address will come off the box labels.')
         else:
             extra.append('Preview only. Amazon has not been asked for warehouses or prices yet.')
         expires = now + timedelta(days=int(s.get('expire_days') or 3))
-        return M.proposal_email(plan, now, fcs=fcs or None, ref=ref, extra=extra, costs=costs, notes=notes,
+        return M.proposal_email(plan, now, parts=parts or None, ref=ref, extra=extra, notes=notes,
                                 meta_for=self.d['meta_for'],
                                 cartons_line=None if s.get('box_spec_confirmed') else self._cartons_line(s, plan),
-                                expires=expires if draft else None)
+                                expires=expires if drafts else None)
 
     def _preview(self, s, plan, now):
         """What David would get, built from a dry run: the email, the SKU list, a draft pick ticket
         (the warehouses stay unknown until Amazon is asked) and the Transcal email. Nothing is sent."""
-        subject, html, text = self._proposal_email(s, plan, now, 'PREVIEW', None)
-        pseudo = {'shipments': [{'shipment_id': 'preview', 'fc': 'TBD', 'address_source': 'preview',
-                                 'address': {'line1': 'Amazon picks the warehouse after the OK', 'line2': '',
-                                             'city': 'TBD', 'state': 'TBD', 'zip': 'TBD'},
-                                 'cartons': [[c.warehouse_sku, c.contents] for c in plan['cartons']]}]}
-        ticket = T.build_ticket(self.inbound.ticket_shipments(pseudo))
-        prepacks_only = all(not K.split_sku(c.warehouse_sku).size for c in plan['cartons'])
+        subject, html, text = self._proposal_email(s, plan, now, 'PREVIEW', [])
+        pseudo = []
+        for name, cartons in (('FREE', plan['cartons']), ('LEFTOVERS', plan.get('leftovers') or [])):
+            if cartons:
+                pseudo.append({'shipments': [{'shipment_id': f'preview-{name}', 'fc': name, 'address_source': 'preview',
+                                              'address': {'line1': 'Amazon picks the warehouse after the OK', 'line2': '',
+                                                          'city': 'TBD', 'state': 'TBD', 'zip': 'TBD'},
+                                              'cartons': [[c.warehouse_sku, c.contents] for c in cartons]}]})
+        ticket = T.build_ticket([sh for d in pseudo for sh in self.inbound.ticket_shipments(d)])
+        prepacks_only = all(not K.split_sku(c.warehouse_sku).size for c in _all_cartons(plan))
         return {'subject': subject, 'html': html, 'text': text,
                 'transcal_subject': f"Original Brands - Amazon Shipment {plan['totals']['units']} pieces",
                 'transcal_html': _transcal_body(prepacks_only),
@@ -383,11 +421,11 @@ class Agent:
         return self._email(to, subject, html, attachments, cc=cc or None)
 
     def _cancel_quietly(self, client, prop, st, now, status, why):
-        try:
-            if prop.get('draft') and client is not None:
-                self.inbound.cancel_draft(client, prop['draft']['inbound_plan_id'])
-        except Exception as e:
-            why += f' (cancel at Amazon failed: {e})'
+        for d in _drafts(prop) if client is not None else []:
+            try:
+                self.inbound.cancel_draft(client, d['inbound_plan_id'])
+            except Exception as e:
+                why += f' (cancel at Amazon failed: {e})'
         prop['status'] = status
         if st.get('current') == prop['id']:
             st['current'] = None
@@ -431,8 +469,9 @@ class Agent:
             first = reply.splitlines()[0] if reply else ''
             drops = {K.norm_sku(x) for x in _DROP.findall(reply)}
             caps = {K.norm_sku(b): int(n) for n, b in _CAP.findall(reply)}
-            if drops or caps:
-                return self._change(client, st, s, prop, drops, caps, now, subject)
+            no_leftovers = bool(_NO_LEFTOVERS.search(reply))       # checked before NO: "no leftovers" is not a no
+            if drops or caps or no_leftovers:
+                return self._change(client, st, s, prop, drops, caps, now, subject, no_leftovers)
             if _YES.match(first):
                 return self._confirm(client, st, s, prop, now, subject)
             if _NO.match(first):
@@ -450,8 +489,8 @@ class Agent:
     def _confirm(self, client, st, s, prop, now, subject):
         if client is None:
             return {'status': 'error', 'detail': 'not connected to Amazon'}
-        draft = prop['draft']
-        broken = _breaks_rules(draft)
+        drafts = _drafts(prop)
+        broken = '; '.join(b for b in (_breaks_rules(d) for d in drafts) if b)
         if broken:                                  # $0 placement and UPS only, even on a YES (David, Dec 1 2026)
             self._cancel_quietly(client, prop, st, now, 'refused', broken)
             self._save(st)
@@ -459,9 +498,20 @@ class Agent:
                          f'<p>Nothing was confirmed. This draft {_esc(broken)}, and your rule is UPS only with a $0 '
                          'placement fee. I cancelled it at Amazon. The next run sends a new proposal.</p>')
             return {'status': 'refused', 'ref': prop['id'], 'detail': broken}
-        try:
-            done = self.inbound.confirm_draft(client, draft)
-        except Exception as e:
+        confirmed, failed = [], None                # the $0 shipment first, then the leftovers
+        for d in drafts:
+            try:
+                confirmed.append((d, self.inbound.confirm_draft(client, d)))
+            except Exception as e:
+                failed = (d, e)
+                break
+        if not confirmed:
+            e = failed[1]
+            for d in drafts[1:]:                    # never touched: cancel, so only the failed one needs a look
+                try:
+                    self.inbound.cancel_draft(client, d['inbound_plan_id'])
+                except Exception:
+                    pass
             prop.update(status='failed', error=str(e)[:500])
             st['current'] = None
             self._log(st, now, 'confirm_failed', f"{prop['id']}: {e}")
@@ -469,23 +519,26 @@ class Agent:
             self._notify(s, s['david'], f'Re: {subject}', f'<p>Amazon would not confirm the shipment: {_esc(str(e))}</p>'
                                                           '<p>Nothing was sent to Transcal. Please check Send to Amazon in Seller Central.</p>')
             return {'status': 'confirm_failed', 'detail': str(e)[:300]}
+        done_ships = [x for _d, done in confirmed for x in done['shipments']]
         prop['status'] = 'confirmed'
         prop['confirmed'] = {'shipments': [{k: x[k] for k in ('shipment_id', 'confirmation_id', 'fc', 'boxes', 'address_source')}
-                                           for x in done['shipments']], 'at': _iso(now)}
-        ticket = T.build_ticket(self.inbound.ticket_shipments(draft, done))
-        units = prop['totals']['units']
-        ids = ', '.join(f"{x['confirmation_id']} ({x['fc']})" for x in done['shipments'])
-        files = [_attach(T.ticket_filename(now, f"Amazon ({len(done['shipments'])} FBA)"), ticket)]
-        files += [_attach(f"{x['confirmation_id']} box labels.pdf", x['labels_pdf']) for x in done['shipments']]
+                                           for x in done_ships], 'at': _iso(now)}
+        tickets = [sh for d, done in confirmed for sh in self.inbound.ticket_shipments(d, done)]
+        ticket = T.build_ticket(tickets)
+        units = sum(sum(c.units for c in sh.cartons) for sh in tickets)
+        ids = ', '.join(f"{x['confirmation_id']} ({x['fc']})" for x in done_ships)
+        files = [_attach(T.ticket_filename(now, f"Amazon ({len(done_ships)} FBA)"), ticket)]
+        files += [_attach(f"{x['confirmation_id']} box labels.pdf", x['labels_pdf']) for x in done_ships]
         packing_list = getattr(self.inbound, 'packing_list_csv', _inbound_module.packing_list_csv)
         no_list = []
-        for x in done['shipments']:
+        for x in done_ships:
             data = packing_list(x)
             if data:
                 files.append(_attach(f"{x['confirmation_id']}.csv", data))
             else:
                 no_list.append(x['confirmation_id'])
-        prepacks_only = all(not K.split_sku(wh).size for x in draft['shipments'] for wh, _c in x['cartons'])
+        prepacks_only = all(not K.split_sku(wh).size for d, _done in confirmed for x in d['shipments']
+                            for wh, _c in x['cartons'])
         reply_to = [a for a in (s.get('transcal_reply_to') or [s['david']] + list(s.get('watchers') or [])) if a]
         ok, detail = self._email(s['transcal_to'], f'Original Brands - Amazon Shipment {units} pieces',
                                  _transcal_body(prepacks_only), files, cc=s.get('transcal_cc') or None, reply_to=reply_to)
@@ -499,10 +552,16 @@ class Agent:
         if no_list:
             note += (f"<p>Amazon did not return the box list for {_esc(', '.join(no_list))}, so no packing list went with "
                      'it. It can be downloaded from Send to Amazon in Seller Central.</p>')
+        if failed:
+            self._log(st, now, 'leftovers_confirm_failed', f"{prop['id']}: {failed[1]}")
+            self._save(st)
+            note += ('<p>The leftover shipment (the one with a placement fee) did not go through: '
+                     f'{_esc(M.amazon_reason(failed[1]))}. Transcal only got the shipment above. The leftover '
+                     'draft is still in Send to Amazon in Seller Central.</p>')
         self._notify(s, s['david'], f'Re: {subject}', note + f'<p>FBA shipments: {_esc(ids)}.</p>', files if not ok else files[:1])
         return {'status': prop['status'], 'ref': prop['id'], 'shipments': ids}
 
-    def _change(self, client, st, s, prop, drops, caps, now, subject):
+    def _change(self, client, st, s, prop, drops, caps, now, subject, no_leftovers=False):
         plan = _expand(prop['plan'])
         bases = {x['base'] for x in plan['styles']}
 
@@ -522,22 +581,28 @@ class Agent:
             return {'status': 'not_on_shipment', 'unknown': unknown}
         minimum = P.min_cartons(s.get('planner'))
         before = {x['base']: x['cartons'] for x in plan['styles']}
-        new_plan, kept = _trim(plan, drops, caps, minimum)
+        had_leftovers = bool(plan.get('leftovers'))
+        new_plan, kept, moved = _trim(plan, drops, caps, minimum, no_leftovers=no_leftovers)
         self._cancel_quietly(client, prop, st, now, 'replaced', 'David asked for changes')
         changes = [f'dropped {b}' for b in sorted(drops)]
+        if no_leftovers:
+            changes.append('the leftover shipment is dropped, so there is no placement fee' if had_leftovers
+                           else 'there was no leftover shipment to drop')
         for b, n in sorted(caps.items()):
             got = kept.get(b, 0)
             if n >= before.get(b, 0):
                 changes.append(f'{b} stays at {got} cartons')
+            elif got == n and moved.get(b):
+                changes.append(f'{b} cut to {n} cartons. That is under {minimum} identical cartons, so they go in the '
+                               'leftover shipment, which pays a placement fee')
             elif got == n:
                 changes.append(f'{b} cut to {n} cartons')
             elif not got:
-                changes.append(f'{b} left out, because {n} cartons is under the {minimum} identical cartons Amazon '
-                               'needs for a $0 placement fee')
+                changes.append(f'{b} left out')
             else:
                 changes.append(f'{b} cut to {got} cartons, the closest to {n} that keeps {minimum} or more of each '
                                'carton type for a $0 placement fee')
-        if not new_plan['cartons']:
+        if not _all_cartons(new_plan):
             self._save(st)
             self._notify(s, s['david'], f'Re: {subject}', f"<p>{_esc('; '.join(changes))}. That leaves nothing to ship, "
                                                           'so the shipment is cancelled.</p>')
@@ -553,10 +618,11 @@ def _esc(text):
 
 
 def _breaks_rules(draft):
-    """'' when a draft keeps David's shipping rules ($0 placement, UPS only), else what breaks them.
-    Drafts made before Dec 1 2026 could carry a placement fee."""
+    """'' when a draft keeps David's shipping rules, else what breaks them. Every draft ships UPS;
+    only the leftover draft (cartons Transcal has fewer than 5 of) may pay a placement fee.
+    Drafts made before Dec 1 2026 carry no kind and could carry a fee."""
     fee = float((draft or {}).get('placement_fee') or 0)
-    if fee > _inbound_module.FREE:
+    if fee > _inbound_module.FREE and (draft or {}).get('kind') != 'leftovers':
         return f'has a ${fee:,.2f} placement fee'
     other = sorted({str(x.get('carrier') or '?') for x in (draft or {}).get('shipments') or []
                     if not _inbound_module.is_ups(x.get('carrier') or 'UPS')})
@@ -581,35 +647,60 @@ def _transcal_body(prepacks_only):
     return ''.join(f'<p>{_esc(x)}</p>' for x in lines) + '<p>Thanks,<br>Versa Amazon team</p>'
 
 
+def _drafts(prop):
+    """A proposal's Amazon drafts: 'drafts' (the $0 one, then the leftovers) or, before Dec 1
+    2026, the single 'draft'."""
+    if prop.get('drafts') is not None:
+        return list(prop['drafts'])
+    return [prop['draft']] if prop.get('draft') else []
+
+
+def _all_cartons(plan):
+    """Every carton on a plan: the $0 shipment's, then the leftover shipment's."""
+    return list(plan.get('cartons') or []) + list(plan.get('leftovers') or [])
+
+
 def _compact(plan):
     """A plan that survives JSON: cartons as [warehouse SKU, contents]."""
     return {'styles': plan['styles'], 'totals': plan['totals'], 'held': plan.get('held') or [],
-            'cartons': [[c.warehouse_sku, c.contents] for c in plan['cartons']]}
+            'min_cartons': plan.get('min_cartons'),
+            'cartons': [[c.warehouse_sku, c.contents] for c in plan['cartons']],
+            'leftovers': [[c.warehouse_sku, c.contents] for c in plan.get('leftovers') or []]}
 
 
 def _expand(compact):
     return {'styles': compact['styles'], 'totals': compact['totals'], 'held': compact.get('held') or [],
-            'cartons': [T.Carton(w, c) for w, c in compact['cartons']], 'skipped': []}
+            'min_cartons': compact.get('min_cartons'),
+            'cartons': [T.Carton(w, c) for w, c in compact['cartons']],
+            'leftovers': [T.Carton(w, c) for w, c in compact.get('leftovers') or []], 'skipped': []}
 
 
-def _trim(plan, drops, caps, minimum=1):
-    """(plan, {style: cartons kept}): the plan without dropped styles, and capped styles cut to
-    about N cartons. Prepacks are kept first, then the sizes with the fewest days left at Amazon,
-    and every carton type kept keeps at least `minimum` identical cartons (Amazon's $0 split), so
-    a cut can land under N, or leave the style out."""
+def _trim(plan, drops, caps, minimum=1, no_leftovers=False):
+    """(plan, kept, moved): the plan without dropped styles (and without the leftover shipment when
+    no_leftovers), with capped styles cut to about N cartons. In the $0 shipment every carton type
+    keeps at least `minimum` identical cartons (Amazon's free split): prepacks first, then the
+    sizes with the fewest days left. The style's leftovers fill what is left of N. When none of
+    the style can stay in the $0 shipment (N under `minimum`), N cartons move to the leftover
+    shipment, which pays a placement fee. kept = {style: cartons kept}, moved = {style: cartons
+    moved to the leftover shipment}."""
     days_of = {(st['base'], ln['amazon_sku']): ln.get('days_left') for st in plan['styles'] for ln in st['lines']}
-    keep, count, kept = [], {}, {}
-    by_base = {}
-    for c in plan['cartons']:
-        base = K.split_sku(c.warehouse_sku).base
-        by_base.setdefault(base, []).append(c)
-    for base, cs in by_base.items():
+    free_by, left_by, bases = {}, {}, []
+    for target, cartons in ((free_by, plan['cartons']), (left_by, plan.get('leftovers') or [])):
+        for c in cartons:
+            base = K.split_sku(c.warehouse_sku).base
+            target.setdefault(base, []).append(c)
+            if base not in bases:
+                bases.append(base)
+    keep_free, keep_left, count, kept, moved = [], [], {}, {}, {}
+    for base in bases:
         if base in drops:
             continue
-        cs = sorted(cs, key=lambda c: (not c.is_prepack, c.warehouse_sku))
+        free = sorted(free_by.get(base, []), key=lambda c: (not c.is_prepack, c.warehouse_sku))
+        left = [] if no_leftovers else list(left_by.get(base, []))
         if base in caps:
+            n = max(0, caps[base])
             types, order = {}, []
-            for c in cs:
+            for c in free:
                 key = tuple(sorted(c.contents.items()))
                 if key not in types:
                     types[key] = []
@@ -621,37 +712,51 @@ def _trim(plan, drops, caps, minimum=1):
                 days = [d for d in days if d is not None]
                 return (not types[key][0].is_prepack, min(days) if days else 10 ** 6, key)
             order.sort(key=urgency)
-            counts = P.fit_cartons([len(types[key]) for key in order], max(0, caps[base]), minimum)
-            cs = [c for key, n in zip(order, counts) for c in types[key][:n]]
-        kept[base] = len(cs)
-        if not cs:
-            continue
-        keep += cs
-        count[base] = cs
+            counts = P.fit_cartons([len(types[key]) for key in order], n, minimum)
+            new_free = [c for key, m in zip(order, counts) for c in types[key][:m]]
+            go_left = []
+            if not new_free and n:                    # under 5: these few pay the fee in the leftover shipment
+                go_left = [c for key in order for c in types[key]][:n]
+                if go_left:
+                    moved[base] = len(go_left)
+            room = n - len(new_free) - len(go_left)
+            free, left = new_free, go_left + left[:max(0, room)]
+        kept[base] = len(free) + len(left)
+        if free or left:
+            keep_free += free
+            keep_left += left
+            count[base] = (free, left)
     styles = []
     for st in plan['styles']:
-        cs = count.get(st['base'])
-        if not cs:
+        if st['base'] not in count:
             continue
-        info = {(ln['warehouse_sku'], ln['amazon_sku']): ln for ln in st['lines']}
+        free, left = count[st['base']]
+        info = {}
+        for ln in st['lines']:
+            info.setdefault((ln['warehouse_sku'], ln['amazon_sku']), ln)
         lines = {}
-        for c in cs:
-            for m, q in c.contents.items():
-                key = (c.warehouse_sku, m)
-                ln = lines.setdefault(key, dict(info.get(key) or {'warehouse_sku': c.warehouse_sku, 'amazon_sku': m,
-                                                                   'size': K.split_sku(m).size,
-                                                                   'kind': 'prepack' if c.is_prepack else 'single'},
-                                                 units=0, cartons=0))
-                ln['units'] += q
-        for c in cs:                                  # a prepack carton counts once per line it feeds
-            for m in c.contents:
-                lines[(c.warehouse_sku, m)]['cartons'] += 1
+        for cs, leftover in ((free, False), (left, True)):
+            for c in cs:
+                for m, q in c.contents.items():
+                    key = (c.warehouse_sku, m, leftover)
+                    seed = info.get((c.warehouse_sku, m)) or {'warehouse_sku': c.warehouse_sku, 'amazon_sku': m,
+                                                              'size': K.split_sku(m).size,
+                                                              'kind': 'prepack' if c.is_prepack else 'single'}
+                    ln = lines.setdefault(key, dict(seed, units=0, cartons=0, leftover=leftover))
+                    ln['units'] += q
+            for c in cs:                              # a prepack carton counts once per line it feeds
+                for m in c.contents:
+                    lines[(c.warehouse_sku, m, leftover)]['cartons'] += 1
+        every = free + left
         new = dict(st)
-        new['lines'] = sorted(lines.values(), key=lambda ln: (ln['kind'] != 'prepack', K.size_rank(ln['size'])))
-        new['cartons'] = len(cs)
-        new['prepack_cartons'] = sum(1 for c in cs if c.is_prepack)
+        new['lines'] = sorted(lines.values(), key=lambda ln: (ln['leftover'], ln['kind'] != 'prepack', K.size_rank(ln['size'])))
+        new['cartons'] = len(every)
+        new['prepack_cartons'] = sum(1 for c in every if c.is_prepack)
         new['single_cartons'] = new['cartons'] - new['prepack_cartons']
-        new['units'] = sum(c.units for c in cs)
+        new['leftover_cartons'] = len(left)
+        new['units'] = sum(c.units for c in every)
         styles.append(new)
-    return ({'styles': styles, 'cartons': keep, 'skipped': [], 'held': plan.get('held') or [],
-             'totals': {'styles': len(styles), 'cartons': len(keep), 'units': sum(c.units for c in keep)}}, kept)
+    every = keep_free + keep_left
+    return ({'styles': styles, 'cartons': keep_free, 'leftovers': keep_left, 'skipped': [],
+             'held': plan.get('held') or [], 'min_cartons': plan.get('min_cartons'),
+             'totals': {'styles': len(styles), 'cartons': len(every), 'units': sum(c.units for c in every)}}, kept, moved)

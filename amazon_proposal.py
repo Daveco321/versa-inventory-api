@@ -5,7 +5,8 @@ list of SKUs it wants to ship as well as the transcal pick ticket").
 
     sku_list_xlsx(plan, meta_for)               -> xlsx bytes: the Amazon SKU list attachment
     sku_list_filename(when)                     -> 'Amazon SKU List 11.23.xlsx'
-    proposal_email(plan, when, ...)             -> (subject, html, text)
+    proposal_email(plan, when, parts, ...)      -> (subject, html, text); one table per shipment
+                                                   (no placement fee / leftovers with a fee)
     failure_email(plan, when, error, ref)       -> (subject, html, text) when Amazon refuses a draft
     amazon_notes(warnings, box_names, box_for)  -> plain sentences for Amazon's draft warnings
     packed_as(style)                            -> '11 prepacks (M4 MT8 L4 ...)' or 'by size: S 2, M 5'
@@ -27,8 +28,9 @@ from datetime import date, datetime
 import amazon_skus as K
 
 COLUMNS = ('Warehouse SKU', 'Amazon SKU', 'Size', 'Brand', 'Color', 'Fit', 'Fabrication', 'Packed as',
-           'Qty Selected', '# of box', 'At Amazon now', 'Sold last 30 days', 'Days left', 'Why')
-WIDTHS = (26, 26, 7, 16, 26, 14, 30, 28, 12, 9, 13, 15, 10, 60)
+           'Qty Selected', '# of box', 'Shipment', 'At Amazon now', 'Sold last 30 days', 'Days left', 'Why')
+WIDTHS = (26, 26, 7, 16, 26, 14, 30, 28, 12, 9, 16, 13, 15, 10, 60)
+SHIPMENT_NAMES = {False: 'No placement fee', True: 'Leftovers, fee'}
 _COL = {name: i for i, name in enumerate(COLUMNS, start=1)}
 
 _CUBE = re.compile(r'minimum cubic inch\s*([\d,]+(?:\.\d+)?).*?\[boxId:\s*([^\]]+)\]', re.I | re.S)
@@ -118,27 +120,33 @@ def sku_list_xlsx(plan, meta_for=None):
     ws.freeze_panes = 'A2'
     r = 2
     total_units = total_boxes = 0
+    by_shipment = {False: [0, 0], True: [0, 0]}      # leftover? -> [units, boxes]
     for st in plan.get('styles') or []:
         meta = (meta_for(st['base']) if meta_for else None) or {}
         ratio = _ratio_text(st)
-        groups = {}                      # prepack warehouse SKU -> [first row, last row]
+        groups = {}                      # (prepack warehouse SKU, leftover) -> [first row, last row]
         for i, ln in enumerate(st['lines']):
             prepack = ln['kind'] == 'prepack'
-            first_of_group = prepack and ln['warehouse_sku'] not in groups
+            leftover = bool(ln.get('leftover'))
+            gkey = (ln['warehouse_sku'], leftover)
+            first_of_group = prepack and gkey not in groups
             if prepack:
-                groups.setdefault(ln['warehouse_sku'], [r, r])[1] = r
+                groups.setdefault(gkey, [r, r])[1] = r
                 packing = (f"prepack of 36 ({ratio})" if ratio else 'prepack of 36') if first_of_group else None
                 cartons = ln['cartons'] if first_of_group else None
                 wh = ln['warehouse_sku'] if first_of_group else None
                 if first_of_group:
                     total_boxes += ln['cartons']
+                    by_shipment[leftover][1] += ln['cartons']
             else:
                 packing, cartons, wh = f"36 of size {ln['size']}", ln['cartons'], ln['warehouse_sku']
                 total_boxes += ln['cartons']
+                by_shipment[leftover][1] += ln['cartons']
+            by_shipment[leftover][0] += ln['units']
             values = {'Warehouse SKU': wh, 'Amazon SKU': ln['amazon_sku'], 'Size': ln.get('size', ''),
                       'Brand': meta.get('brand', ''), 'Color': meta.get('color', ''), 'Fit': meta.get('fit', ''),
                       'Fabrication': meta.get('fabrication', ''), 'Packed as': packing, 'Qty Selected': ln['units'],
-                      '# of box': cartons, 'At Amazon now': ln.get('at_amazon', 0),
+                      '# of box': cartons, 'Shipment': SHIPMENT_NAMES[leftover], 'At Amazon now': ln.get('at_amazon', 0),
                       'Sold last 30 days': ln.get('sold30', 0),
                       'Days left': _days_text(ln.get('at_amazon', 0), ln.get('sold30', 0), ln.get('days_left')),
                       'Why': st['why'] if i == 0 else ''}
@@ -152,9 +160,15 @@ def sku_list_xlsx(plan, meta_for=None):
             r += 1
         for a, b in groups.values():
             if b > a:
-                for name in ('Warehouse SKU', 'Packed as', '# of box'):
+                for name in ('Warehouse SKU', 'Packed as', '# of box', 'Shipment'):
                     ws.merge_cells(start_row=a, start_column=_COL[name], end_row=b, end_column=_COL[name])
                     ws.cell(row=a, column=_COL[name]).alignment = Alignment(vertical='center', wrap_text=True)
+    if by_shipment[True][1]:                         # two shipments: a subtotal for each, then the total
+        for leftover in (False, True):
+            ws.cell(row=r, column=1, value=f'Total, {SHIPMENT_NAMES[leftover].lower()}').font = bold
+            ws.cell(row=r, column=_COL['Qty Selected'], value=by_shipment[leftover][0]).font = bold
+            ws.cell(row=r, column=_COL['# of box'], value=by_shipment[leftover][1]).font = bold
+            r += 1
     ws.cell(row=r, column=1, value='Total').font = bold
     ws.cell(row=r, column=_COL['Qty Selected'], value=total_units).font = bold
     ws.cell(row=r, column=_COL['# of box'], value=total_boxes).font = bold
@@ -206,11 +220,18 @@ def _amazon_reason(error):
     return re.sub(r'^\s*ERROR:\s*', '', s).strip() or 'Amazon gave no reason'
 
 
+def amazon_reason(error):
+    """What went wrong, in plain words: a rule refusal's own message, else Amazon's own words."""
+    if getattr(error, 'rule', False):
+        return str(getattr(error, 'message', '') or error)
+    return _amazon_reason(error)
+
+
 def failure_email(plan, when=None, error='', ref=None):
     """(subject, html, text) when Amazon will not even set up the unconfirmed draft."""
     t = plan.get('totals') or {}
     rule = bool(getattr(error, 'rule', False))          # UPS only and $0 placement (David, Dec 1 2026)
-    reason = str(getattr(error, 'message', '') or error) if rule else _amazon_reason(error)
+    reason = amazon_reason(error)
     label = 'Why' if rule else 'What Amazon said'
     subject = 'Amazon shipment could not be set up' + (f' [ref {ref}]' if ref else '')
     lines = [('Amazon did not offer a shipment that keeps your rules (UPS only and a $0 placement fee), so nothing '
@@ -301,11 +322,33 @@ def waiting_lines(plan):
     return out
 
 
-def proposal_email(plan, when=None, fcs=None, ref=None, extra=None, costs=None, notes=None,
+def _part_styles(plan, leftover):
+    """One shipment's styles: only their $0 lines (leftover False) or their leftover lines (True),
+    with the cartons, units and prepack/single counts of those lines alone."""
+    out = []
+    for st in plan.get('styles') or []:
+        lines = [ln for ln in st.get('lines') or [] if bool(ln.get('leftover')) == leftover]
+        if not lines:
+            continue
+        pre = next((int(ln['cartons']) for ln in lines if ln.get('kind') == 'prepack'), 0)
+        single = sum(int(ln['cartons']) for ln in lines if ln.get('kind') != 'prepack')
+        out.append(dict(st, lines=lines, prepack_cartons=pre, single_cartons=single, cartons=pre + single,
+                        units=sum(int(ln['units']) for ln in lines)))
+    return out
+
+
+def _fc_text(x):
+    place = ', '.join(p for p in (str(x.get('city') or '').title(), str(x.get('state') or '').upper()) if p)
+    return f"{x['fc']}" + (f' in {place}' if place else '') + f": {_plural(x['cartons'], 'carton')}"
+
+
+def proposal_email(plan, when=None, parts=None, ref=None, extra=None, notes=None,
                    meta_for=None, cartons_line=None, expires=None):
     """(subject, html, text) for the confirmation email.
-    fcs: [{'fc', 'city', 'state', 'cartons', 'units'}] from the unconfirmed Amazon draft.
-    costs: {'placement_fee', 'shipping', 'warehouses'} (UPS only, $0 placement: David, Dec 1 2026).
+    parts: one per unconfirmed Amazon draft, the $0 shipment first: {'kind': 'free' | 'leftovers',
+    'fcs': [{'fc', 'city', 'state', 'cartons', 'units'}], 'placement_fee', 'shipping'}. None for a
+    preview (no warehouses or costs yet). UPS only and a $0 placement fee; the leftovers are the
+    cartons Transcal has fewer than 5 of, so they go apart and pay the fee (David, Dec 1 2026).
     ref: the proposal reference a reply is matched on. extra: sentences that go first (what
     changed). notes: Amazon's warnings in plain words. expires: when an unanswered draft is cancelled."""
     d = _d(when)
@@ -316,36 +359,62 @@ def proposal_email(plan, when=None, fcs=None, ref=None, extra=None, costs=None, 
         subject += f' [ref {ref}]'
     extra = [str(x) for x in (extra or []) if x]
     notes = [str(x) for x in (notes or []) if x]
+    minimum = int(plan.get('min_cartons') or 5)
+    shipments = [(kind, styles) for kind, styles in (('free', _part_styles(plan, False)),
+                                                     ('leftovers', _part_styles(plan, True))) if styles]
+    two = len(shipments) == 2
+    by_kind = {(p.get('kind') or 'free'): p for p in parts or []}
 
-    summary = [('Shipment', f'{_plural(n_cartons, "carton")}, {n_units:,} units, {_plural(n_styles, "style")}, '
-                            'from Transcal')]
-    for x in fcs or []:
-        place = ', '.join(p for p in (str(x.get('city') or '').title(), str(x.get('state') or '').upper()) if p)
-        summary.append(('Amazon warehouse', f"{x['fc']}" + (f' in {place}' if place else '')
-                        + f": {_plural(x['cartons'], 'carton')}, {x['units']:,} units"))
-    if costs:
-        fee, ups = float(costs.get('placement_fee') or 0), float(costs.get('shipping') or 0)
-        per = f', {_money((fee + ups) / n_units)} a unit' if n_units else ''
-        summary.append(('Cost', f'UPS {_money(ups)}{per}. Placement fee {_money(fee)}.'))
+    summary = []
+    if two:
+        summary.append(('Total', f'{_plural(n_cartons, "carton")}, {n_units:,} units, {_plural(n_styles, "style")}, '
+                                 'from Transcal, in 2 shipments'))
+    sections = []
+    for i, (kind, styles) in enumerate(shipments, start=1):
+        c = sum(st['cartons'] for st in styles)
+        u = sum(st['units'] for st in styles)
+        why = ('' if kind == 'free' else
+               f' Transcal has fewer than {minimum} cartons of each of these, so Amazon charges a placement fee.')
+        if two:
+            label = f'Shipment {i}'
+            what = f'{_plural(c, "carton")}, {u:,} units.' + (' No placement fee.' if kind == 'free' else why)
+            title = f'Shipment {i}: no placement fee' if kind == 'free' else f'Shipment {i}: leftovers, with a placement fee'
+        else:
+            label = 'Shipment'
+            what = (f'{_plural(c, "carton")}, {u:,} units, {_plural(len(styles), "style")}, from Transcal.' + why)
+            title = 'What it sends' if kind == 'free' else 'What it sends: leftovers, with a placement fee'
+        summary.append((label, what))
+        p = by_kind.get(kind)
+        if p:
+            fee, ups = float(p.get('placement_fee') or 0), float(p.get('shipping') or 0)
+            per = f', {_money((fee + ups) / u)} a unit' if u else ''
+            summary.append(('Cost', f'UPS {_money(ups)}{per}. Placement fee {_money(fee)}.' if fee <= 0.004 else
+                                    f'UPS {_money(ups)} + placement fee {_money(fee)} = {_money(fee + ups)}{per}.'))
+            fcs = p.get('fcs') or []
+            if fcs:
+                summary.append(('Amazon warehouse' + ('' if len(fcs) == 1 else 's'), '; '.join(_fc_text(x) for x in fcs)))
+        rows = []
+        for st in styles:
+            meta = (meta_for(st['base']) if meta_for else None) or {}
+            look = ', '.join(x for x in (meta.get('brand'), meta.get('color')) if x)
+            days = st.get('days_left')
+            days_txt = '' if days is None else ('out' if not days and st.get('velocity') else str(days))
+            rows.append((st['base'], look, packed_as(st), st['cartons'], st['units'], st.get('velocity', 0),
+                         st.get('at_amazon', 0), days_txt))
+        sections.append((title, rows))
     if cartons_line:
         summary.append(('Cartons', cartons_line))
 
-    rows = []
-    for st in plan.get('styles') or []:
-        meta = (meta_for(st['base']) if meta_for else None) or {}
-        look = ', '.join(x for x in (meta.get('brand'), meta.get('color')) if x)
-        days = st.get('days_left')
-        days_txt = '' if days is None else ('out' if not days and st.get('velocity') else str(days))
-        rows.append((st['base'], look, packed_as(st), st['cartons'], st['units'], st.get('velocity', 0),
-                     st.get('at_amazon', 0), days_txt))
     heads = _heads_up(plan, meta_for)
     waiting = waiting_lines(plan)
-    wait_intro = (f"Every carton type ships as {int(plan.get('min_cartons') or 5)} or more identical cartons, so the "
-                  'placement fee is $0. These could not make that this time:')
     drop_ex, cap_ex = _examples(plan)
-    answer = [('YES', 'to send it. The agent confirms it at Amazon and sends Transcal the pick ticket and box labels.'),
-              ('NO', 'to cancel it. Nothing ships.'),
-              ('Or say what to change,', f'for example {drop_ex} or {cap_ex}.')]
+    answer = [('YES', ('to send both shipments. The agent confirms them at Amazon and sends Transcal one pick ticket '
+                       'with all the box labels.') if two else
+                      'to send it. The agent confirms it at Amazon and sends Transcal the pick ticket and box labels.'),
+              ('NO', 'to cancel it. Nothing ships.')]
+    if two:
+        answer.append(('NO LEFTOVERS', 'to send only shipment 1, with no placement fee.'))
+    answer.append(('Or say what to change,', f'for example {drop_ex} or {cap_ex}.'))
     after = 'Attached: the Amazon SKU list and the Transcal pick ticket. The FBA shipment numbers fill in after your YES.'
     expiry = (f'If there is no answer by {expires:%A, %B} {expires.day}, the draft is cancelled and nothing ships.'
               if expires else '')
@@ -353,15 +422,17 @@ def proposal_email(plan, when=None, fcs=None, ref=None, extra=None, costs=None, 
     # plain text
     lines = ['An Amazon shipment is ready for your OK. Nothing has been sent yet.', '']
     lines += extra + ([''] if extra else [])
-    lines += [f'{k}: {v}' for k, v in summary] + ['']
-    for base, look, packs, ctn, units, sold, at_amz, days_txt in rows:
-        left = '' if not days_txt else (', out of stock' if days_txt == 'out' else f', days left {days_txt}')
-        lines.append(f'{base}' + (f' ({look})' if look else '') + f': {packs}. {ctn} cartons, {units:,} units. '
-                     f'Sold {sold:,} in 30 days, {at_amz:,} at Amazon{left}.')
+    lines += [f'{k}: {v}' for k, v in summary]
+    for title, rows in sections:
+        lines += ['', f'{title}:']
+        for base, look, packs, ctn, units, sold, at_amz, days_txt in rows:
+            left = '' if not days_txt else (', out of stock' if days_txt == 'out' else f', days left {days_txt}')
+            lines.append(f'{base}' + (f' ({look})' if look else '') + f': {packs}. {ctn} cartons, {units:,} units. '
+                         f'Sold {sold:,} in 30 days, {at_amz:,} at Amazon{left}.')
     if heads:
         lines += ['', 'Heads-up:'] + [f'- {h}' for h in heads]
     if waiting:
-        lines += ['', 'Waiting for a later shipment:', wait_intro] + [f'- {w}' for w in waiting]
+        lines += ['', 'Waiting for a later shipment:'] + [f'- {w}' for w in waiting]
     if notes:
         lines += ['', 'Amazon notes:'] + [f'- {n}' for n in notes]
     lines += ['', after, '', 'To answer, reply to this email:'] + [f'{k} {v}' for k, v in answer]
@@ -376,28 +447,31 @@ def proposal_email(plan, when=None, fcs=None, ref=None, extra=None, costs=None, 
     summary_html = ''.join(
         f'<tr><td style="padding:4px 14px 4px 0;color:#4b5563;white-space:nowrap;vertical-align:top">{e(k)}</td>'
         f'<td style="padding:4px 0">{e(v)}</td></tr>' for k, v in summary)
-    table = ''.join(
-        f'<tr><td style="{cell};font-weight:600;white-space:nowrap">{e(base)}</td><td style="{cell}">{e(look)}</td>'
-        f'<td style="{cell}">{e(packs)}</td><td style="{num}">{ctn}</td><td style="{num}">{units:,}</td>'
-        f'<td style="{num}">{sold:,}</td><td style="{num}">{at_amz:,}</td><td style="{num}">{e(days_txt)}</td></tr>'
-        for base, look, packs, ctn, units, sold, at_amz, days_txt in rows)
     section = 'margin:18px 0 6px;font-size:15px'
+    tables = ''
+    for title, rows in sections:
+        body_rows = ''.join(
+            f'<tr><td style="{cell};font-weight:600;white-space:nowrap">{e(base)}</td><td style="{cell}">{e(look)}</td>'
+            f'<td style="{cell}">{e(packs)}</td><td style="{num}">{ctn}</td><td style="{num}">{units:,}</td>'
+            f'<td style="{num}">{sold:,}</td><td style="{num}">{at_amz:,}</td><td style="{num}">{e(days_txt)}</td></tr>'
+            for base, look, packs, ctn, units, sold, at_amz, days_txt in rows)
+        tables += (
+            f'<p style="{section}"><b>{e(title)}</b></p>'
+            '<table style="border-collapse:collapse">'
+            f'<tr><th style="{head}">Style</th><th style="{head}">Brand, color</th><th style="{head}">Packed as</th>'
+            f'<th style="{head};text-align:right">Cartons</th><th style="{head};text-align:right">Units</th>'
+            f'<th style="{head};text-align:right">Sold 30 days</th><th style="{head};text-align:right">At Amazon</th>'
+            f'<th style="{head};text-align:right">Days left</th></tr>'
+            f'{body_rows}</table>')
     body = (
         '<div style="font-family:Calibri,Arial,sans-serif;font-size:14px;color:#111827;max-width:900px">'
         '<p style="margin:0 0 12px">An Amazon shipment is ready for your OK. <b>Nothing has been sent yet.</b></p>'
         + ''.join(f'<p style="margin:0 0 10px"><b>{e(x)}</b></p>' for x in extra)
         + f'<table style="border-collapse:collapse;margin:0 0 6px">{summary_html}</table>'
-        f'<p style="{section}"><b>What it sends</b></p>'
-        '<table style="border-collapse:collapse">'
-        f'<tr><th style="{head}">Style</th><th style="{head}">Brand, color</th><th style="{head}">Packed as</th>'
-        f'<th style="{head};text-align:right">Cartons</th><th style="{head};text-align:right">Units</th>'
-        f'<th style="{head};text-align:right">Sold 30 days</th><th style="{head};text-align:right">At Amazon</th>'
-        f'<th style="{head};text-align:right">Days left</th></tr>'
-        f'{table}</table>'
+        + tables
         + (f'<p style="{section}"><b>Heads-up</b></p><ul style="margin:0;padding-left:20px">'
            + ''.join(f'<li style="margin:0 0 4px">{e(h)}</li>' for h in heads) + '</ul>' if heads else '')
-        + (f'<p style="{section}"><b>Waiting for a later shipment</b></p><p style="margin:0 0 4px">{e(wait_intro)}</p>'
-           '<ul style="margin:0;padding-left:20px">'
+        + (f'<p style="{section}"><b>Waiting for a later shipment</b></p><ul style="margin:0;padding-left:20px">'
            + ''.join(f'<li style="margin:0 0 4px">{e(w)}</li>' for w in waiting) + '</ul>' if waiting else '')
         + (f'<p style="{section}"><b>Amazon notes</b></p><ul style="margin:0;padding-left:20px">'
            + ''.join(f'<li style="margin:0 0 4px">{e(n)}</li>' for n in notes) + '</ul>' if notes else '')
