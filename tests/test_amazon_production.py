@@ -75,9 +75,24 @@ class MoreTests(unittest.TestCase):
         x = run(listings('AMZZSU904SLS', sold30=10, sellable=20, months=months))['more'][0]
         # December at last year's 600, then seven months at the 30-day 60, x 243/240
         self.assertEqual(round((600 + 7 * 60) * 243 / 240), x['target'])
-        # under 12 at Amazon, a size's best month of the last year is its rate
-        y = run(listings('AMZZSU904SLS', sold30=10, sellable=5, months=months))['more'][0]
+        # under 12 at Amazon, a size's best month of the last 3 is its rate; last December's
+        # holiday peak is not
+        y = run(listings('AMZZSU904SLS', sold30=10, sellable=5, months=dict(months, **{'2026-10': 100})))['more'][0]
         self.assertEqual(600, y['demand30'])
+        z = run(listings('AMZZSU904SLS', sold30=10, sellable=5, months=months))['more'][0]
+        self.assertEqual(60, z['demand30'])
+
+    def test_a_listing_that_never_sold_gets_no_production(self):
+        out = run(listings('AMZZSU908SLS', sold30=0, sellable=0, months={}, parent='B0DV8CLJ9F'))
+        self.assertEqual([], out['more'])               # the 180 floor is for sizes that sold, not dead listings
+
+    def test_a_slow_seller_is_your_call_and_out_of_the_totals(self):
+        out = run(listings('AMZZSU909SLS', sold30=1, sellable=0, months=steady(1)))
+        (x,) = out['more']
+        self.assertTrue(x['your_call'])                 # 720 for 6 a month = 120 months
+        self.assertEqual((720, 120.0), (x['units'], x['months_after']))
+        self.assertEqual((0, 0, 1, 720), tuple(out['totals'][k] for k in ('more_styles', 'more_units',
+                                                                          'your_call_styles', 'your_call_units')))
 
 
 class LessAndSkippedTests(unittest.TestCase):
@@ -88,10 +103,15 @@ class LessAndSkippedTests(unittest.TestCase):
                'factory': 'Test Factory'}
         out = run(listings('AMZZSU905SLS', sold30=5, months=steady(5)), wh, [lot])
         (x,) = out['less']
-        self.assertEqual((1800, 50, 360), (x['cut'], x['cut_cartons'], x['months_12']))   # down to 8 months
+        # 2,060 on hand and coming against 360 a year: the lot keeps the 720 minimum, 1,260 could go
+        self.assertEqual((1260, 35, 360, False), (x['cut'], x['cut_cartons'], x['months_12'], x['all_of_it']))
         self.assertEqual(['Test Factory'], x['factories'])
         shipped = dict(lot, etd=date(2026, 11, 1))                                         # on the water: no cut
         self.assertEqual([], run(listings('AMZZSU905SLS', sold30=5, months=steady(5)), wh, [shipped])['less'])
+        # stock without the lot already covers 8 months: all of it could go
+        covered = [dict(wh[0], on=300, incoming=720)]
+        y = run(listings('AMZZSU905SLS', sold30=5, months=steady(5)), covered, [dict(lot, units=720)])['less'][0]
+        self.assertEqual((720, True), (y['cut'], y['all_of_it']))
 
     def test_excluded_brands_styles_and_pants_are_never_planned(self):
         lst = (listings('AMBEZZ901SLS', months=steady(30)) + listings('AMCHZZ902SLS', months=steady(30))

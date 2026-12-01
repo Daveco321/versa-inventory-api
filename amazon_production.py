@@ -47,6 +47,7 @@ DEFAULTS = {
     'bysize_parents': ['B0DV8CLJ9F'],
     'excluded_brands': {'BE': 'Ben Sherman', 'GB': 'Geoffrey Beene', 'RB': 'Reebok', 'CH': 'Chaps'},
     'excluded_styles': [],         # David's list lives in the agent settings (production_rules)
+    'excluded_prefixes': [],       # AM-prefixed programs that are not Amazon's (settings too)
     'seasonal': True,
 }
 _PANTS_FABRICS = ('PT', 'DP', 'PP')
@@ -109,7 +110,7 @@ def excluded(base, s):
     """'' when the style may be planned, else why not."""
     if not base.startswith(K.AMAZON_PREFIX):
         return 'not an AM style'
-    if base in set(s['excluded_styles']):
+    if base in set(s['excluded_styles']) or any(base.startswith(p) for p in s['excluded_prefixes']):
         return 'kept out of Amazon production'
     name = dict(s['excluded_brands']).get(base[2:4])
     if name:
@@ -137,6 +138,7 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
     today = today if isinstance(today, date) else today.date()
     ahead8, ahead12, q4 = months_ahead(today, 8), months_ahead(today, 12), last_q4(today)
     year_back = [add_months(ym(today), -i) for i in range(1, 13)]
+    recent3 = year_back[:3]
     scale = s['target_days'] / 240.0                     # 8 calendar months = 243 days
 
     # Amazon children, FBA and FBM twins merged per (style, size)
@@ -219,14 +221,19 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
         for sz in sizes:
             c = mine.get(sz)
             fba = (c['sellable'] + c['inbound']) if c else 0
-            best = max([c['months'].get(m, 0) for m in year_back] or [0]) if c else 0
+            # a size nearly out takes its best month of the last 3, not of the year (a holiday
+            # peak is not a run rate)
+            best = max([c['months'].get(m, 0) for m in recent3] or [0]) if c else 0
             vel = (max(c['sold30'], best) if c['sellable'] < s['nearly_out'] else c['sold30']) if c else 0
             ly = [c['months'].get(add_months(m, -12), 0) for m in ahead8] if c else [0] * 8
             whs = w['size_on'].get(sz, 0) + pool_on.get(sz, 0)
             prs = w['size_inc'].get(sz, 0) + pool_inc.get(sz, 0)
             rates = [max(vel, x) if s['seasonal'] else vel for x in ly]
             target = sum(rates) * scale
-            if c and fba == 0:
+            sold_year = sum(c['months'].get(m, 0) for m in year_back) if c else 0
+            if c and fba == 0 and (c['sold30'] or sold_year):
+                # a size at zero that sold in the last year gets the floor; a listing that never
+                # sold does not (MRP hid those; the All Listings report shows every one)
                 target = max(target, s['zero_floor'])
             rows.append({'size': sz, 'skus': sorted(c['skus']) if c else [], 'listed': bool(c),
                          'sold30': c['sold30'] if c else 0, 'vel30': vel, 'last_year_8': sum(ly),
@@ -250,14 +257,21 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
         gap = max(0, round(max(style_target, floor) - supply))
         need = sum(r['short'] for r in rows)
         history = sum(c['months'].get(m, 0) for c in mine.values() for m in year_back)
+        if history == 0 and sold30 == 0 and q4_units == 0:     # no sign of demand in a year: nothing to plan
+            if sum(r['coming'] for r in rows):
+                no_sales.append({'base': base, 'why': 'listed, no Amazon sales in a year',
+                                 'coming': sum(r['coming'] for r in rows), 'lots': style_lots})
+            continue
+        # the monthly rate the 8-month target stands for (seasonal and sold-out floors included)
+        rate = max(style_target, floor) / (8 * scale)
         style = {'base': base, 'brand': base[2:4], 'fit': K.fit_code(base), 'parents': parents, 'bysize': bysize,
                  'ratio': ratio, 'rows': rows, 'sold30': sold30, 'demand30': demand30, 'supply': supply,
                  'at_amazon': at_amz, 'warehouse': sum(r['warehouse'] for r in rows),
                  'coming': sum(r['coming'] for r in rows), 'last_year_8': sum(ly_months),
                  'target': round(max(style_target, floor)), 'starved': starved, 'floor': floor, 'q4': q4_units,
                  'lots': style_lots, 'factories': sorted({x.get('factory') for x in style_lots if x.get('factory')}),
-                 'unknown_wh': w['unknown'], 'held': w['held'], 'notes': [],
-                 'months_now': round(supply / demand30, 1) if demand30 else None}
+                 'unknown_wh': w['unknown'], 'held': w['held'], 'notes': [], 'rate': round(rate, 1),
+                 'months_now': round(supply / rate, 1) if rate else None, 'your_call': False}
         unlisted = [sz for sz in ratio if sz not in mine]
         if unlisted:
             style['notes'].append('no Amazon listing for size ' + ', '.join(sorted(unlisted, key=K.size_rank)))
@@ -294,34 +308,45 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
             units = sum(produce.values())
             for r in rows:
                 r['produce'] = produce.get(r['size'], 0)
-            style.update(produce=produce, units=units, cartons=units // CARTON, gap=gap,
-                         months_after=round((supply + units) / demand30, 1) if demand30 else None)
+            if bysize:
+                style['notes'].insert(0, 'short sizes: ' + ', '.join(
+                    f'{k} {v:,}' for k, v in sorted(produce.items(), key=lambda kv: K.size_rank(kv[0]))))
+            after = round((supply + units) / rate, 1) if rate else None
+            # the 20-carton minimum can mean years of stock for a slow seller: David's call, as in
+            # his Oct 2 sheet ("slow sellers, your call"), kept out of the totals
+            style.update(produce=produce, units=units, cartons=units // CARTON, gap=gap, months_after=after,
+                         your_call=bool(after is None or after > s['less_months']))
             more.append(style)
             continue
-        # LESS: more than 12 months on hand and coming, with production still to ship
+        # LESS: over 12 months on hand and coming, with production still to ship. A lot is never cut
+        # under the 720 minimum: either the stock without it already covers 8 months and all of it
+        # could go, or it keeps at least 720.
         ly12 = [sum(mine[r['size']]['months'].get(add_months(m, -12), 0) for r in listed) for m in ahead12]
         demand12 = sum(max(demand30, x) if s['seasonal'] else demand30 for x in ly12)
         unshipped = [x for x in style_lots if not x.get('etd') or x['etd'] > today]
         open_units = sum(int(x.get('units') or 0) for x in unshipped)
-        if demand30 == 0 and history == 0:
-            if style['coming']:
-                no_sales.append({'base': base, 'why': 'listed, no Amazon sales yet', 'coming': style['coming'],
-                                 'lots': style_lots})
-            continue
         if open_units and supply > demand12:
-            cut = max(0, min(supply - style['target'], open_units)) // CARTON * CARTON
+            if supply - open_units >= style['target']:
+                cut = open_units
+            else:
+                cut = max(0, min(supply - style['target'], open_units - s['min_style'])) // CARTON * CARTON
             if cut >= CARTON:
-                style.update(cut=cut, cut_cartons=cut // CARTON, unshipped=unshipped,
-                             months_12=round(demand12), open_units=open_units)
+                if K.fit_code(base) == 'SS':
+                    style['notes'].append('short sleeve: sells mostly in spring and summer')
+                style.update(cut=cut, cut_cartons=cut // CARTON, unshipped=unshipped, months_12=round(demand12),
+                             open_units=open_units, all_of_it=cut == open_units)
                 less.append(style)
                 continue
         covered.append(base)
-    more.sort(key=lambda x: (x['brand'], -x['units']))
+    more.sort(key=lambda x: (x['your_call'], x['brand'], -x['units']))
     less.sort(key=lambda x: (x['brand'], -x['cut']))
+    main = [x for x in more if not x['your_call']]
+    call = [x for x in more if x['your_call']]
     return {'more': more, 'less': less, 'covered': covered, 'skipped': skipped, 'no_sales_yet': no_sales,
             'unparsed': unparsed,
-            'totals': {'more_styles': len(more), 'more_units': sum(x['units'] for x in more),
-                       'more_cartons': sum(x['cartons'] for x in more), 'less_styles': len(less),
+            'totals': {'more_styles': len(main), 'more_units': sum(x['units'] for x in main),
+                       'more_cartons': sum(x['cartons'] for x in main), 'your_call_styles': len(call),
+                       'your_call_units': sum(x['units'] for x in call), 'less_styles': len(less),
                        'less_units': sum(x['cut'] for x in less), 'covered': len(covered)}}
 
 
@@ -358,8 +383,7 @@ def email(result, when, meta_for=None, notes=None):
         m = meta_for(base) or {}
         return ', '.join(x for x in (m.get('brand'), m.get('color')) if x)
 
-    more_rows = []
-    for x in result['more']:
+    def more_row(x):
         note = []
         if x.get('repeat_since'):
             note.append(f"also on the {x['repeat_since']} list, not in Versa Docs yet")
@@ -367,28 +391,38 @@ def email(result, when, meta_for=None, notes=None):
             note.append(f"sold out at Amazon, planned on last Q4 ({x['q4']:,} sold)")
         note += x['notes']
         months = f"{x['months_now']} to {x['months_after']}" if x['months_now'] is not None else 'no sales yet'
-        more_rows.append([x['base'], look(x['base']), x['packed_as'], x['units'], x['cartons'], x['sold30'],
-                          x['at_amazon'], x['warehouse'], x['coming'], months, ', '.join(x['factories']) or 'none open',
-                          '; '.join(note)])
+        return [x['base'], look(x['base']), x['packed_as'], x['units'], x['cartons'], x['sold30'], x['at_amazon'],
+                x['warehouse'], x['coming'], months, ', '.join(x['factories']) or 'none open', '; '.join(note)]
+    more_rows = [more_row(x) for x in result['more'] if not x['your_call']]
+    call_rows = [more_row(x) for x in result['more'] if x['your_call']]
     less_rows = [[x['base'], look(x['base']), x['sold30'], x['supply'], x['open_units'], x['cut'],
-                  _lot_text(x['unshipped'])] for x in result['less']]
+                  ('all of it: stock covers 8 months without it' if x.get('all_of_it') else 'keeps the 720 minimum')
+                  + ('; ' + '; '.join(x['notes']) if x['notes'] else ''), _lot_text(x['unshipped'])]
+                 for x in result['less']]
     p = 'margin:0 0 10px'
     body = [f'<p style="{p}">Your weekly Amazon production check. <b>Nothing has been ordered.</b> '
             'Production already in Versa Docs counts as coming in, so a style you placed is not asked for again.</p>',
             f'<p style="{p}"><b>More production:</b> {t["more_styles"]} styles, {t["more_units"]:,} units '
-            f'({t["more_cartons"]} cartons). <b>Less production:</b> {t["less_styles"]} styles, {t["less_units"]:,} units '
-            f'could come off. {t["covered"]} more styles are covered for 8 months.</p>']
+            f'({t["more_cartons"]} cartons). <b>Your call:</b> {t["your_call_styles"]} slow sellers where 20 cartons '
+            f'would be over a year of stock ({t["your_call_units"]:,} units). <b>Less production:</b> '
+            f'{t["less_styles"]} styles, {t["less_units"]:,} units could come off. {t["covered"]} more styles are '
+            'covered for 8 months.</p>']
     body += [f'<p style="{p}">{e(n)}</p>' for n in (notes or []) if n]
+    cols = ['Style', 'Brand, color', 'Packed as', 'Produce', 'Cartons', 'Sold 30 days', 'At Amazon', 'Warehouse',
+            'Coming in', 'Months of stock', 'Factory', 'Note']
     if more_rows:
         body.append('<p style="margin:16px 0 6px;font-size:15px"><b>Needs more production</b> (8 months of sales, '
                     'whole 36-piece cartons, at least 20 cartons a style)</p>')
-        body.append(table(['Style', 'Brand, color', 'Packed as', 'Produce', 'Cartons', 'Sold 30 days', 'At Amazon',
-                           'Warehouse', 'Coming in', 'Months of stock', 'Factory', 'Note'], more_rows))
+        body.append(table(cols, more_rows))
+    if call_rows:
+        body.append('<p style="margin:16px 0 6px;font-size:15px"><b>Your call: slow sellers</b> (they need some, '
+                    'but the 20-carton minimum would be over a year of stock)</p>')
+        body.append(table(cols, call_rows))
     if less_rows:
         body.append('<p style="margin:16px 0 6px;font-size:15px"><b>Could use less production</b> (over 12 months '
                     'on hand and coming; only production not shipped yet can come off)</p>')
         body.append(table(['Style', 'Brand, color', 'Sold 30 days', 'On hand and coming', 'Not shipped yet',
-                           'Could come off', 'Lots not shipped'], less_rows))
+                           'Could come off', 'Why', 'Lots not shipped'], less_rows))
     body.append(f'<p style="margin:16px 0 0">Attached: every size, one tab per Amazon parent ASIN. '
                 'This goes to you and Mark only.</p>')
     return subject, ('<div style="font-family:Calibri,Arial,sans-serif;font-size:14px;color:#111827;max-width:1100px">'
@@ -458,12 +492,17 @@ def workbook(result, when, meta_for=None):
             notes.insert(0, f"sold out at Amazon: planned on last Q4 ({x['q4']:,} sold)")
         if x.get('repeat_since'):
             notes.insert(0, f"also on the {x['repeat_since']} list, not in Versa Docs yet")
+        if x['your_call']:
+            notes.insert(0, f"YOUR CALL: 20 cartons is {x['months_after']} months of stock")
         put(ws, r, [m.get('brand') or x['brand'], x['base'], m.get('color') or '', ', '.join(x['parents']),
                     x['packed_as'], x['units'], x['cartons'], x['sold30'], x['last_year_8'], x['at_amazon'],
                     x['warehouse'], x['coming'], x['months_now'], x['months_after'], ', '.join(x['factories']),
                     '; '.join(notes)])
         r += 1
-    put(ws, r, ['Total', '', '', '', '', t['more_units'], t['more_cartons']], font=bold)
+    put(ws, r, ['Total (not counting your call)', '', '', '', '', t['more_units'], t['more_cartons']], font=bold)
+    r += 1
+    put(ws, r, ['Your call (slow sellers)', '', '', '', '', t['your_call_units'], t['your_call_units'] // CARTON],
+        font=bold)
     ws.freeze_panes = 'A5'
 
     by_parent = {}
@@ -495,13 +534,15 @@ def workbook(result, when, meta_for=None):
 
     ls = wb.create_sheet(title='Less Production')
     header(ls, 1, ['Brand', 'Style', 'Color', 'Sold 30 days', 'Next 12 months of sales', 'On hand and coming',
-                   'Production not shipped', 'Could come off (units)', 'Cartons', 'Lots not shipped'],
-           [14, 16, 28, 9, 12, 12, 12, 12, 9, 70])
+                   'Production not shipped', 'Could come off (units)', 'Cartons', 'Why', 'Lots not shipped'],
+           [14, 16, 28, 9, 12, 12, 12, 12, 9, 36, 60])
     r = 2
     for x in result['less']:
         m = meta_for(x['base']) or {}
+        why = ('all of it: stock covers 8 months without it' if x.get('all_of_it') else 'keeps the 720 minimum')
         put(ls, r, [m.get('brand') or x['brand'], x['base'], m.get('color') or '', x['sold30'], x['months_12'],
-                    x['supply'], x['open_units'], x['cut'], x['cut_cartons'], _lot_text(x['unshipped'])])
+                    x['supply'], x['open_units'], x['cut'], x['cut_cartons'],
+                    why + ('; ' + '; '.join(x['notes']) if x['notes'] else ''), _lot_text(x['unshipped'])])
         r += 1
     ls.freeze_panes = 'A2'
     buf = io.BytesIO()
