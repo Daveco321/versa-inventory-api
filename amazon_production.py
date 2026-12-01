@@ -262,8 +262,10 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
                 no_sales.append({'base': base, 'why': 'listed, no Amazon sales in a year',
                                  'coming': sum(r['coming'] for r in rows), 'lots': style_lots})
             continue
-        # the monthly rate the 8-month target stands for (seasonal and sold-out floors included)
-        rate = max(style_target, floor) / (8 * scale)
+        # the monthly rate the evidence shows (30 days, last year's same months, or for a style sold
+        # out at Amazon last Q4's pace), for the months of stock; the 720 floor is a minimum, not a rate
+        rate = max(style_target / (8 * scale), (q4_units / 3.0) if starved else 0)
+        raw_floor = min(s['max_floor'], round36(q4_units * 8 / 3.0)) if starved else 0
         style = {'base': base, 'brand': base[2:4], 'fit': K.fit_code(base), 'parents': parents, 'bysize': bysize,
                  'ratio': ratio, 'rows': rows, 'sold30': sold30, 'demand30': demand30, 'supply': supply,
                  'at_amazon': at_amz, 'warehouse': sum(r['warehouse'] for r in rows),
@@ -317,7 +319,8 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
             # the 20-carton minimum can mean years of stock for a slow seller: David's call, as in
             # his Oct 2 sheet ("slow sellers, your call"), kept out of the totals. Only when the
             # minimum made the lot bigger than the need: a by-size style short in one size is not slow.
-            needed = max(ceil36(gap), sum(ceil36(r['short']) for r in rows) if bysize else 0)
+            needed = max(ceil36(max(0, round(max(style_target, raw_floor) - supply))),
+                         sum(ceil36(r['short']) for r in rows) if bysize else 0)
             style.update(produce=produce, units=units, cartons=units // CARTON, gap=gap, months_after=after,
                          your_call=bool(units > needed and (after is None or after > s['less_months'])))
             more.append(style)

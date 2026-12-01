@@ -71,6 +71,11 @@ class MoreTests(unittest.TestCase):
         (x,) = run(listings('AMZZSU903SLS', sold30=0, sellable=0, months=q4))['more']
         self.assertTrue(x['starved'])
         self.assertEqual((300, 792, 792, 22), (x['q4'], x['floor'], x['units'], x['cartons']))
+        self.assertEqual((7.9, False), (x['months_after'], x['your_call']))      # at last Q4's 100 a month
+        # sold out after a small Q4: the 720 minimum is about 17 months at that pace: his call
+        small = {'2025-10': 7, '2025-11': 7, '2025-12': 7}                  # 126 for the style
+        (y,) = run(listings('AMZZSU903SLS', sold30=0, sellable=0, months=small))['more']
+        self.assertEqual((720, 17.1, True), (y['units'], y['months_after'], y['your_call']))
 
     def test_last_years_same_months_count_when_they_were_bigger(self):
         months = dict(steady(10), **{'2025-12': 100})                        # a size: 100 last December
