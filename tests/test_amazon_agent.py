@@ -141,7 +141,7 @@ class RunTests(unittest.TestCase):
         mail = h.sent[0]
         self.assertEqual(DAVID, mail['to'])
         self.assertIn('[ref A1123a]', mail['subject'])
-        self.assertEqual(['Amazon SKU List 11.23.xlsx', 'Transcal Pick Ticket 11.23 - Amazon draft A1123a.xlsx'], mail['files'])
+        self.assertEqual(['Amazon SKU List 11.23.xlsx', 'Transcal Pick Ticket 11.23 - SWF2 - draft A1123a.xlsx'], mail['files'])
         self.assertIn('UPS $42.50, $0.06 a unit. Placement fee $0.00.', mail['html'])
         self.assertEqual([5], h.inbound.minimums)                      # Amazon's free split: 5 of each carton
         self.assertIn('SWF2 in Yonkers, NY: 20 cartons', mail['html'])
@@ -197,14 +197,17 @@ class ReplyTests(unittest.TestCase):
         to_transcal, to_david = self.h.sent
         self.assertEqual([TRANSCAL], to_transcal['to'])
         self.assertTrue(to_transcal['subject'].startswith('Original Brands - Amazon Shipment'))
-        self.assertEqual(['Transcal Pick Ticket 11.23 - Amazon (1 FBA).xlsx', 'FBATESTZZZZ FBA and UPS labels.pdf',
-                          'FBATESTZZZZ.csv'], to_transcal['files'])
-        # the office's own wording; every carton is a prepack, so it says so
-        for line in ('Hi Transcal,', 'Please prep the cartons to include both FBA and shipping labels.',
-                     'No individual unit preparation is required!', 'Please note this shipment is only prepacked units.'):
+        self.assertEqual(['FBATESTZZZZ.csv', 'FBATESTZZZZ.pdf', 'Transcal Pick Ticket 11.23 - SWF2.xlsx'],
+                         to_transcal['files'])
+        # David's own Amazon email, line for line; every carton is a prepack and it goes to one warehouse
+        for line in ('Good morning Transcal,', 'Please see the attached new shipment for Amazon.',
+                     'Please prep the cartons to include both FBA and shipping labels.',
+                     'No individual unit preparation is required!', 'Please note this shipment is only prepacked units.',
+                     'This shipment is going to a single facility.',
+                     'Let me know if you need me to schedule a wally pickup once this is ready.', 'Thanks,'):
             self.assertIn(line, to_transcal['html'])
         self.assertEqual([DAVID], to_transcal['reply_to'])              # Transcal's answers reach a person
-        packing = base64.b64decode(to_transcal['attachments'][2]['content']).decode('utf-8')
+        packing = base64.b64decode(to_transcal['attachments'][0]['content']).decode('utf-8')
         self.assertIn('"Shipment ID","FBATESTZZZZ"', packing)
         self.assertIn('FBATESTZZZZU000001', packing)
         self.assertIn('FBATESTZZZZ (SWF2)', to_david['html'])
@@ -241,6 +244,13 @@ class ReplyTests(unittest.TestCase):
         self.assertEqual(6, sum(1 for w in new if w.startswith('AMZZSU902SLS')))
         self.assertTrue(any(w.startswith('AMZZSU901SLS') for w in new))
         self.assertIn('AMZZSU902SLS cut to 6 cartons', self.h.sent[0]['html'])
+
+    def test_the_transcal_email_is_davids_own_amazon_email(self):
+        body = A._transcal_body({'prepacks', 'sizes'}, False, None, 'Test Person | Test Title\nTest Street 1')
+        self.assertIn('<p>Please note this shipment includes units in prepacks as well as units packed by size.</p>', body)
+        self.assertNotIn('single facility', body)
+        self.assertTrue(body.endswith('<p>Thanks,</p><p>--<br>Test Person | Test Title<br>Test Street 1</p>'))
+        self.assertIn('Versa Amazon team', A._transcal_body({'prepacks'}))           # no signature set yet
 
     def test_a_cut_under_five_cartons_goes_in_the_leftover_shipment_and_says_so(self):
         out = self.h.agent.handle_reply(DAVID, self.subject, 'only 2 cartons of AMZZSU902SLS')
@@ -309,8 +319,9 @@ class SwitchAndPreviewTests(unittest.TestCase):
         p = out['preview']
         self.assertIn('[ref PREVIEW]', p['subject'])
         self.assertIn('Preview only.', p['html'])
-        self.assertEqual(['Amazon SKU List 11.23.xlsx', 'Transcal Pick Ticket 11.23 - Amazon preview.xlsx'],
+        self.assertEqual(['Amazon SKU List 11.23.xlsx', 'Transcal Pick Ticket 11.23 - Free preview.xlsx'],
                          [f['filename'] for f in p['files']])
+        self.assertEqual(['Original Brands - Amazon Shipment 720 pieces'], [e['subject'] for e in p['transcal_emails']])
         self.assertIn('Please note this shipment is only prepacked units.', p['transcal_html'])
         self.assertEqual(([], []), (h.inbound.created, h.sent))
 
@@ -354,20 +365,29 @@ class SwitchAndPreviewTests(unittest.TestCase):
                      'UPS $10.00 + placement fee $25.00 = $35.00', 'Placement fee $0.00.', 'NO LEFTOVERS',
                      'RDU2 in Smithfield, NC: 3 cartons'):
             self.assertIn(part, mail['html'])
-        ticket = base64.b64decode(mail['attachments'][1]['content'])
         import openpyxl
-        refs = {c.value for c in openpyxl.load_workbook(io.BytesIO(ticket))['Order Import Template']['A'] if c.value}
-        self.assertTrue({'PENDING-SWF2-A', 'PENDING-RDU2-B'} <= refs)              # one ticket, letters run on
+        self.assertEqual(['Amazon SKU List 11.23.xlsx', 'Transcal Pick Ticket 11.23 - SWF2 - draft A1123a.xlsx',
+                          'Transcal Pick Ticket 11.23 - RDU2 - draft A1123a.xlsx'], mail['files'])
+        for i, ref in ((1, 'PENDING-SWF2-A'), (2, 'PENDING-RDU2-A')):         # one ticket per Amazon plan
+            ticket = base64.b64decode(mail['attachments'][i]['content'])
+            refs = {c.value for c in openpyxl.load_workbook(io.BytesIO(ticket))['Order Import Template']['A'] if c.value}
+            self.assertIn(ref, refs)
         subject = 'Re: ' + mail['subject']
         h.sent.clear()
         out = h.agent.handle_reply(DAVID, subject, 'YES')
         self.assertEqual('sent', out['status'])
         self.assertEqual(['wf1', 'wf2'], h.inbound.confirmed)
-        to_transcal = h.sent[0]
-        self.assertEqual(['Transcal Pick Ticket 11.23 - Amazon (2 FBA).xlsx', 'FBATESTZZZZ FBA and UPS labels.pdf',
-                          'FBATESTLEFT FBA and UPS labels.pdf', 'FBATESTZZZZ.csv', 'FBATESTLEFT.csv'], to_transcal['files'])
-        self.assertEqual('Original Brands - Amazon Shipment 828 pieces', to_transcal['subject'])
-        self.assertNotIn('only prepacked units', to_transcal['html'])
+        free_mail, left_mail, to_david = h.sent                              # 2 Transcal emails, then David's note
+        self.assertEqual('Original Brands - Amazon Shipment 720 pieces', free_mail['subject'])
+        self.assertEqual(['FBATESTZZZZ.csv', 'FBATESTZZZZ.pdf', 'Transcal Pick Ticket 11.23 - SWF2.xlsx'], free_mail['files'])
+        self.assertIn('Please note this shipment is only prepacked units.', free_mail['html'])
+        self.assertEqual('Original Brands - Amazon Shipment 108 pieces', left_mail['subject'])
+        self.assertEqual(['FBATESTLEFT.csv', 'FBATESTLEFT.pdf', 'Transcal Pick Ticket 11.23 - RDU2.xlsx'], left_mail['files'])
+        self.assertIn('Please note this shipment is only units packed by size.', left_mail['html'])
+        self.assertIn('This shipment is going to a single facility.', left_mail['html'])
+        self.assertEqual(DAVID, to_david['to'])
+        self.assertIn('Transcal got one email for each', to_david['html'])
+        self.assertEqual(['Transcal Pick Ticket 11.23 - SWF2.xlsx', 'Transcal Pick Ticket 11.23 - RDU2.xlsx'], to_david['files'])
 
     def test_no_leftovers_sends_only_the_free_shipment(self):
         h = Harness(stock=[P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU901SLS-1515.53233', 144, 0),
@@ -478,7 +498,8 @@ class AssistantAndTranscalTests(unittest.TestCase):
         out = h.agent.handle_reply(DAVID, 'Re: ' + proposal['subject'], 'YES')
         self.assertEqual('sent', out['status'])
         to_transcal, to_david = h.sent
-        self.assertEqual(['office@example.test'], to_transcal['cc'])
+        self.assertEqual([TRANSCAL, 'office@example.test'], to_transcal['to'])      # everyone in To, as David sends it
+        self.assertIsNone(to_transcal['cc'])
         self.assertEqual([DAVID, ASSISTANT], to_transcal['reply_to'])
         self.assertEqual([ASSISTANT], to_david['cc'])
         # the assistant's own reply is not an approval (yet)

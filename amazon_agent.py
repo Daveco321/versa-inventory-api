@@ -67,6 +67,7 @@ DEFAULT_SETTINGS = {
     'transcal_to': [],           # Transcal's pick-ticket inbox
     'transcal_cc': [],           # copied on the Transcal email
     'transcal_reply_to': [],     # where Transcal's replies go (people, never the agent's own mailbox)
+    'transcal_signature': '',    # signature lines under "Thanks," in the Transcal email (David's; kept in settings)
     'source_address': None,      # Amazon AddressInput for Transcal (name, addressLine1, city, ..., phoneNumber)
     'box_spec': {'length': 24, 'width': 18, 'height': 9, 'weight_lb': 25},
     'box_specs': [],             # [{'prefix', 'length', 'width', 'height', 'weight_lb'}]: cartons that differ by style
@@ -332,10 +333,12 @@ class Agent:
             self._save(st)
             return {'status': 'draft_failed', 'detail': str(e)[:300], 'ref': ref}
         drafts = prop['drafts']
-        ticket = T.build_ticket([sh for d in drafts for sh in self.inbound.ticket_shipments(d)])
         subject, html, _text = self._proposal_email(s, plan, now, ref, drafts, ' '.join(notes) or None)
-        files = [_attach(M.sku_list_filename(now), M.sku_list_xlsx(plan, self.d['meta_for'])),
-                 _attach(T.ticket_filename(now, f'Amazon draft {ref}'), ticket)]
+        files = [_attach(M.sku_list_filename(now), M.sku_list_xlsx(plan, self.d['meta_for']))]
+        for d in drafts:                            # one pick ticket per Amazon plan, as Transcal will get them
+            t_ships = self.inbound.ticket_shipments(d)
+            label = d['shipments'][0]['fc'] if len(d['shipments']) == 1 else f"{len(d['shipments'])} FBA Shipments"
+            files.append(_attach(T.ticket_filename(now, f'{label} - draft {ref}'), T.build_ticket(t_ships)))
         ok, detail = self._notify(s, s['david'], subject, html, files)
         prop['email'] = {'ok': ok, 'detail': str(detail)[:200]}
         if not ok:                                  # David never saw it: do not leave a draft waiting on him
@@ -394,10 +397,9 @@ class Agent:
                                 'cartons': len(x['cartons']), 'units': sum(sum(c.values()) for _w, c in x['cartons'])})
                 parts.append({'kind': d.get('kind') or 'free', 'fcs': fcs, 'placement_fee': d.get('placement_fee', 0),
                               'shipping': d.get('shipping_cost', 0)})
-                for n in M.amazon_notes(d.get('warnings'), d.get('box_names'), sent_as,
-                                        cartons_confirmed=bool(s.get('box_spec_confirmed'))):
-                    if n not in notes:
-                        notes.append(n)
+            pairs = [(d.get('warnings'), d.get('box_names')) for d in drafts]      # one note per kind, all plans
+            notes = M.amazon_notes(pairs[0][0], pairs[0][1], sent_as, cartons_confirmed=bool(s.get('box_spec_confirmed')),
+                                   more=pairs[1:])
             if any(x.get('address_source') == 'missing' for d in drafts for x in d['shipments']):
                 notes.append('One Amazon warehouse is new to me. Its street address will come off the box labels.')
         else:
@@ -412,20 +414,24 @@ class Agent:
         """What David would get, built from a dry run: the email, the SKU list, a draft pick ticket
         (the warehouses stay unknown until Amazon is asked) and the Transcal email. Nothing is sent."""
         subject, html, text = self._proposal_email(s, plan, now, 'PREVIEW', [])
-        pseudo = []
+        files = [_attach(M.sku_list_filename(now), M.sku_list_xlsx(plan, self.d['meta_for']))]
+        emails = []                                 # one Transcal email per Amazon plan, as after a YES
         for name, cartons in (('FREE', plan['cartons']), ('LEFTOVERS', plan.get('leftovers') or [])):
-            if cartons:
-                pseudo.append({'shipments': [{'shipment_id': f'preview-{name}', 'fc': name, 'address_source': 'preview',
-                                              'address': {'line1': 'Amazon picks the warehouse after the OK', 'line2': '',
-                                                          'city': 'TBD', 'state': 'TBD', 'zip': 'TBD'},
-                                              'cartons': [[c.warehouse_sku, c.contents] for c in cartons]}]})
-        ticket = T.build_ticket([sh for d in pseudo for sh in self.inbound.ticket_shipments(d)])
-        prepacks_only = all(not K.split_sku(c.warehouse_sku).size for c in _all_cartons(plan))
+            if not cartons:
+                continue
+            pseudo = {'shipments': [{'shipment_id': f'preview-{name}', 'fc': name, 'address_source': 'preview',
+                                     'address': {'line1': 'Amazon picks the warehouse after the OK', 'line2': '',
+                                                 'city': 'TBD', 'state': 'TBD', 'zip': 'TBD'},
+                                     'cartons': [[c.warehouse_sku, c.contents] for c in cartons]}]}
+            files.append(_attach(T.ticket_filename(now, f'{name.title()} preview'),
+                                 T.build_ticket(self.inbound.ticket_shipments(pseudo))))
+            kinds = {'sizes' if K.split_sku(c.warehouse_sku).size else 'prepacks' for c in cartons}
+            emails.append({'subject': f"Original Brands - Amazon Shipment {sum(c.units for c in cartons)} pieces",
+                           'html': _transcal_body(kinds, name == 'LEFTOVERS', None, s.get('transcal_signature'))})
         return {'subject': subject, 'html': html, 'text': text,
-                'transcal_subject': f"Original Brands - Amazon Shipment {plan['totals']['units']} pieces",
-                'transcal_html': _transcal_body(prepacks_only),
-                'files': [_attach(M.sku_list_filename(now), M.sku_list_xlsx(plan, self.d['meta_for'])),
-                          _attach(T.ticket_filename(now, 'Amazon preview'), ticket)]}
+                'transcal_subject': emails[0]['subject'] if emails else '',
+                'transcal_html': emails[0]['html'] if emails else '',
+                'transcal_emails': emails, 'files': files}
 
     def audit_view(self, ref=None):
         """Everything behind a proposal, for checking it by hand. Read-only: nothing at Amazon or
@@ -586,43 +592,56 @@ class Agent:
         prop['status'] = 'confirmed'
         prop['confirmed'] = {'shipments': [{k: x[k] for k in ('shipment_id', 'confirmation_id', 'fc', 'boxes', 'address_source')}
                                            for x in done_ships], 'at': _iso(now)}
-        tickets = [sh for d, done in confirmed for sh in self.inbound.ticket_shipments(d, done)]
-        ticket = T.build_ticket(tickets)
-        units = sum(sum(c.units for c in sh.cartons) for sh in tickets)
         ids = ', '.join(f"{x['confirmation_id']} ({x['fc']})" for x in done_ships)
-        # Transcal gets everything for every FBA shipment (David, Dec 1 2026): the pick ticket, each
-        # shipment's label file (FBA box labels AND UPS labels) and its packing list CSV
-        ups_missing = [x['confirmation_id'] for x in done_ships if x.get('ups_labels_missing')]
-        files = [_attach(T.ticket_filename(now, f"Amazon ({len(done_ships)} FBA)"), ticket)]
-        files += [_attach(f"{x['confirmation_id']} " + ('FBA box labels.pdf' if x.get('ups_labels_missing')
-                                                         else 'FBA and UPS labels.pdf'), x['labels_pdf'])
-                  for x in done_ships]
+        # One Transcal email per Amazon plan, each with its own pick ticket, and for every FBA
+        # shipment in it the label file (FBA box labels AND UPS labels) and the packing list CSV, in
+        # David's own Amazon email (David, Dec 1 2026: "it will need to send 2 different emails to
+        # transcal since its 2 different shipments. so its a different set of pick tickets... it
+        # should follow the email format i always use for Amazon")
         snap = self.d['store_get'](SNAPSHOT) or {}
         titles = {str(r[0]): str(r[4]) for r in snap.get('listings') or [] if len(r) > 4}
-        prep_types = {}
-        for d, _done in confirmed:
-            prep_types.update(d.get('prep_types') or {})
         packing_list = getattr(self.inbound, 'packing_list_csv', _inbound_module.packing_list_csv)
-        no_list = []
-        for x in done_ships:
-            data = packing_list(x, titles=titles, prep_types=prep_types)
-            if data:
-                files.append(_attach(f"{x['confirmation_id']}.csv", data))
-            else:
-                no_list.append(x['confirmation_id'])
-        prepacks_only = all(not K.split_sku(wh).size for d, _done in confirmed for x in d['shipments']
-                            for wh, _c in x['cartons'])
         reply_to = [a for a in (s.get('transcal_reply_to') or [s['david']] + list(s.get('watchers') or [])) if a]
-        ok, detail = self._email(s['transcal_to'], f'Original Brands - Amazon Shipment {units} pieces',
-                                 _transcal_body(prepacks_only, ups_missing), files, cc=s.get('transcal_cc') or None,
-                                 reply_to=reply_to)
-        prop['status'] = 'sent' if ok else 'confirmed'
+        to = list(dict.fromkeys(a for a in list(s.get('transcal_to') or []) + list(s.get('transcal_cc') or []) if a))
+        no_list, ups_missing, mails, tickets, all_ok = [], [], [], [], True
+        for d, done in confirmed:
+            ships = done['shipments']
+            t_ships = self.inbound.ticket_shipments(d, done)
+            units = sum(sum(c.units for c in sh.cartons) for sh in t_ships)
+            label = ships[0]['fc'] if len(ships) == 1 else f'{len(ships)} FBA Shipments'
+            ticket = _attach(T.ticket_filename(now, label), T.build_ticket(t_ships))
+            tickets.append(ticket)
+            files = []
+            for x in ships:
+                data = packing_list(x, titles=titles, prep_types=d.get('prep_types') or {})
+                if data:
+                    files.append(_attach(f"{x['confirmation_id']}.csv", data))
+                else:
+                    no_list.append(x['confirmation_id'])
+                files.append(_attach(f"{x['confirmation_id']}.pdf", x['labels_pdf']))
+            files.append(ticket)
+            missing = [x['confirmation_id'] for x in ships if x.get('ups_labels_missing')]
+            ups_missing += missing
+            kinds = {'sizes' if K.split_sku(wh).size else 'prepacks' for x in d['shipments'] for wh, _c in x['cartons']}
+            subject_t = f'Original Brands - Amazon Shipment {units} pieces'
+            ok, detail = self._email(to, subject_t, _transcal_body(kinds, len(ships) == 1, missing,
+                                                                   s.get('transcal_signature')),
+                                     files, reply_to=reply_to)
+            all_ok = all_ok and ok
+            these = ', '.join(f"{x['confirmation_id']} ({x['fc']})" for x in ships)
+            mails.append((subject_t, these, ok, detail, files))
+            self._log(st, now, 'sent_to_transcal' if ok else 'transcal_email_failed', f"{prop['id']}: {these} {detail}")
+        prop['status'] = 'sent' if all_ok else 'confirmed'
         st['current'] = None
-        self._log(st, now, 'sent_to_transcal' if ok else 'transcal_email_failed', f"{prop['id']}: {ids} {detail}")
         self._save(st)
-        note = ('<p>Done. Amazon confirmed the shipment and Transcal has the pick ticket and box labels.</p>' if ok else
-                f'<p>Amazon confirmed the shipment, but the email to Transcal failed ({_esc(str(detail))}). '
-                'The ticket and labels are attached so you can forward them.</p>')
+        lines = ''.join(f"<li>{_esc(subj)}: {_esc(these)}" + ('' if ok else f' (the email failed: {_esc(str(det))})')
+                        + '</li>' for subj, these, ok, det, _f in mails)
+        note = (f"<p>Done. Amazon confirmed {'both shipments' if len(mails) == 2 else 'the shipment'}, and Transcal got "
+                f"{'one email for each' if len(mails) > 1 else 'its email'} with the pick ticket, the FBA and UPS "
+                'labels and the packing lists:</p>' if all_ok else
+                '<p>Amazon confirmed the shipment, but an email to Transcal failed. Its files are attached so you can '
+                'forward them.</p>') + f'<ul>{lines}</ul>'
+        files = tickets if all_ok else [f for _s, _t, ok, _d, fs in mails if not ok for f in fs]
         if no_list:
             note += (f"<p>Amazon did not return the box list for {_esc(', '.join(no_list))}, so no packing list went with "
                      'it. It can be downloaded from Send to Amazon in Seller Central.</p>')
@@ -636,7 +655,7 @@ class Agent:
             note += ('<p>The leftover shipment (the one with a placement fee) did not go through: '
                      f'{_esc(M.amazon_reason(failed[1]))}. Transcal only got the shipment above. The leftover '
                      'draft is still in Send to Amazon in Seller Central.</p>')
-        self._notify(s, s['david'], f'Re: {subject}', note + f'<p>FBA shipments: {_esc(ids)}.</p>', files if not ok else files[:1])
+        self._notify(s, s['david'], f'Re: {subject}', note + f'<p>FBA shipments: {_esc(ids)}.</p>', files)
         return {'status': prop['status'], 'ref': prop['id'], 'shipments': ids}
 
     def _change(self, client, st, s, prop, drops, caps, now, subject, no_leftovers=False):
@@ -718,19 +737,30 @@ def _attach(filename, data):
     return {'filename': filename, 'content': base64.b64encode(data).decode('ascii')}
 
 
-def _transcal_body(prepacks_only, ups_to_follow=None):
-    """The Transcal email in the words Transcal already gets from the office (the Nov 17 2026
-    shipment email), so nothing about it looks new to them. ups_to_follow: FBA shipment ids whose
-    UPS labels Amazon did not return with the box labels (David or the office sends them)."""
-    lines = ['Hi Transcal,', 'Please see the attached new shipment for Amazon.',
+def _transcal_body(kinds, single_facility=False, ups_to_follow=None, signature=None):
+    """David's own Amazon email to Transcal, line for line (Sep 1 2026; the same since July): one
+    email per Amazon plan. kinds: {'prepacks', 'sizes'} = how the cartons are packed;
+    single_facility: the plan goes to one Amazon warehouse (David's Jul 6 line); ups_to_follow: FBA
+    shipment ids whose UPS labels Amazon did not return with the box labels. signature: the
+    settings' transcal_signature lines (kept out of this public repo), else the agent's name."""
+    lines = ['Good morning Transcal,', 'Please see the attached new shipment for Amazon.',
              'Please prep the cartons to include both FBA and shipping labels.',
              'No individual unit preparation is required!']
-    if prepacks_only:
+    kinds = set(kinds or ())
+    if kinds == {'prepacks'}:
         lines.append('Please note this shipment is only prepacked units.')
+    elif kinds == {'sizes'}:
+        lines.append('Please note this shipment is only units packed by size.')
+    elif kinds:
+        lines.append('Please note this shipment includes units in prepacks as well as units packed by size.')
+    if single_facility:
+        lines.append('This shipment is going to a single facility.')
     if ups_to_follow:
         lines.append(f"The UPS labels for {', '.join(ups_to_follow)} will follow in a separate email.")
-    lines.append('Let us know if you need us to schedule a wally pickup once this is ready.')
-    return ''.join(f'<p>{_esc(x)}</p>' for x in lines) + '<p>Thanks,<br>Versa Amazon team</p>'
+    lines.append('Let me know if you need me to schedule a wally pickup once this is ready.')
+    sig = [x for x in str(signature or 'Versa Amazon team').splitlines() if x.strip()]
+    return (''.join(f'<p>{_esc(x)}</p>' for x in lines) + '<p>Thanks,</p>'
+            + '<p>--<br>' + '<br>'.join(_esc(x) for x in sig) + '</p>')
 
 
 def _drafts(prop):

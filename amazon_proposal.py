@@ -177,25 +177,28 @@ def sku_list_xlsx(plan, meta_for=None):
     return buf.getvalue()
 
 
-def amazon_notes(warnings, box_names=None, box_for=None, cartons_confirmed=False):
+def amazon_notes(warnings, box_names=None, box_for=None, cartons_confirmed=False, more=()):
     """Amazon's draft warnings in plain words. 'Box minimum cubic volume' warnings become one
     sentence naming the styles (box_names maps Amazon's 'P1 - B8' to our carton's style); the
-    pallet/LTL notice is dropped (these go UPS small parcel); anything else is said once."""
+    pallet/LTL notice is dropped (these go UPS small parcel); anything else is said once.
+    more: further (warnings, box_names) pairs, one per other Amazon plan of the same proposal
+    (each plan names its boxes 'P1 - B1' again), so every note is still said once."""
     small, seen = {}, {}
-    for w in warnings or []:
-        text = str(w)
-        if any(n in text.lower() for n in _NOISE):
-            continue
-        m = _CUBE.search(text)
-        if m:
-            need = float(m.group(1).replace(',', ''))
-            style = (box_names or {}).get(m.group(2).strip()) or ''
-            n, most = small.get(style, (0, 0.0))
-            small[style] = (n + 1, max(most, need))
-            continue
-        clean = _CODE_PREFIX.sub('', re.sub(r'\s*\[boxId:[^\]]*\]', '', text)).strip()
-        if clean:
-            seen[clean] = seen.get(clean, 0) + 1
+    for warns, names in [(warnings, box_names)] + list(more or ()):
+        for w in warns or []:
+            text = str(w)
+            if any(n in text.lower() for n in _NOISE):
+                continue
+            m = _CUBE.search(text)
+            if m:
+                need = float(m.group(1).replace(',', ''))
+                style = (names or {}).get(m.group(2).strip()) or ''
+                n, most = small.get(style, (0, 0.0))
+                small[style] = (n + 1, max(most, need))
+                continue
+            clean = _CODE_PREFIX.sub('', re.sub(r'\s*\[boxId:[^\]]*\]', '', text)).strip()
+            if clean:
+                seen[clean] = seen.get(clean, 0) + 1
     out = []
     if small:
         parts = []
@@ -434,7 +437,8 @@ def proposal_email(plan, when=None, parts=None, ref=None, extra=None, notes=None
     if two:
         answer.append(('NO LEFTOVERS', 'to send only shipment 1, with no placement fee.'))
     answer.append(('Or say what to change,', f'for example {drop_ex} or {cap_ex}.'))
-    after = 'Attached: the Amazon SKU list and the Transcal pick ticket. The FBA shipment numbers fill in after your YES.'
+    after = ('Attached: the Amazon SKU list and the Transcal pick ticket for each shipment. Transcal gets one email '
+             'per shipment. The FBA shipment numbers fill in after your YES.')
     expiry = (f'If there is no answer by {expires:%A, %B} {expires.day}, the draft is cancelled and nothing ships.'
               if expires else '')
 

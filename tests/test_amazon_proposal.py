@@ -138,6 +138,14 @@ class EmailTests(unittest.TestCase):
         self.assertIn("so Amazon's product sizes for these SKUs look too big", notes[0])
         self.assertNotIn('Tell me the real carton size', notes[0])
 
+    def test_notes_from_two_plans_are_said_once(self):
+        w = lambda b: f'FBA_INB_0166: WARNING: Box minimum cubic volume does not meet the expected minimum cubic inch 5369.87. [boxId: P1 - {b}]'
+        notes = M.amazon_notes([w('B1'), w('B2')], {'P1 - B1': 'AMZZ1', 'P1 - B2': 'AMZZ1'}, None, True,
+                               more=[([w('B1')], {'P1 - B1': 'AMZZ2'})])
+        self.assertEqual(1, len(notes))
+        self.assertIn('AMZZ1 (2 cartons', notes[0])
+        self.assertIn('AMZZ2 (1 carton', notes[0])
+
     def test_amazons_reason_reads_plainly(self):
         import amazon_inbound as I
         err = I.InboundError('create the plan', 'FBA_INB_0128: ERROR: You already have high days of supply for this ASIN.')
