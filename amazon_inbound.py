@@ -618,8 +618,11 @@ def verify_draft(client, draft, now=None):
         for _wh, contents in s['cartons']:
             for m, q in contents.items():
                 ours[m] = ours.get(m, 0) + int(q)
+        info = _shipment(client, plan_id, s['shipment_id'])
         out['shipments'].append({'shipment_id': s['shipment_id'], 'fc': s['fc'], 'cartons': len(s['cartons']),
-                                 'units': sum(ours.values()), 'amazon_units': sum(live.values()), 'matches': live == ours})
+                                 'units': sum(ours.values()), 'amazon_units': sum(live.values()), 'matches': live == ours,
+                                 'status': info.get('status'), 'fba_id': info.get('shipmentConfirmationId'),
+                                 'ups_chosen': info.get('selectedTransportationOptionId')})
         if live != ours:
             diff = sorted(m for m in set(live) | set(ours) if live.get(m, 0) != ours.get(m, 0))
             problems.append(f"{s['fc']}: Amazon expects different units than the pick ticket for {', '.join(diff[:5])}")
@@ -702,8 +705,13 @@ def confirm_draft(client, draft, page_type=DEFAULT_PAGE_TYPE):
                 other = _fetch_labels(client, conf, UNIFIED_PAGE_TYPE, n_boxes, box_ids)
                 if pdf_pages(other) >= 2 * n_boxes:
                     pdf, ups_missing = other, False
+            fc_addr = addr
+            printed = label_ship_to(pdf)        # the ticket takes the address printed on the labels
+            if printed:
+                addr, source = printed, 'label'
             out.append({'shipment_id': s['shipment_id'], 'confirmation_id': conf, 'fc': fc,
-                        'address': addr, 'address_source': source, 'boxes': n_boxes, 'labels_pdf': pdf,
+                        'address': addr, 'address_source': source, 'fc_address': fc_addr,
+                        'boxes': n_boxes, 'labels_pdf': pdf,
                         'label_pages': pdf_pages(pdf), 'ups_labels_missing': ups_missing,
                         'name': info.get('name') or f"{draft.get('name', '')}-{fc}", 'workflow': plan_id,
                         'box_list': box_list})
@@ -728,6 +736,45 @@ def _fetch_labels(client, conf, page_type, n_boxes, box_ids=None):
     if not url:
         raise InboundError('box labels', f'Amazon returned no label file for {conf}')
     return client.download_document({'url': url})          # the link lives 15 seconds: fetch at once
+
+
+_CITY_LINE = re.compile(r'^(.+?),\s*([A-Za-z]{2})\s+(\d{5}(?:-\d{4})?)$')
+
+
+def label_ship_to(pdf):
+    """The SHIP TO address printed on the first FBA box label: where the boxes really go. For a
+    warehouse Amazon routes "via UPS" it is not the warehouse's own address (Dec 1 2026: two of the
+    five went to UPS addresses in other towns), and David's ticket rule is the label's address.
+    {'line1','line2','city','state','zip','label_name'} or None."""
+    try:
+        import pymupdf
+    except ImportError:
+        try:
+            import fitz as pymupdf
+        except ImportError:
+            return None
+    try:
+        doc = pymupdf.open(stream=pdf, filetype='pdf')
+        lines = [x.strip() for x in doc[0].get_text().splitlines() if x.strip()]
+    except Exception:
+        return None
+    if 'SHIP TO:' not in lines:
+        return None
+    rest = lines[lines.index('SHIP TO:') + 1:]
+    if rest and rest[0].upper().startswith('FBA:'):
+        rest = rest[1:]
+    if len(rest) < 3:
+        return None
+    name, street = rest[0], []
+    for x in rest[1:5]:
+        m = _CITY_LINE.match(x)
+        if m:
+            if not street:
+                return None
+            return {'line1': street[0], 'line2': ' '.join(street[1:]), 'city': m.group(1).strip(),
+                    'state': m.group(2).upper(), 'zip': m.group(3), 'label_name': name}
+        street.append(x)
+    return None
 
 
 def pdf_pages(data):
@@ -783,7 +830,7 @@ def packing_list_csv(shipment, titles=None, prep_types=None):
             row['per_box'][_name] = row['per_box'].get(_name, 0) + int(it['quantity'])
     n_boxes = sum(q for _n, _b, q in cols)
     total = sum(q * sum(int(i['quantity']) for i in b['items']) for _n, b, q in cols)
-    a = shipment.get('address') or {}
+    a = shipment.get('fc_address') or shipment.get('address') or {}     # the warehouse, as Seller Central's CSV
     ship_to = ', '.join(x for x in (str(a.get('city') or '').upper(), str(a.get('state') or '').upper()) if x)
     titles, prep_types = titles or {}, prep_types or {}
     buf = io.StringIO()

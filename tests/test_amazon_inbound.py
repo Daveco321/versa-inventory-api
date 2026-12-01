@@ -525,6 +525,56 @@ class LabelTests(unittest.TestCase):
         self.assertEqual(['AMZZSU903SLS - M'], ctx.exception.skus)
 
 
+def label_pdf(lines):
+    import pymupdf
+    doc = pymupdf.open()
+    page = doc.new_page(width=306, height=432)
+    for i, line in enumerate(lines):
+        page.insert_text((10, 20 + 12 * i), line, fontsize=9)
+    return doc.tobytes()
+
+
+def has_pymupdf():
+    try:
+        import pymupdf  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+@unittest.skipUnless(has_pymupdf(), 'pymupdf is not installed')
+class LabelAddressTests(unittest.TestCase):
+    """The ticket's address = the SHIP TO printed on the FBA box label (David's rule): a warehouse
+    Amazon routes "via UPS" sends the boxes to another address (Dec 1 2026)."""
+
+    HEAD = ['FBA', 'Box 1 of 6 - 22lb', 'SHIP FROM:', 'Test Warehouse', '1 Test Way', 'Testville, CA 90001',
+            'United States', 'SHIP TO:', 'FBA: Test Seller LLC']
+
+    def test_the_printed_ship_to_is_read(self):
+        pdf = label_pdf(self.HEAD + ['ZZT1 via UPS', '9 Hub Road', 'Hubtown, CA 90002-1234', 'United States',
+                                     'FBATESTBBBBU000001', 'Mixed SKUs'])
+        self.assertEqual({'line1': '9 Hub Road', 'line2': '', 'city': 'Hubtown', 'state': 'CA', 'zip': '90002-1234',
+                          'label_name': 'ZZT1 via UPS'}, I.label_ship_to(pdf))
+        two = label_pdf(self.HEAD + ['SWF2', '1 Dock St', 'Bldg 2', 'YONKERS, ny 10710', 'United States'])
+        self.assertEqual(('1 Dock St', 'Bldg 2', 'YONKERS', 'NY'), tuple(I.label_ship_to(two)[k] for k in
+                                                                         ('line1', 'line2', 'city', 'state')))
+        self.assertIsNone(I.label_ship_to(label_pdf(['no address here'])))
+        self.assertIsNone(I.label_ship_to(b'%PDF-1.4 fake labels'))
+
+    def test_the_ticket_takes_the_label_address_and_the_csv_keeps_the_warehouse(self):
+        amz = FakeAmazon()
+        pdf = label_pdf(self.HEAD + ['ZZT1 via UPS', '9 Hub Road', 'Hubtown, CA 90002', 'United States'])
+        amz.label_files = {I.DEFAULT_PAGE_TYPE: pdf, I.UNIFIED_PAGE_TYPE: pdf}
+        d = I.create_draft(amz, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
+        done = I.confirm_draft(amz, d)
+        zzt1 = [x for x in done['shipments'] if x['fc'] == 'ZZT1'][0]
+        self.assertEqual(('9 Hub Road', 'Hubtown', 'label'), (zzt1['address']['line1'], zzt1['address']['city'],
+                                                             zzt1['address_source']))
+        self.assertEqual('Exampleton', zzt1['fc_address']['city'])          # Amazon's warehouse address
+        ticket = {s.fc: s for s in I.ticket_shipments(d, done)}
+        self.assertEqual(('9 Hub Road', 'Hubtown', 'CA', '90002'), tuple(ticket['ZZT1'].address[i] for i in (0, 2, 3, 4)))
+
+
 class HelperTests(unittest.TestCase):
 
     def test_ready_window_skips_the_weekend(self):
