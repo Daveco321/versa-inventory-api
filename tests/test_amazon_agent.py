@@ -56,17 +56,25 @@ class FakeInbound:
         self.fail_leftovers = fail_leftovers
         self.verified = []
         self.stale = {}                         # plan id -> what changed at Amazon; an Exception: no answer
+        self.accepted = set()                   # plans Amazon confirmed
+        self.files_fail = set()                 # plans whose labels fail once, after Amazon confirmed
+        self.voided = set()                     # plans cancelled at Amazon
 
     def verify_draft(self, client, draft, now=None):
-        self.verified.append(draft['inbound_plan_id'])
+        pid = draft['inbound_plan_id']
+        self.verified.append(pid)
         if isinstance(self.stale, Exception):
             raise self.stale
-        return {'inbound_plan_id': draft['inbound_plan_id'], 'kind': draft.get('kind'),
-                'placement': {'status': 'OFFERED', 'fee': draft.get('placement_fee', 0), 'shipments': len(draft['shipments']),
+        problems = list(self.stale.get(pid) or [])
+        if pid in self.voided:
+            problems.append('the plan is VOIDED at Amazon')
+        return {'inbound_plan_id': pid, 'kind': draft.get('kind'), 'plan_status': 'VOIDED' if pid in self.voided else 'ACTIVE',
+                'placement': {'status': 'ACCEPTED' if pid in self.accepted else 'OFFERED',
+                              'fee': draft.get('placement_fee', 0), 'shipments': len(draft['shipments']),
                               'expiration': '2026-11-30T00:00:00Z', 'others': []},
                 'shipments': [], 'transport': [{'fc': x['fc'], 'carrier': 'UPS', 'expiration': '2026-11-29T00:00:00Z'}
                                                for x in draft['shipments']],
-                'problems': list(self.stale.get(draft['inbound_plan_id']) or [])}
+                'problems': problems}
 
     def create_draft(self, client, name, source, cartons, box_spec, ready, min_identical=1, free_only=True, asins=None):
         self.minimums.append(min_identical)
@@ -94,6 +102,10 @@ class FakeInbound:
 
     def confirm_draft(self, client, draft):
         self.confirmed.append(draft['inbound_plan_id'])
+        self.accepted.add(draft['inbound_plan_id'])
+        if draft['inbound_plan_id'] in self.files_fail:
+            self.files_fail.discard(draft['inbound_plan_id'])
+            raise I.ConfirmedNoFiles('box labels', "getLabels: HTTP 400 InvalidInput (Value null at 'cartonIdList')")
         cartons = draft['shipments'][0]['cartons']
         conf = 'FBATESTZZZZ' if draft.get('kind', 'free') == 'free' else 'FBATESTLEFT'
         boxes = [{'box_id': f'{conf}U{i + 1:06d}', 'quantity': 1, 'length': 24, 'width': 18, 'height': 9, 'weight': 22,
@@ -261,6 +273,58 @@ class ReplyTests(unittest.TestCase):
         self.assertIn('please reply YES again in a few minutes', self.h.sent[0]['html'])
         self.h.inbound.stale = {}
         self.assertEqual('sent', self.h.agent.handle_reply(DAVID, self.subject, 'YES')['status'])
+
+    def _with_leftovers(self):
+        """A1123b: the $0 draft wf2 and the leftover draft wf3, after "only 2 cartons of 902"."""
+        self.h.agent.handle_reply(DAVID, self.subject, 'only 2 cartons of AMZZSU902SLS')
+        subject = 'Re: ' + self.h.sent[-1]['subject']
+        self.h.sent.clear()
+        return subject
+
+    def test_labels_that_fail_after_amazon_confirmed_cancel_nothing_and_finish_sends_them(self):
+        subject = self._with_leftovers()
+        self.h.inbound.files_fail = {'wf2'}
+        out = self.h.agent.handle_reply(DAVID, subject, "Yes, you're good to proceed.")
+        self.assertEqual('needs_files', out['status'])
+        self.assertEqual(['wf1'], self.h.inbound.cancelled)             # the leftover draft is left alone
+        (note,) = self.h.sent                                           # no Transcal email yet
+        self.assertEqual(DAVID, note['to'])
+        self.assertIn('Amazon confirmed the shipment, but its box labels could not be downloaded yet', note['html'])
+        self.assertNotIn('would not confirm', note['html'])
+        self.assertEqual('needs_files', self.h.store['state']['proposals']['A1123b']['status'])
+        self.h.sent.clear()
+        self.assertEqual('not_finishable', self.h.agent.finish('A1123a')['status'])      # replaced, never approved
+        done = self.h.agent.finish('A1123b')
+        self.assertEqual('sent', done['status'])
+        self.assertEqual(['wf2', 'wf2', 'wf3'], self.h.inbound.confirmed)               # wf2 only read again
+        free, left, note = self.h.sent
+        self.assertEqual(['FBATESTZZZZ.csv', 'FBATESTZZZZ.pdf', 'Transcal Pick Ticket 11.23 - SWF2.xlsx'], free['files'])
+        self.assertEqual(['FBATESTLEFT.csv', 'FBATESTLEFT.pdf', 'Transcal Pick Ticket 11.23 - RDU2.xlsx'], left['files'])
+        self.assertTrue(note['html'].startswith('<p>The box labels downloaded this time, so this finishes your YES.</p>'))
+        self.assertIn('Amazon shipment for your OK', note['subject'])
+        self.assertIn('[ref A1123b]', note['subject'])
+        self.assertEqual('not_finishable', self.h.agent.finish('A1123b')['status'])      # never twice
+
+    def test_finish_leaves_out_a_draft_amazon_cancelled_and_says_so(self):
+        subject = self._with_leftovers()
+        self.h.inbound.files_fail = {'wf2'}
+        self.h.agent.handle_reply(DAVID, subject, 'YES')
+        self.h.sent.clear()
+        self.h.inbound.voided = {'wf3'}
+        self.assertEqual('sent', self.h.agent.finish('A1123b')['status'])
+        free, note = self.h.sent
+        self.assertEqual(['wf2', 'wf2'], self.h.inbound.confirmed)
+        self.assertIn('The leftover shipment was not confirmed, because Amazon no longer has it as you approved it '
+                      '(the plan is VOIDED at Amazon)', note['html'])
+
+    def test_finish_needs_an_approvers_yes(self):
+        subject = self._with_leftovers()
+        st = self.h.store['state']
+        st['proposals']['A1123b']['status'] = 'failed'
+        self.assertEqual('not_approved', self.h.agent.finish('A1123b')['status'])
+        self.assertEqual('no_proposal', self.h.agent.finish('A9999z')['status'])
+        self.assertEqual([], self.h.inbound.confirmed)
+        self.assertTrue(subject)
 
     def test_only_an_approver_can_ship(self):
         out = self.h.agent.handle_reply(STRANGER, self.subject, 'YES')

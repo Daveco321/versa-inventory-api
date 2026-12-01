@@ -335,6 +335,7 @@ class Agent:
             return {'status': 'draft_failed', 'detail': str(e)[:300], 'ref': ref}
         drafts = prop['drafts']
         subject, html, _text = self._proposal_email(s, plan, now, ref, drafts, ' '.join(notes) or None)
+        prop['subject'] = subject
         files = [_attach(M.sku_list_filename(now), M.sku_list_xlsx(plan, self.d['meta_for']))]
         for d in drafts:                            # one pick ticket per Amazon plan, as Transcal will get them
             t_ships = self.inbound.ticket_shipments(d)
@@ -583,11 +584,39 @@ class Agent:
                                                '"only 5 cartons of AMUSCD179RFB".</p>')
             return {'status': 'not_understood', 'ref': prop['id']}
 
-    def _confirm(self, client, st, s, prop, now, subject):
+    def finish(self, ref, now=None):
+        """Finish a shipment David already said YES to, after Amazon confirmed it but its files
+        did not come (Dec 1 2026: getLabels refused the first download). Nothing he did not approve
+        is confirmed: a draft Amazon already holds is only read again (FBA ids, boxes, labels), a
+        draft Amazon still offers unchanged is confirmed as his YES asked, and a draft Amazon
+        cancelled or changed is left out and named. Then Transcal's emails and his note go out as
+        after any YES."""
+        now = _now(now)
+        with self._lock:
+            st = self._state()
+            s = self.settings()
+            prop = st['proposals'].get(ref) if ref else None
+            if not prop:
+                return {'status': 'no_proposal'}
+            if prop['status'] not in ('needs_files', 'failed'):
+                return {'status': 'not_finishable', 'ref': ref, 'detail': prop['status']}
+            yes = [r for r in prop.get('replies') or [] if str(r.get('from') or '').lower() in s['approvers']
+                   and _YES.match(((r.get('text') or '').splitlines() or [''])[0])]
+            if not yes:
+                return {'status': 'not_approved', 'ref': ref}
+            client = self.d['client']()
+            subject = prop.get('subject') or _subject_of(prop)
+            return self._confirm(client, st, s, prop, now, subject, resume=True)
+
+    def _confirm(self, client, st, s, prop, now, subject, resume=False):
+        """David's YES. resume (finish()): the YES was given earlier and Amazon may already hold
+        part of it, so nothing is cancelled or set up again."""
         if client is None:
             return {'status': 'error', 'detail': 'not connected to Amazon'}
         drafts = _drafts(prop)
         broken = '; '.join(b for b in (_breaks_rules(d) for d in drafts) if b)
+        if broken and resume:
+            return {'status': 'refused', 'ref': prop['id'], 'detail': broken}
         if broken:                                  # $0 placement and UPS only, even on a YES (David, Dec 1 2026)
             self._cancel_quietly(client, prop, st, now, 'refused', broken)
             self._save(st)
@@ -598,11 +627,13 @@ class Agent:
         # What Amazon holds right now, read before anything is confirmed: the YES was for the fee,
         # warehouses and units David saw, and Amazon's offers and UPS quotes run out (David, Dec 1
         # 2026: "make sure there are actually no placement fees ... make sure the pick ticket is accurate")
-        stale = []
-        for d in drafts:
+        stale, left_out = [], []
+        for d in list(drafts):
             try:
-                stale += self.inbound.verify_draft(client, d, now)['problems']
+                check = self.inbound.verify_draft(client, d, now)
             except Exception as e:                  # no answer: confirm nothing, keep it waiting
+                if resume:
+                    return {'status': 'check_failed', 'ref': prop['id'], 'detail': str(e)[:300]}
                 self._log(st, now, 'check_failed', f"{prop['id']}: {e}")
                 self._save(st)
                 self._notify(s, s['david'], f'Re: {subject}',
@@ -610,6 +641,16 @@ class Agent:
                              f'did not answer ({_esc(M.amazon_reason(e))}). The shipment is still waiting for you: '
                              'please reply YES again in a few minutes.</p>')
                 return {'status': 'check_failed', 'ref': prop['id'], 'detail': str(e)[:300]}
+            if not resume:
+                stale += check['problems']
+            elif (check.get('placement') or {}).get('status') == 'ACCEPTED':
+                pass                                # confirmed on the YES: only its files are missing
+            elif check['problems']:                 # never confirmed, and Amazon changed or cancelled it since
+                drafts.remove(d)
+                left_out.append((d, '; '.join(check['problems'])))
+        if not drafts:
+            return {'status': 'nothing_to_finish', 'ref': prop['id'],
+                    'detail': '; '.join(why for _d, why in left_out)}
         if stale:                                   # Amazon changed it since David saw it: set it up again
             why = '; '.join(stale)
             self._cancel_quietly(client, prop, st, now, 'replaced', f'Amazon changed the draft: {why}')
@@ -625,6 +666,23 @@ class Agent:
             except Exception as e:
                 failed = (d, e)
                 break
+        if failed and getattr(failed[1], 'confirmed', False):
+            # Amazon confirmed the shipment, then its files (FBA id, boxes, labels) could not be read:
+            # it exists at Amazon, nothing is cancelled, and finish() picks up from here (Dec 1 2026)
+            e = failed[1]
+            prop.update(status='needs_files', error=str(e)[:500])
+            st['current'] = None
+            self._log(st, now, 'files_failed', f"{prop['id']}: {e}")
+            self._save(st)
+            if not resume:
+                self._notify(s, s['david'], f'Re: {subject}',
+                             '<p>Amazon confirmed the shipment, but its box labels could not be downloaded yet '
+                             f'({_esc(M.amazon_reason(e))}). Nothing has gone to Transcal yet, and nothing needs doing in '
+                             'Seller Central. Transcal gets the labels, packing lists and pick ticket once the download '
+                             'is fixed.</p>')
+            return {'status': 'needs_files', 'ref': prop['id'], 'detail': str(e)[:300]}
+        if not confirmed and resume:                # an earlier YES: never cancel what Amazon may already hold
+            return {'status': 'confirm_failed', 'ref': prop['id'], 'detail': str(failed[1])[:300]}
         if not confirmed:
             e = failed[1]
             for d in drafts[1:]:                    # never touched: cancel, so only the failed one needs a look
@@ -706,6 +764,12 @@ class Agent:
             note += ('<p>The leftover shipment (the one with a placement fee) did not go through: '
                      f'{_esc(M.amazon_reason(failed[1]))}. Transcal only got the shipment above. The leftover '
                      'draft is still in Send to Amazon in Seller Central.</p>')
+        for d, why in left_out:                     # finish(): a draft Amazon changed or cancelled after the YES
+            what = 'The leftover shipment' if d.get('kind') == 'leftovers' else 'One shipment'
+            note += (f'<p>{what} was not confirmed, because Amazon no longer has it as you approved it ({_esc(why)}). '
+                     'Nothing went to Transcal for it. It needs a new proposal.</p>')
+        if resume:
+            note = '<p>The box labels downloaded this time, so this finishes your YES.</p>' + note
         self._notify(s, s['david'], f'Re: {subject}', note + f'<p>FBA shipments: {_esc(ids)}.</p>', files)
         return {'status': prop['status'], 'ref': prop['id'], 'shipments': ids}
 
@@ -812,6 +876,14 @@ def _transcal_body(kinds, single_facility=False, ups_to_follow=None, signature=N
     sig = [x for x in str(signature or 'Versa Amazon team').splitlines() if x.strip()]
     return (''.join(f'<p>{_esc(x)}</p>' for x in lines) + '<p>Thanks,</p>'
             + '<p>--<br>' + '<br>'.join(_esc(x) for x in sig) + '</p>')
+
+
+def _subject_of(prop):
+    """The proposal email's subject, for a proposal made before it was stored (Dec 1 2026)."""
+    t = prop.get('totals') or {}
+    d = datetime.strptime(prop['created'], '%Y-%m-%dT%H:%M:%SZ')
+    return (f"Amazon shipment for your OK: {t.get('cartons', 0)} cartons, {t.get('units', 0):,} units "
+            f"({d.month}/{d.day}) [ref {prop['id']}]")
 
 
 def _drafts(prop):

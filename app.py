@@ -12973,9 +12973,10 @@ def authz_gate():
                                              '/admin/image-audit/build', '/admin/image-audit/verdicts',
                                              # Amazon agent: a run (dry run by default) and its
                                              # non-secret settings (Nov 23 2026); cancel the
-                                             # waiting draft (Nov 30 2026)
+                                             # waiting draft (Nov 30 2026); finish a YES whose
+                                             # labels did not download (Dec 1 2026)
                                              '/admin/amazon/run', '/admin/amazon/settings',
-                                             '/admin/amazon/cancel'):
+                                             '/admin/amazon/cancel', '/admin/amazon/finish'):
                 return None
         if tier == 'oo' and ((method == 'GET' and path in _AUTHZ_CATALOG_READS)
                              or (method == 'POST' and path == '/suppression-overrides')):
@@ -26079,6 +26080,23 @@ try:
             return jsonify({'error': 'not allowed'}), 403
         try:
             return jsonify(_amazon_agent.verify_current(request.args.get('ref') or None))
+        except Exception as e:
+            return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
+
+    @app.route('/admin/amazon/finish', methods=['POST', 'OPTIONS'])
+    def admin_amazon_finish():
+        """Finish a shipment David already said YES to, after Amazon confirmed it but its labels
+        did not download (Dec 1 2026). Only a proposal with an approver's YES on file; drafts
+        Amazon already holds are read again, never confirmed twice; then Transcal's emails go out."""
+        if request.method == 'OPTIONS':
+            return '', 204
+        if not _amz_allowed():
+            return jsonify({'error': 'not allowed'}), 403
+        ref = str((request.get_json(silent=True) or {}).get('ref') or '').strip()
+        if not ref:
+            return jsonify({'ok': False, 'error': 'ref is required'}), 400
+        try:
+            return jsonify(_amazon_agent.finish(ref))
         except Exception as e:
             return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
 

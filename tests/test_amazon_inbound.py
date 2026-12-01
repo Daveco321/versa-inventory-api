@@ -38,6 +38,9 @@ class FakeAmazon:
         self.place_expires = '2026-11-26T18:00:00Z'      # when Amazon's placement offer runs out
         self.quote_expires = '2026-11-25T18:00:00.000Z'  # when each UPS quote runs out
         self.place_status = 'OFFERED'
+        self.accepted = None                    # the placement option Amazon confirmed
+        self.labels_fail = 0                    # getLabels refuses this many times (after confirming)
+        self.label_params = []
         self.refuse = set(refuse)               # Amazon will not take these SKUs at all
         self.high_supply = high_supply          # FBA_INB_0128 for the plan, naming no SKU (or supply_asin)
         self.supply_asin = supply_asin
@@ -117,6 +120,10 @@ class FakeAmazon:
         if op == 'cancelInboundPlan':
             self.cancelled = True
             return self._op('op-cancel')
+        if op == 'getInboundPlan':
+            return {'inboundPlanId': 'wfTESTPLAN', 'status': 'VOIDED' if self.cancelled else 'ACTIVE'}
+        if op == 'confirmPlacementOption':
+            self.accepted = p.split('/placementOptions/')[1].split('/')[0]
         if op in ('generatePackingOptions', 'confirmPackingOption', 'setPackingInformation',
                   'generatePlacementOptions', 'generateTransportationOptions', 'confirmPlacementOption',
                   'confirmTransportationOptions'):
@@ -132,10 +139,11 @@ class FakeAmazon:
         if op == 'listPlacementOptions':
             fee = lambda amt: [{'type': 'FEE', 'target': 'Placement Services', 'description': 'fee',
                                 'value': {'code': 'USD', 'amount': amt}}]
+            status = lambda pid, offered: 'ACCEPTED' if self.accepted == pid else offered
             return {'placementOptions': [
-                {'placementOptionId': 'plMINIMAL', 'shipmentIds': ['shONE'], 'status': 'OFFERED', 'fees': fee(61.2), 'discounts': [],
-                 'expiration': self.place_expires},
-                {'placementOptionId': 'plSPLIT', 'shipmentIds': ['shA', 'shB'], 'status': self.place_status,
+                {'placementOptionId': 'plMINIMAL', 'shipmentIds': ['shONE'], 'status': status('plMINIMAL', 'OFFERED'),
+                 'fees': fee(61.2), 'discounts': [], 'expiration': self.place_expires},
+                {'placementOptionId': 'plSPLIT', 'shipmentIds': ['shA', 'shB'], 'status': status('plSPLIT', self.place_status),
                  'fees': fee(self.split_fee), 'discounts': [], 'expiration': self.place_expires}]}
         if op == 'listShipmentItems':
             sid = p.split('/shipments/')[1].split('/')[0]
@@ -157,6 +165,8 @@ class FakeAmazon:
             out = {'shipmentId': sid, 'destination': dest}
             if self.op_step.get('op-confirmPlacementOption'):
                 out['shipmentConfirmationId'] = {'shA': 'FBATESTAAAA', 'shB': 'FBATESTBBBB', 'shONE': 'FBATESTONE1'}[sid]
+            if self.op_step.get('op-confirmTransportationOptions'):
+                out['selectedTransportationOptionId'] = f'to{sid}cheap'
             return out
         if op == 'listTransportationOptions':
             opts = []
@@ -174,11 +184,18 @@ class FakeAmazon:
                     {'transportationOptionId': f'to{sid}own', 'shipmentId': sid, 'shippingSolution': 'USE_YOUR_OWN_CARRIER',
                      'shippingMode': 'GROUND_SMALL_PARCEL', 'carrier': {'name': 'Other'}, 'preconditions': ['CONFIRMED_DELIVERY_WINDOW']}]
             return {'transportationOptions': opts}
-        if op == 'listShipmentBoxes':
+        if op == 'listShipmentBoxes':                   # one entry per box, each with its own box ID
             sid = p.split('/shipments/')[1].split('/')[0]
-            return {'boxes': [{'packageId': 'pk1', 'quantity': 6 if sid == 'shA' else 4}]}
+            conf = {'shA': 'FBATESTAAAA', 'shB': 'FBATESTBBBB', 'shONE': 'FBATESTONE1'}[sid]
+            n = {'shA': 6, 'shB': 4, 'shONE': 10}[sid]
+            return {'boxes': [{'boxId': f'{conf}U{i:06d}', 'packageId': f'pk{i}', 'quantity': 1} for i in range(n, 0, -1)]}
         if op == 'getLabels':
             assert params['LabelType'] == 'UNIQUE' and params['PageType'] in (I.DEFAULT_PAGE_TYPE, I.UNIFIED_PAGE_TYPE)
+            self.label_params.append(dict(params))
+            if self.labels_fail > 0 or not params.get('PackageLabelsToPrint'):   # Amazon's answer on Dec 1 2026
+                self.labels_fail -= 1
+                raise RuntimeError("getLabels: HTTP 400 InvalidInput (1 validation error detected: Value null at "
+                                   "'cartonIdList' failed to satisfy constraint: Member must not be null)")
             self.last_page_type = params['PageType']
             return {'payload': {'DownloadURL': 'https://labels.example.test/' + path.split('/')[-2]}}
         raise AssertionError((method, path, op))
@@ -351,6 +368,11 @@ class VerifyTests(unittest.TestCase):
         self.assertIn("SWF2: the quote is not Amazon's partnered UPS", problems)
         gone = dict(d, shipments=[dict(s, transport_option_id='toGONE') for s in d['shipments']])
         self.assertIn('ZZT1: Amazon no longer has the UPS quote', I.verify_draft(FakeAmazon(), gone, self.WHEN)['problems'])
+        cancelled = FakeAmazon()
+        cancelled.cancelled = True
+        v = I.verify_draft(cancelled, d, self.WHEN)
+        self.assertEqual('VOIDED', v['plan_status'])
+        self.assertIn('the plan is VOIDED at Amazon', v['problems'])
         self.assertFalse(I._expired(None, self.WHEN))
         self.assertFalse(I._expired('not a time', self.WHEN))
 
@@ -371,8 +393,31 @@ class ConfirmTests(unittest.TestCase):
         final = I.ticket_shipments(d, done)
         self.assertEqual(['FBATESTAAAA', 'FBATESTBBBB'], [s.shipment_id for s in final])
         self.assertEqual(216, final[0].expected_units)          # 3 prepack + 3 single-size cartons
-        # this fake's boxes carry no box IDs or contents, so no packing list is guessed
+        # this fake's boxes carry no contents, so no packing list is guessed
         self.assertIsNone(I.packing_list_csv(got['SWF2']))
+        # every label request names its boxes, in label order (Amazon refuses UNIQUE labels without them)
+        first = [x for x in amz.label_params if x['PackageLabelsToPrint'].startswith('FBATESTAAAA')][0]
+        self.assertEqual(','.join(f'FBATESTAAAAU{i:06d}' for i in range(1, 7)), first['PackageLabelsToPrint'])
+
+    def test_labels_refused_after_confirming_are_fetched_later_without_confirming_twice(self):
+        amz = FakeAmazon()
+        d = I.create_draft(amz, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
+        amz.labels_fail = 1
+        with self.assertRaises(I.ConfirmedNoFiles) as ctx:
+            I.confirm_draft(amz, d)
+        self.assertTrue(ctx.exception.confirmed)
+        self.assertIn("Value null at 'cartonIdList'", str(ctx.exception))
+        confirms = lambda: [c[2] for c in amz.calls if c[2] in ('confirmPlacementOption', 'confirmTransportationOptions')]
+        self.assertEqual(['confirmPlacementOption', 'confirmTransportationOptions'], confirms())
+        done = I.confirm_draft(amz, d)                          # picked up: reads only, confirms nothing again
+        self.assertEqual(['confirmPlacementOption', 'confirmTransportationOptions'], confirms())
+        self.assertEqual(['FBATESTAAAA', 'FBATESTBBBB'], sorted(x['confirmation_id'] for x in done['shipments']))
+        # a refusal before Amazon confirmed anything is not ConfirmedNoFiles
+        amz2 = FakeAmazon(fail_op='op-confirmPlacementOption')
+        d2 = I.create_draft(amz2, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
+        with self.assertRaises(I.InboundError) as ctx:
+            I.confirm_draft(amz2, d2)
+        self.assertFalse(getattr(ctx.exception, 'confirmed', False))
 
 
 class OwnerTests(unittest.TestCase):

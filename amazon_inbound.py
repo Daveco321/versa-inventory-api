@@ -73,6 +73,14 @@ class RefusedSkus(InboundError):
         self.high_supply = bool(high_supply)
 
 
+class ConfirmedNoFiles(InboundError):
+    """Amazon confirmed the placement and UPS, then a later step (FBA id, box list, labels)
+    failed: the shipments exist at Amazon and only their files are missing. confirm_draft can be
+    called again: it never confirms a step twice (Dec 1 2026: the first YES confirmed, then the
+    label download was refused)."""
+    confirmed = True
+
+
 HIGH_SUPPLY = 'FBA_INB_0128'
 
 
@@ -575,9 +583,12 @@ def verify_draft(client, draft, now=None):
     now = now or datetime.now(timezone.utc)
     plan_id = draft['inbound_plan_id']
     kind = draft.get('kind') or 'free'
-    out = {'inbound_plan_id': plan_id, 'kind': kind, 'placement': None, 'shipments': [], 'transport': [],
-           'problems': []}
+    out = {'inbound_plan_id': plan_id, 'kind': kind, 'plan_status': None, 'placement': None, 'shipments': [],
+           'transport': [], 'problems': []}
     problems = out['problems']
+    out['plan_status'] = str(client.call('GET', f'{API}/inboundPlans/{plan_id}', 'getInboundPlan').get('status') or '')
+    if out['plan_status'] and out['plan_status'] != 'ACTIVE':
+        problems.append(f"the plan is {out['plan_status']} at Amazon")
     options = _paged(client, f'{API}/inboundPlans/{plan_id}/placementOptions', 'listPlacementOptions',
                      'placementOptions', 20)
     mine = next((o for o in options if o.get('placementOptionId') == draft.get('placement_option_id')), None)
@@ -632,56 +643,87 @@ def verify_draft(client, draft, now=None):
 
 
 # ── after David's YES ────────────────────────────────────────────────────────
+def _placement_status(client, plan_id, option_id):
+    options = _paged(client, f'{API}/inboundPlans/{plan_id}/placementOptions', 'listPlacementOptions',
+                     'placementOptions', 20)
+    return str(next((o.get('status') for o in options if o.get('placementOptionId') == option_id), '') or '')
+
+
+def _shipment(client, plan_id, shipment_id):
+    return client.call('GET', f'{API}/inboundPlans/{plan_id}/shipments/{shipment_id}', 'getShipment')
+
+
 def confirm_draft(client, draft, page_type=DEFAULT_PAGE_TYPE):
     """Confirm placement and UPS, then read the FBA shipment ids and download the box labels.
+    A step Amazon already holds is not confirmed twice (placement ACCEPTED, a UPS choice on every
+    shipment), so calling it again after ConfirmedNoFiles only reads the files.
     Returns {'shipments': [{'shipment_id', 'confirmation_id', 'fc', 'boxes', 'labels_pdf'}], 'warnings'}."""
     plan_id = draft['inbound_plan_id']
     warnings = []
-    _, w = _post_and_wait(client, f"{API}/inboundPlans/{plan_id}/placementOptions/{draft['placement_option_id']}/confirmation",
-                          'confirmPlacementOption', 'confirm placement')
-    warnings += w
-    _, w = _post_and_wait(client, f'{API}/inboundPlans/{plan_id}/transportationOptions/confirmation',
-                          'confirmTransportationOptions', 'confirm UPS', body={'transportationSelections': [
-                              {'shipmentId': s['shipment_id'], 'transportationOptionId': s['transport_option_id']}
-                              for s in draft['shipments']]})
-    warnings += w
-    out = []
-    sleep, _clock = _sleep_clock(client)
-    for s in draft['shipments']:
-        info = client.call('GET', f"{API}/inboundPlans/{plan_id}/shipments/{s['shipment_id']}", 'getShipment')
-        conf = info.get('shipmentConfirmationId')
-        if not conf:
-            raise InboundError('shipment id', f"Amazon has not issued an FBA id for {s['fc']} yet")
-        dest = info.get('destination') or {}
-        fc = str(dest.get('warehouseId') or s['fc']).upper()
-        addr, source = fc_address(fc, dest.get('address'))
-        boxes = _paged(client, f"{API}/inboundPlans/{plan_id}/shipments/{s['shipment_id']}/boxes",
-                       'listShipmentBoxes', 'boxes', 1000)
-        n_boxes = sum(int(b.get('quantity') or 1) for b in boxes) or len(s['cartons'])
-        box_list = _box_list(boxes)
-        pdf = _fetch_labels(client, conf, page_type, n_boxes)
-        # every box needs its FBA label AND its UPS label (Transcal prints both; Seller Central's
-        # file has 2 pages a box): when the pages fall short, ask for Amazon's unified format
-        ups_missing = 0 < pdf_pages(pdf) < 2 * n_boxes
-        if ups_missing and page_type != UNIFIED_PAGE_TYPE:
-            other = _fetch_labels(client, conf, UNIFIED_PAGE_TYPE, n_boxes)
-            if pdf_pages(other) >= 2 * n_boxes:
-                pdf, ups_missing = other, False
-        out.append({'shipment_id': s['shipment_id'], 'confirmation_id': conf, 'fc': fc,
-                    'address': addr, 'address_source': source, 'boxes': n_boxes, 'labels_pdf': pdf,
-                    'label_pages': pdf_pages(pdf), 'ups_labels_missing': ups_missing,
-                    'name': info.get('name') or f"{draft.get('name', '')}-{fc}", 'workflow': plan_id,
-                    'box_list': box_list})
-        sleep(0.5)
-    return {'shipments': out, 'warnings': warnings}
+    accepted = _placement_status(client, plan_id, draft['placement_option_id']) == 'ACCEPTED'
+    if not accepted:
+        _, w = _post_and_wait(client, f"{API}/inboundPlans/{plan_id}/placementOptions/{draft['placement_option_id']}/confirmation",
+                              'confirmPlacementOption', 'confirm placement')
+        warnings += w
+    infos = {s['shipment_id']: _shipment(client, plan_id, s['shipment_id']) for s in draft['shipments']}
+    if not all(i.get('selectedTransportationOptionId') for i in infos.values()):
+        try:
+            _, w = _post_and_wait(client, f'{API}/inboundPlans/{plan_id}/transportationOptions/confirmation',
+                                  'confirmTransportationOptions', 'confirm UPS', body={'transportationSelections': [
+                                      {'shipmentId': s['shipment_id'], 'transportationOptionId': s['transport_option_id']}
+                                      for s in draft['shipments']]})
+            warnings += w
+        except Exception:
+            if not accepted:
+                raise
+            # picked up after an earlier YES: Amazon may already hold the UPS choice; the files decide
+        infos = {}
+    try:                                    # confirmed at Amazon from here on: a failure only loses files
+        out = []
+        sleep, _clock = _sleep_clock(client)
+        for s in draft['shipments']:
+            info = infos.get(s['shipment_id']) or _shipment(client, plan_id, s['shipment_id'])
+            conf = info.get('shipmentConfirmationId')
+            if not conf:
+                raise InboundError('shipment id', f"Amazon has not issued an FBA id for {s['fc']} yet")
+            dest = info.get('destination') or {}
+            fc = str(dest.get('warehouseId') or s['fc']).upper()
+            addr, source = fc_address(fc, dest.get('address'))
+            boxes = _paged(client, f"{API}/inboundPlans/{plan_id}/shipments/{s['shipment_id']}/boxes",
+                           'listShipmentBoxes', 'boxes', 1000)
+            n_boxes = sum(int(b.get('quantity') or 1) for b in boxes) or len(s['cartons'])
+            box_list = _box_list(boxes)
+            box_ids = [b['box_id'] for b in box_list if b['box_id']]
+            pdf = _fetch_labels(client, conf, page_type, n_boxes, box_ids)
+            # every box needs its FBA label AND its UPS label (Transcal prints both; Seller Central's
+            # file has 2 pages a box): when the pages fall short, ask for Amazon's unified format
+            ups_missing = 0 < pdf_pages(pdf) < 2 * n_boxes
+            if ups_missing and page_type != UNIFIED_PAGE_TYPE:
+                other = _fetch_labels(client, conf, UNIFIED_PAGE_TYPE, n_boxes, box_ids)
+                if pdf_pages(other) >= 2 * n_boxes:
+                    pdf, ups_missing = other, False
+            out.append({'shipment_id': s['shipment_id'], 'confirmation_id': conf, 'fc': fc,
+                        'address': addr, 'address_source': source, 'boxes': n_boxes, 'labels_pdf': pdf,
+                        'label_pages': pdf_pages(pdf), 'ups_labels_missing': ups_missing,
+                        'name': info.get('name') or f"{draft.get('name', '')}-{fc}", 'workflow': plan_id,
+                        'box_list': box_list})
+            sleep(0.5)
+        return {'shipments': out, 'warnings': warnings}
+    except Exception as e:
+        raise ConfirmedNoFiles(getattr(e, 'step', 'box labels'), getattr(e, 'message', None) or str(e)) from e
 
 
 UNIFIED_PAGE_TYPE = 'PackageLabel_Thermal_Unified'
 
 
-def _fetch_labels(client, conf, page_type, n_boxes):
-    labels = client.call('GET', LABELS_V0.format(conf), 'getLabels', params={
-        'PageType': page_type, 'LabelType': 'UNIQUE', 'NumberOfPackages': n_boxes})
+def _fetch_labels(client, conf, page_type, n_boxes, box_ids=None):
+    """The box labels PDF for one FBA shipment. A shipment made with v2024-03-20 must name its
+    boxes (Amazon: "Value null at 'cartonIdList'", Dec 1 2026): PackageLabelsToPrint = the box
+    IDs listShipmentBoxes gives, in label order."""
+    params = {'PageType': page_type, 'LabelType': 'UNIQUE', 'NumberOfPackages': n_boxes}
+    if box_ids:
+        params['PackageLabelsToPrint'] = ','.join(box_ids)
+    labels = client.call('GET', LABELS_V0.format(conf), 'getLabels', params=params)
     url = ((labels.get('payload') or {}).get('DownloadURL'))
     if not url:
         raise InboundError('box labels', f'Amazon returned no label file for {conf}')
