@@ -55,7 +55,7 @@ class FakeInbound:
         self.leftover_fee = leftover_fee        # the leftover draft pays one
         self.fail_leftovers = fail_leftovers
 
-    def create_draft(self, client, name, source, cartons, box_spec, ready, min_identical=1, free_only=True):
+    def create_draft(self, client, name, source, cartons, box_spec, ready, min_identical=1, free_only=True, asins=None):
         self.minimums.append(min_identical)
         if self.fail_create:
             raise self.fail_create if isinstance(self.fail_create, Exception) else I.InboundError(
@@ -197,8 +197,8 @@ class ReplyTests(unittest.TestCase):
         to_transcal, to_david = self.h.sent
         self.assertEqual([TRANSCAL], to_transcal['to'])
         self.assertTrue(to_transcal['subject'].startswith('Original Brands - Amazon Shipment'))
-        self.assertEqual(['Transcal Pick Ticket 11.23 - Amazon (1 FBA).xlsx', 'FBATESTZZZZ box labels.pdf', 'FBATESTZZZZ.csv'],
-                         to_transcal['files'])
+        self.assertEqual(['Transcal Pick Ticket 11.23 - Amazon (1 FBA).xlsx', 'FBATESTZZZZ FBA and UPS labels.pdf',
+                          'FBATESTZZZZ.csv'], to_transcal['files'])
         # the office's own wording; every carton is a prepack, so it says so
         for line in ('Hi Transcal,', 'Please prep the cartons to include both FBA and shipping labels.',
                      'No individual unit preparation is required!', 'Please note this shipment is only prepacked units.'):
@@ -364,8 +364,8 @@ class SwitchAndPreviewTests(unittest.TestCase):
         self.assertEqual('sent', out['status'])
         self.assertEqual(['wf1', 'wf2'], h.inbound.confirmed)
         to_transcal = h.sent[0]
-        self.assertEqual(['Transcal Pick Ticket 11.23 - Amazon (2 FBA).xlsx', 'FBATESTZZZZ box labels.pdf',
-                          'FBATESTLEFT box labels.pdf', 'FBATESTZZZZ.csv', 'FBATESTLEFT.csv'], to_transcal['files'])
+        self.assertEqual(['Transcal Pick Ticket 11.23 - Amazon (2 FBA).xlsx', 'FBATESTZZZZ FBA and UPS labels.pdf',
+                          'FBATESTLEFT FBA and UPS labels.pdf', 'FBATESTZZZZ.csv', 'FBATESTLEFT.csv'], to_transcal['files'])
         self.assertEqual('Original Brands - Amazon Shipment 828 pieces', to_transcal['subject'])
         self.assertNotIn('only prepacked units', to_transcal['html'])
 
@@ -405,6 +405,36 @@ class SwitchAndPreviewTests(unittest.TestCase):
         self.assertTrue(all(w.startswith('AMZZSU901SLS') for w in h.inbound.created[0]))
         self.assertIn('so those cartons were left out', h.sent[0]['html'])
         self.assertEqual(10, h.store['state']['proposals']['A1123a']['totals']['cartons'])
+
+    def test_ben_sherman_and_chaps_never_ship(self):
+        # David, Dec 1 2026: "i dont want this agent to ever do ben sherman as a brand, or chaps"
+        self.assertEqual('Ben Sherman', P.excluded_brand('AMBEZZ161RFP'))
+        self.assertEqual('Chaps', P.excluded_brand('AMCHZZ001RFS'))
+        self.assertEqual('', P.excluded_brand('AMZZSU901SLS'))
+        draft = {'kind': 'free', 'placement_fee': 0, 'shipments': [{'carrier': 'UPS', 'cartons': [['AMBEZZ161RFP', {'X': 36}]]}]}
+        self.assertIn('a brand the agent never sends to Amazon', A._breaks_rules(draft))
+
+    def test_an_unnamed_high_supply_refusal_drops_the_most_supplied_style_and_asks_again(self):
+        h = Harness()
+        calls = []
+
+        def picky(client, name, source, cartons, box_spec, ready, min_identical=1, free_only=True, asins=None):
+            calls.append(sorted({c.warehouse_sku for c in cartons}))
+            if any(c.warehouse_sku == 'AMZZSU902SLS' for c in cartons):
+                raise I.RefusedSkus('create the plan', 'FBA_INB_0128: ERROR: You already have high days of supply', [],
+                                    high_supply=True)
+            return FakeInbound.create_draft(h.inbound, client, name, source, cartons, box_spec, ready, min_identical,
+                                            free_only, asins)
+        h.inbound.create_draft = picky
+        h.agent.update_settings({'planner': {'max_cover_days': None}})
+        snap = snapshot()
+        snap['fba'] = {sku: ([400, 0, 0, 0] if sku.startswith('AMZZSU902') else [5, 0, 0, 0]) for sku in snap['fba']}
+        h.agent.pull = lambda client: snap
+        h.agent.update_settings({'planner': {'max_cover_days': None, 'cover_skip_days': 10 ** 6, 'cap_at_target': False,
+                                             'tiers': ((1, 5000, 'TEST'),)}})
+        self.assertEqual('proposed', h.agent.run(NOW)['status'])
+        self.assertEqual([['AMZZSU901SLS', 'AMZZSU902SLS'], ['AMZZSU901SLS']], calls)
+        self.assertIn('Amazon would not take AMZZSU902SLS because one of its sizes', h.sent[0]['html'])
 
     def test_the_audit_view_shows_the_proposal_its_inputs_and_what_was_skipped(self):
         h = Harness(stock=[P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU902SLS', 360, 0),

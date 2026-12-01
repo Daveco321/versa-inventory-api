@@ -63,11 +63,17 @@ class RuleError(InboundError):
 
 class RefusedSkus(InboundError):
     """Amazon would not take these seller SKUs into a plan (for example a listing that is closed,
-    not just out of stock). The agent leaves their cartons out and asks again."""
+    not just out of stock). The agent leaves their cartons out and asks again. high_supply: the
+    refusal was FBA_INB_0128 ("You already have high days of supply for this ASIN"), which may
+    not say which product; the agent then leaves out the one with the most days of supply."""
 
-    def __init__(self, step, message, skus):
+    def __init__(self, step, message, skus, high_supply=False):
         super().__init__(step, message)
         self.skus = list(skus)
+        self.high_supply = bool(high_supply)
+
+
+HIGH_SUPPLY = 'FBA_INB_0128'
 
 
 def refused_skus(text, mskus):
@@ -133,6 +139,14 @@ def _sleep_clock(client):
     return getattr(client, '_sleep', time.sleep), getattr(client, '_clock', time.monotonic)
 
 
+def _problem_text(p):
+    """'CODE: message [details]' for one Amazon operation problem. The details often name the
+    SKU or ASIN a problem is about, which the agent needs to leave the right cartons out."""
+    text = f"{p.get('code')}: {p.get('message')}"
+    details = p.get('details')
+    return f'{text} [{details}]' if details else text
+
+
 def wait(client, operation_id, step, timeout=600.0, poll=2.0):
     """Poll an async operation. Returns its WARNING problems; raises on FAILED or timeout."""
     sleep, clock = _sleep_clock(client)
@@ -142,9 +156,9 @@ def wait(client, operation_id, step, timeout=600.0, poll=2.0):
         status = str(op.get('operationStatus') or '')
         problems = op.get('operationProblems') or []
         if status == 'SUCCESS':
-            return [f"{p.get('code')}: {p.get('message')}" for p in problems]
+            return [_problem_text(p) for p in problems]
         if status == 'FAILED':
-            text = '; '.join(f"{p.get('code')}: {p.get('message')}" for p in problems) or 'Amazon gave no reason'
+            text = '; '.join(_problem_text(p) for p in problems) or 'Amazon gave no reason'
             raise InboundError(step, text)
         if clock() >= deadline:
             raise InboundError(step, 'Amazon did not finish in time')
@@ -206,7 +220,7 @@ _OWNER_PROBLEM = re.compile(r'(?:^|[\s:;(])([^\s:;(][^:;()]*?) requires (prepOwn
 OWNER_RETRIES = 12
 
 
-def owners_for(client, mskus, label_default='NONE'):
+def owners_for(client, mskus, label_default='NONE', categories=None):
     """{msku: (labelOwner, prepOwner)} from Amazon's prep details.
     Prep: every AM SKU leaves Transcal already prepped, labelled and ready to ship (David, Nov 30
     2026), so prep is SELLER unless Amazon says the item needs no prep at all. Shirts come back
@@ -222,6 +236,8 @@ def owners_for(client, mskus, label_default='NONE'):
         for d in body.get('mskuPrepDetails') or []:
             raw = list(d.get('prepTypes') or [])
             category = str(d.get('prepCategory') or '').upper()
+            if categories is not None and category:
+                categories[str(d.get('msku'))] = category          # the packing list's "Prep type"
             no_prep = (raw and all(t in _NO_PREP for t in raw)) or (not raw and category == 'NONE')
             prep = 'NONE' if no_prep else 'SELLER'
             prep = {'NONE_ONLY': 'NONE', 'SELLER_ONLY': 'SELLER', 'AMAZON_ONLY': 'AMAZON'}.get(
@@ -318,7 +334,7 @@ def short_types(cartons, minimum):
 
 
 def create_draft(client, name, source_address, cartons, box_spec, ready_start, label_default='NONE', min_identical=5,
-                 free_only=True):
+                 free_only=True, asins=None):
     """Set up an UNCONFIRMED inbound plan for these cartons and price it. Confirms nothing.
     source_address: Amazon AddressInput dict (Transcal). box_spec: {'length','width','height',
     'weight_lb'} for a 36-pc carton, or a function warehouse SKU -> that dict.
@@ -326,7 +342,9 @@ def create_draft(client, name, source_address, cartons, box_spec, ready_start, l
     David Dec 1 2026); when Amazon offers several, the cheapest UPS wins. free_only=False (the
     leftovers, fewer than 5 cartons at Transcal): every offered option is priced and the
     cheapest total (placement fee + UPS) wins. A carton type with fewer than min_identical
-    identical cartons stops the plan before Amazon is asked. Returns a JSON-safe draft dict."""
+    identical cartons stops the plan before Amazon is asked. asins: {seller SKU: ASIN}, so a
+    refusal that names an ASIN still says which cartons to leave out (RefusedSkus).
+    Returns a JSON-safe draft dict."""
     spec_of = _spec_of(box_spec)
     if not cartons:
         raise InboundError('plan', 'no cartons')
@@ -338,7 +356,8 @@ def create_draft(client, name, source_address, cartons, box_spec, ready_start, l
     for c in cartons:
         for m, q in c.contents.items():
             units[m] = units.get(m, 0) + q
-    owners = owners_for(client, list(units), label_default)
+    categories = {}
+    owners = owners_for(client, list(units), label_default, categories)
     warnings = []
 
     for attempt in range(OWNER_RETRIES + 1):
@@ -352,14 +371,18 @@ def create_draft(client, name, source_address, cartons, box_spec, ready_start, l
         except Exception as e:                  # Amazon names an item whose owner it will not take: fix, retry
             if attempt < OWNER_RETRIES and _fix_owners(owners, str(e)):
                 continue
-            named = refused_skus(str(e), units)
-            if named:                           # Amazon will not take these SKUs at all: the caller drops them
-                raise RefusedSkus('create the plan', str(e), named) from e
+            text = str(e)
+            named = refused_skus(text, units)
+            if not named and asins:             # a refusal that names the ASIN instead of the SKU
+                named = sorted(m for m in units if asins.get(m) and refused_skus(text, [asins[m]]))
+            if named or HIGH_SUPPLY in text:    # Amazon will not take these at all: the caller drops them
+                raise RefusedSkus('create the plan', getattr(e, 'message', text), named,
+                                  high_supply=HIGH_SUPPLY in text) from e
             raise
     warnings += w
     plan_id = r.get('inboundPlanId')
     draft = {'inbound_plan_id': plan_id, 'name': str(name)[:40], 'warnings': warnings,
-             'kind': 'free' if free_only else 'leftovers',
+             'kind': 'free' if free_only else 'leftovers', 'prep_types': categories,
              'owners': {m: list(v) for m, v in owners.items()},
              'box_spec': dict(box_spec) if not callable(box_spec) else None}
     try:
@@ -558,17 +581,39 @@ def confirm_draft(client, draft, page_type=DEFAULT_PAGE_TYPE):
                        'listShipmentBoxes', 'boxes', 1000)
         n_boxes = sum(int(b.get('quantity') or 1) for b in boxes) or len(s['cartons'])
         box_list = _box_list(boxes)
-        labels = client.call('GET', LABELS_V0.format(conf), 'getLabels', params={
-            'PageType': page_type, 'LabelType': 'UNIQUE', 'NumberOfPackages': n_boxes})
-        url = ((labels.get('payload') or {}).get('DownloadURL'))
-        if not url:
-            raise InboundError('box labels', f'Amazon returned no label file for {conf}')
-        pdf = client.download_document({'url': url})        # the link lives 15 seconds: fetch at once
+        pdf = _fetch_labels(client, conf, page_type, n_boxes)
+        # every box needs its FBA label AND its UPS label (Transcal prints both; Seller Central's
+        # file has 2 pages a box): when the pages fall short, ask for Amazon's unified format
+        ups_missing = 0 < pdf_pages(pdf) < 2 * n_boxes
+        if ups_missing and page_type != UNIFIED_PAGE_TYPE:
+            other = _fetch_labels(client, conf, UNIFIED_PAGE_TYPE, n_boxes)
+            if pdf_pages(other) >= 2 * n_boxes:
+                pdf, ups_missing = other, False
         out.append({'shipment_id': s['shipment_id'], 'confirmation_id': conf, 'fc': fc,
                     'address': addr, 'address_source': source, 'boxes': n_boxes, 'labels_pdf': pdf,
+                    'label_pages': pdf_pages(pdf), 'ups_labels_missing': ups_missing,
+                    'name': info.get('name') or f"{draft.get('name', '')}-{fc}", 'workflow': plan_id,
                     'box_list': box_list})
         sleep(0.5)
     return {'shipments': out, 'warnings': warnings}
+
+
+UNIFIED_PAGE_TYPE = 'PackageLabel_Thermal_Unified'
+
+
+def _fetch_labels(client, conf, page_type, n_boxes):
+    labels = client.call('GET', LABELS_V0.format(conf), 'getLabels', params={
+        'PageType': page_type, 'LabelType': 'UNIQUE', 'NumberOfPackages': n_boxes})
+    url = ((labels.get('payload') or {}).get('DownloadURL'))
+    if not url:
+        raise InboundError('box labels', f'Amazon returned no label file for {conf}')
+    return client.download_document({'url': url})          # the link lives 15 seconds: fetch at once
+
+
+def pdf_pages(data):
+    """Pages in a PDF, counted from its page objects (0 when they cannot be seen, e.g. packed in
+    object streams). Seller Central's partnered-UPS label file has 2 a box: FBA label, UPS label."""
+    return len(re.findall(rb'/Type\s*/Page(?![s\w])', data or b''))
 
 
 def _box_list(boxes):
@@ -596,11 +641,14 @@ def _num(v):
     return str(int(f)) if f == int(f) else f'{f:g}'
 
 
-def packing_list_csv(shipment):
-    """The packing list Transcal gets with every Amazon shipment (the same layout as the CSV that
-    Send to Amazon gives): which Amazon SKUs go in which box, under the box IDs printed on the
-    labels. Built only from Amazon's own box list, never guessed: a wrong guess would put labels
-    on the wrong boxes. Returns CSV bytes, or None when Amazon did not return box IDs and contents."""
+def packing_list_csv(shipment, titles=None, prep_types=None):
+    """The packing list Transcal gets with every Amazon shipment, in the layout of the CSV Send to
+    Amazon gives once a shipment is created (Workflow name, Shipment ID, Shipment name, Ship to,
+    Boxes, SKUs, Units, then SKU | Title | ASIN | FNSKU | Condition | Prep type | Total units |
+    Box n units, then the Box ID, weight and size rows): which Amazon SKUs go in which box, under
+    the box IDs printed on the labels. Built only from Amazon's own box list, never guessed: a
+    wrong guess would put labels on the wrong boxes. titles / prep_types: {seller SKU: text}.
+    Returns CSV bytes, or None when Amazon did not return box IDs and contents."""
     boxes = shipment.get('box_list') or []
     if not boxes or any(not b.get('box_id') or not b.get('items') for b in boxes):
         return None
@@ -617,26 +665,33 @@ def packing_list_csv(shipment):
     total = sum(q * sum(int(i['quantity']) for i in b['items']) for _n, b, q in cols)
     a = shipment.get('address') or {}
     ship_to = ', '.join(x for x in (str(a.get('city') or '').upper(), str(a.get('state') or '').upper()) if x)
+    titles, prep_types = titles or {}, prep_types or {}
     buf = io.StringIO()
     w = csv.writer(buf, quoting=csv.QUOTE_ALL, lineterminator='\n')
+    w.writerow(['Workflow name', shipment.get('workflow', '')])
     w.writerow(['Shipment ID', shipment.get('confirmation_id', '')])
-    w.writerow(['Ship to', f"{shipment.get('fc', '')} {ship_to}".strip()])
+    w.writerow(['Shipment name', shipment.get('name', '')])
+    w.writerow(['Ship to', ship_to])
     w.writerow(['Boxes', n_boxes])
     w.writerow(['SKUs', len(skus)])
     w.writerow(['Units', total])
     w.writerow([])
+    w.writerow([])
+    w.writerow([])
     w.writerow([f'Individual units ({n_boxes} boxes)'])
-    w.writerow(['SKU', 'ASIN', 'FNSKU', 'Total units'] + [f'Box {i + 1} units' for i in range(len(cols))])
+    w.writerow(['SKU', 'Title', 'ASIN', 'FNSKU', 'Condition', 'Prep type', 'Total units']
+               + [f'Box {i + 1} units' for i in range(len(cols))])
     for msku in sorted(skus):
         r = skus[msku]
         per = [r['per_box'].get(name, '') for name, _b, _q in cols]
         tot = sum(r['per_box'].get(name, 0) * q for name, _b, q in cols)
-        w.writerow([msku, r['asin'], r['fnsku'], tot] + per)
+        w.writerow([msku, titles.get(msku, ''), r['asin'], r['fnsku'], 'New', prep_types.get(msku, ''), tot] + per)
     w.writerow([])
-    w.writerow(['', '', '', 'Box ID'] + [name for name, _b, _q in cols])
+    blank = [''] * 6
+    w.writerow(blank + ['Box ID'] + [name for name, _b, _q in cols])
     for label, key in (('Box weight (lb):', 'weight'), ('Box length (inch):', 'length'),
                        ('Box width (inch):', 'width'), ('Box height (inch):', 'height')):
-        w.writerow(['', '', '', label] + [_num(b.get(key)) for _n, b, _q in cols])
+        w.writerow(blank + [label] + [_num(b.get(key)) for _n, b, _q in cols])
     return buf.getvalue().encode('utf-8')
 
 

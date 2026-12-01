@@ -351,17 +351,28 @@ class Agent:
         When Amazon will not take some seller SKUs at all (a closed listing, not just one that ran
         out), their cartons are left out, the email says so, and Amazon is asked again."""
         last = None
-        for _ in range(3):
+        snap = self.d['store_get'](SNAPSHOT) or {}
+        asins = {str(r[0]): str(r[1]) for r in snap.get('listings') or [] if len(r) > 1 and r[1]}
+        for _ in range(5):
             part = plan.get(which) or []
             if not part:
                 return None, plan
             try:
-                return self.inbound.create_draft(client, name, s['source_address'], part, spec, ready, **kw), plan
+                return self.inbound.create_draft(client, name, s['source_address'], part, spec, ready,
+                                                 asins=asins, **kw), plan
             except _inbound_module.RefusedSkus as e:
                 last = e
-                plan = _without_skus(plan, set(e.skus))
-                notes.append(f"Amazon would not take {', '.join(e.skus)}, so those cartons were left out. "
-                             f'Amazon said: {M.amazon_reason(e)}')
+                skus, why = set(e.skus), M.amazon_reason(e)
+                if not skus and e.high_supply:      # Amazon did not say which: the most days of supply goes
+                    skus, style, size, days = _most_supplied(plan, which)
+                    if not skus:
+                        raise
+                    notes.append(f'Amazon would not take {style} because one of its sizes ({size}) already has '
+                                 f'about {days} days of stock there, so it was left out.')
+                else:
+                    notes.append(f"Amazon would not take {', '.join(sorted(skus))}, so those cartons were left out. "
+                                 f'Amazon said: {why}')
+                plan = _without_skus(plan, skus)
         raise last
 
     def _proposal_email(self, s, plan, now, ref, drafts, note=None):
@@ -383,7 +394,8 @@ class Agent:
                                 'cartons': len(x['cartons']), 'units': sum(sum(c.values()) for _w, c in x['cartons'])})
                 parts.append({'kind': d.get('kind') or 'free', 'fcs': fcs, 'placement_fee': d.get('placement_fee', 0),
                               'shipping': d.get('shipping_cost', 0)})
-                for n in M.amazon_notes(d.get('warnings'), d.get('box_names'), sent_as):
+                for n in M.amazon_notes(d.get('warnings'), d.get('box_names'), sent_as,
+                                        cartons_confirmed=bool(s.get('box_spec_confirmed'))):
                     if n not in notes:
                         notes.append(n)
             if any(x.get('address_source') == 'missing' for d in drafts for x in d['shipments']):
@@ -578,12 +590,22 @@ class Agent:
         ticket = T.build_ticket(tickets)
         units = sum(sum(c.units for c in sh.cartons) for sh in tickets)
         ids = ', '.join(f"{x['confirmation_id']} ({x['fc']})" for x in done_ships)
+        # Transcal gets everything for every FBA shipment (David, Dec 1 2026): the pick ticket, each
+        # shipment's label file (FBA box labels AND UPS labels) and its packing list CSV
+        ups_missing = [x['confirmation_id'] for x in done_ships if x.get('ups_labels_missing')]
         files = [_attach(T.ticket_filename(now, f"Amazon ({len(done_ships)} FBA)"), ticket)]
-        files += [_attach(f"{x['confirmation_id']} box labels.pdf", x['labels_pdf']) for x in done_ships]
+        files += [_attach(f"{x['confirmation_id']} " + ('FBA box labels.pdf' if x.get('ups_labels_missing')
+                                                         else 'FBA and UPS labels.pdf'), x['labels_pdf'])
+                  for x in done_ships]
+        snap = self.d['store_get'](SNAPSHOT) or {}
+        titles = {str(r[0]): str(r[4]) for r in snap.get('listings') or [] if len(r) > 4}
+        prep_types = {}
+        for d, _done in confirmed:
+            prep_types.update(d.get('prep_types') or {})
         packing_list = getattr(self.inbound, 'packing_list_csv', _inbound_module.packing_list_csv)
         no_list = []
         for x in done_ships:
-            data = packing_list(x)
+            data = packing_list(x, titles=titles, prep_types=prep_types)
             if data:
                 files.append(_attach(f"{x['confirmation_id']}.csv", data))
             else:
@@ -592,7 +614,8 @@ class Agent:
                             for wh, _c in x['cartons'])
         reply_to = [a for a in (s.get('transcal_reply_to') or [s['david']] + list(s.get('watchers') or [])) if a]
         ok, detail = self._email(s['transcal_to'], f'Original Brands - Amazon Shipment {units} pieces',
-                                 _transcal_body(prepacks_only), files, cc=s.get('transcal_cc') or None, reply_to=reply_to)
+                                 _transcal_body(prepacks_only, ups_missing), files, cc=s.get('transcal_cc') or None,
+                                 reply_to=reply_to)
         prop['status'] = 'sent' if ok else 'confirmed'
         st['current'] = None
         self._log(st, now, 'sent_to_transcal' if ok else 'transcal_email_failed', f"{prop['id']}: {ids} {detail}")
@@ -603,6 +626,10 @@ class Agent:
         if no_list:
             note += (f"<p>Amazon did not return the box list for {_esc(', '.join(no_list))}, so no packing list went with "
                      'it. It can be downloaded from Send to Amazon in Seller Central.</p>')
+        if ups_missing:
+            note += (f"<p>Amazon's label file for {_esc(', '.join(ups_missing))} came back with the FBA box labels only, "
+                     'no UPS labels. Please print the UPS labels in Send to Amazon in Seller Central and send them '
+                     'to Transcal. Their email says they will follow.</p>')
         if failed:
             self._log(st, now, 'leftovers_confirm_failed', f"{prop['id']}: {failed[1]}")
             self._save(st)
@@ -679,6 +706,11 @@ def _breaks_rules(draft):
                     if not _inbound_module.is_ups(x.get('carrier') or 'UPS')})
     if other:
         return 'ships with ' + ', '.join(other) + ' instead of UPS'
+    banned = sorted({f'{K.base_of(wh)} ({P.excluded_brand(K.base_of(wh))})'
+                     for x in (draft or {}).get('shipments') or [] for wh, _c in x.get('cartons') or []
+                     if P.excluded_brand(K.base_of(wh))})
+    if banned:                                      # Ben Sherman and Chaps never go (David, Dec 1 2026)
+        return 'holds ' + ', '.join(banned) + ', a brand the agent never sends to Amazon'
     return ''
 
 
@@ -686,14 +718,17 @@ def _attach(filename, data):
     return {'filename': filename, 'content': base64.b64encode(data).decode('ascii')}
 
 
-def _transcal_body(prepacks_only):
+def _transcal_body(prepacks_only, ups_to_follow=None):
     """The Transcal email in the words Transcal already gets from the office (the Nov 17 2026
-    shipment email), so nothing about it looks new to them."""
+    shipment email), so nothing about it looks new to them. ups_to_follow: FBA shipment ids whose
+    UPS labels Amazon did not return with the box labels (David or the office sends them)."""
     lines = ['Hi Transcal,', 'Please see the attached new shipment for Amazon.',
              'Please prep the cartons to include both FBA and shipping labels.',
              'No individual unit preparation is required!']
     if prepacks_only:
         lines.append('Please note this shipment is only prepacked units.')
+    if ups_to_follow:
+        lines.append(f"The UPS labels for {', '.join(ups_to_follow)} will follow in a separate email.")
     lines.append('Let us know if you need us to schedule a wally pickup once this is ready.')
     return ''.join(f'<p>{_esc(x)}</p>' for x in lines) + '<p>Thanks,<br>Versa Amazon team</p>'
 
@@ -709,6 +744,28 @@ def _drafts(prop):
 def _all_cartons(plan):
     """Every carton on a plan: the $0 shipment's, then the leftover shipment's."""
     return list(plan.get('cartons') or []) + list(plan.get('leftovers') or [])
+
+
+def _most_supplied(plan, which):
+    """(SKUs of the carton type, style, size, days) for the carton type in one part of the plan
+    whose sizes already have the most days of supply at Amazon: the likeliest product behind an
+    unnamed FBA_INB_0128 ("You already have high days of supply for this ASIN")."""
+    info = {}
+    for st in plan['styles']:
+        for ln in st['lines']:
+            at, sold = int(ln.get('at_amazon') or 0), int(ln.get('sold30') or 0)
+            days = round(at / (sold / 30.0)) if sold else (10 ** 6 if at else 0)
+            info[ln.get('amazon_sku')] = (days, st['base'], ln.get('size'))
+    best = None
+    for c in plan.get(which) or []:
+        for m in c.contents:
+            days, style, size = info.get(m, (0, K.base_of(c.warehouse_sku), ''))
+            if best is None or days > best[0]:
+                best = (days, set(c.contents), style, size)
+    if not best or best[0] <= 0:
+        return set(), '', '', 0
+    days, skus, style, size = best
+    return skus, style, size, (days if days < 10 ** 6 else 'many')
 
 
 def _without_skus(plan, skus):

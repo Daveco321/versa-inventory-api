@@ -177,7 +177,7 @@ def sku_list_xlsx(plan, meta_for=None):
     return buf.getvalue()
 
 
-def amazon_notes(warnings, box_names=None, box_for=None):
+def amazon_notes(warnings, box_names=None, box_for=None, cartons_confirmed=False):
     """Amazon's draft warnings in plain words. 'Box minimum cubic volume' warnings become one
     sentence naming the styles (box_names maps Amazon's 'P1 - B8' to our carton's style); the
     pallet/LTL notice is dropped (these go UPS small parcel); anything else is said once."""
@@ -204,8 +204,10 @@ def amazon_notes(warnings, box_names=None, box_for=None):
             who = style or 'other cartons'
             parts.append(f'{who} ({_plural(n, "carton")}, Amazon expects at least {need:,.0f} cubic inches'
                          + (f', sent as {sent}' if sent else '') + ')')
-        out.append('Amazon thinks some cartons are too small for what is inside: ' + '; '.join(parts)
-                   + '. Tell me the real carton size for these styles.')
+        tail = ("The cartons are the right size (confirmed Dec 1 2026), so Amazon's product sizes for these SKUs "
+                'look too big. Worth checking in Seller Central, since product size sets the FBA fee.'
+                if cartons_confirmed else 'Tell me the real carton size for these styles.')
+        out.append('Amazon thinks some cartons are too small for what is inside: ' + '; '.join(parts) + '. ' + tail)
     for text, n in seen.items():
         out.append(f'Amazon note: {text}' + (f' ({n} times)' if n > 1 else ''))
     return out
@@ -221,9 +223,13 @@ def _amazon_reason(error):
 
 
 def amazon_reason(error):
-    """What went wrong, in plain words: a rule refusal's own message, else Amazon's own words."""
+    """What went wrong, in plain words: a rule refusal's own message, else Amazon's own words
+    without the step name and the problem code ('FBA_INB_0128: ERROR: You already have ...')."""
     if getattr(error, 'rule', False):
         return str(getattr(error, 'message', '') or error)
+    message = getattr(error, 'message', None)
+    if message is not None:
+        return _CODE_PREFIX.sub('', _amazon_reason(message)).strip() or 'Amazon gave no reason'
     return _amazon_reason(error)
 
 

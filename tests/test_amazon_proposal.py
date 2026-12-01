@@ -131,6 +131,18 @@ class EmailTests(unittest.TestCase):
                           'AMZZ3: only S 2 and L 4 cartons free at Transcal.',
                           'AMZZ4 prepacks: only 3 free at Transcal.'], M.waiting_lines({'held': held}))
 
+    def test_confirmed_cartons_point_at_amazons_product_sizes(self):
+        warnings = ['FBA_INB_0166: WARNING: Box minimum cubic volume does not meet the expected minimum cubic inch '
+                    '5369.87. [boxId: P1 - B3]']
+        notes = M.amazon_notes(warnings, {'P1 - B3': 'AMZZSU901SLS'}, lambda style: '24x18x9', cartons_confirmed=True)
+        self.assertIn("so Amazon's product sizes for these SKUs look too big", notes[0])
+        self.assertNotIn('Tell me the real carton size', notes[0])
+
+    def test_amazons_reason_reads_plainly(self):
+        import amazon_inbound as I
+        err = I.InboundError('create the plan', 'FBA_INB_0128: ERROR: You already have high days of supply for this ASIN.')
+        self.assertEqual('You already have high days of supply for this ASIN.', M.amazon_reason(err))
+
     def test_restocked_sizes_are_named(self):
         plan = {'restocks': [{'base': 'AMZZ1', 'size': 'LT'}, {'base': 'AMZZ1', 'size': 'M'}, {'base': 'AMZZ2', 'size': 'S'}]}
         self.assertEqual('Restocks sizes that ran out. Amazon lists them as Inactive until the stock arrives: '

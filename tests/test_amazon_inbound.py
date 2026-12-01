@@ -33,8 +33,11 @@ class Config:
 
 class FakeAmazon:
     def __init__(self, fail_op=None, bad_split=False, prep_details=None, prep_reject=(), split_ups=(40.0, 20.0),
-                 one_ups=30.0, split_fee=0.0, carrier=None, refuse=()):
+                 one_ups=30.0, split_fee=0.0, carrier=None, refuse=(), high_supply=False, supply_asin=None):
         self.refuse = set(refuse)               # Amazon will not take these SKUs at all
+        self.high_supply = high_supply          # FBA_INB_0128 for the plan, naming no SKU (or supply_asin)
+        self.supply_asin = supply_asin
+        self.label_files = None                 # {page type: PDF bytes}; None: the plain fake file
         self.split_ups = split_ups              # UPS for the 2-warehouse option (shA, shB)
         self.one_ups = one_ups                  # UPS for the 1-warehouse option (shONE)
         self.split_fee = split_fee              # placement fee of the split (0: Amazon's free split)
@@ -60,6 +63,8 @@ class FakeAmazon:
 
     def download_document(self, doc):
         assert doc['url'].startswith('https://labels.example.test/')
+        if self.label_files:
+            return self.label_files[self.last_page_type]
         return b'%PDF-1.4 fake labels'
 
     def _op(self, name):
@@ -74,6 +79,11 @@ class FakeAmazon:
         if op == 'getInboundOperationStatus':
             name = p.rsplit('/', 1)[-1]
             self.op_step[name] = self.op_step.get(name, 0) + 1
+            if name == 'op-create-dos':
+                return {'operationStatus': 'FAILED', 'operationProblems': [
+                    {'code': 'FBA_INB_0128', 'severity': 'ERROR',
+                     'message': 'ERROR: You already have high days of supply for this ASIN in our fulfillment centers.',
+                     'details': (f'asin: {self.supply_asin}' if self.supply_asin else None)}]}
             if name == self.fail_op:
                 return {'operationStatus': 'FAILED', 'operationProblems': [
                     {'code': 'TestProblem', 'message': 'Amazon refused this step', 'severity': 'ERROR'}]}
@@ -86,6 +96,10 @@ class FakeAmazon:
                 return {'mskuPrepDetails': [d for d in (self.prep_details(m) for m in params['mskus']) if d]}
             return {'mskuPrepDetails': [{'msku': m, 'prepCategory': 'TEXTILE', 'prepTypes': ['ITEM_POLYBAGGING']}
                                         for m in params['mskus']]}
+        if op == 'createInboundPlan' and self.high_supply:
+            self.op_step['op-create'] = 0
+            self.fail_op = 'op-create-dos'
+            return {'operationId': 'op-create-dos', 'inboundPlanId': 'wfTESTPLAN'}
         if op == 'createInboundPlan':
             for it in body['items']:
                 if it['msku'] in self.refuse:
@@ -158,7 +172,8 @@ class FakeAmazon:
             sid = p.split('/shipments/')[1].split('/')[0]
             return {'boxes': [{'packageId': 'pk1', 'quantity': 6 if sid == 'shA' else 4}]}
         if op == 'getLabels':
-            assert params['LabelType'] == 'UNIQUE' and params['PageType'] == I.DEFAULT_PAGE_TYPE
+            assert params['LabelType'] == 'UNIQUE' and params['PageType'] in (I.DEFAULT_PAGE_TYPE, I.UNIFIED_PAGE_TYPE)
+            self.last_page_type = params['PageType']
             return {'payload': {'DownloadURL': 'https://labels.example.test/' + path.split('/')[-2]}}
         raise AssertionError((method, path, op))
 
@@ -354,19 +369,58 @@ class PackingListTests(unittest.TestCase):
              'items': [{'msku': m, 'asin': 'B0ZZ1', 'fnsku': 'B0ZZ1', 'quantity': q} for m, q in PREPACK.items()]}])
         self.assertEqual(['FBATESTAAAAU000001', 'FBATESTAAAAU000002'], [b['box_id'] for b in boxes])   # label order
         ship = {'confirmation_id': 'FBATESTAAAA', 'fc': 'SWF2', 'address': {'city': 'Yonkers', 'state': 'NY'},
-                'box_list': boxes}
-        rows = list(csv.reader(io.StringIO(I.packing_list_csv(ship).decode('utf-8'))))
-        self.assertEqual(['Shipment ID', 'FBATESTAAAA'], rows[0])
-        self.assertEqual(['Ship to', 'SWF2 YONKERS, NY'], rows[1])
-        self.assertEqual((['Boxes', '2'], ['SKUs', '7'], ['Units', '72']), (rows[2], rows[3], rows[4]))
-        self.assertEqual(['SKU', 'ASIN', 'FNSKU', 'Total units', 'Box 1 units', 'Box 2 units'], rows[7])
-        by_sku = {r[0]: r for r in rows[8:15]}
-        self.assertEqual(['AMZZSU901SLS-M', 'B0ZZ1', 'B0ZZ1', '8', '8', ''], by_sku['AMZZSU901SLS-M'])
-        self.assertEqual(['AMZZSU903SLS - M', 'B0ZZ3M', 'B0ZZ3M', '36', '', '36'], by_sku['AMZZSU903SLS - M'])
-        tail = {r[3]: r[4:] for r in rows if len(r) > 4 and r[3]}
+                'box_list': boxes, 'workflow': 'wfTESTPLAN', 'name': 'Versa agent A0101a-SWF2'}
+        rows = list(csv.reader(io.StringIO(I.packing_list_csv(
+            ship, titles={'AMZZSU901SLS-M': 'Test Shirt Slim M'}, prep_types={'AMZZSU901SLS-M': 'FC_PROVIDED'}).decode('utf-8'))))
+        # the layout of the CSV Send to Amazon gives once a shipment is created (Seller Central, Sep 2026)
+        self.assertEqual([['Workflow name', 'wfTESTPLAN'], ['Shipment ID', 'FBATESTAAAA'],
+                          ['Shipment name', 'Versa agent A0101a-SWF2'], ['Ship to', 'YONKERS, NY'],
+                          ['Boxes', '2'], ['SKUs', '7'], ['Units', '72']], rows[:7])
+        self.assertEqual([[], [], [], ['Individual units (2 boxes)']], rows[7:11])
+        self.assertEqual(['SKU', 'Title', 'ASIN', 'FNSKU', 'Condition', 'Prep type', 'Total units', 'Box 1 units',
+                          'Box 2 units'], rows[11])
+        by_sku = {r[0]: r for r in rows[12:19]}
+        self.assertEqual(['AMZZSU901SLS-M', 'Test Shirt Slim M', 'B0ZZ1', 'B0ZZ1', 'New', 'FC_PROVIDED', '8', '8', ''],
+                         by_sku['AMZZSU901SLS-M'])
+        self.assertEqual(['AMZZSU903SLS - M', '', 'B0ZZ3M', 'B0ZZ3M', 'New', '', '36', '', '36'], by_sku['AMZZSU903SLS - M'])
+        tail = {r[6]: r[7:] for r in rows if len(r) > 7 and r[6]}
         self.assertEqual(['FBATESTAAAAU000001', 'FBATESTAAAAU000002'], tail['Box ID'])
         self.assertEqual(['22.5', '22'], tail['Box weight (lb):'])
         self.assertEqual(['9', '9'], tail['Box height (inch):'])
+
+
+class LabelTests(unittest.TestCase):
+
+    def test_pages_are_counted_and_two_a_box_means_the_ups_labels_are_there(self):
+        one_page = b'<< /Type /Page /Parent 2 0 R >>'
+        self.assertEqual(4, I.pdf_pages(b'%PDF-1.4 << /Type /Pages /Count 4 >>' + one_page * 4))
+        self.assertEqual(0, I.pdf_pages(b'%PDF-1.4 fake labels'))      # unknown: never flagged
+
+    def test_a_label_file_without_ups_labels_is_fetched_again_in_the_unified_format(self):
+        pages = lambda n: b'%PDF-1.4 ' + b'<< /Type /Page >>' * n
+        amz = FakeAmazon()
+        amz.label_files = {I.DEFAULT_PAGE_TYPE: pages(6), I.UNIFIED_PAGE_TYPE: pages(12)}
+        d = I.create_draft(amz, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
+        done = I.confirm_draft(amz, d)
+        shA = [x for x in done['shipments'] if x['fc'] == 'SWF2'][0]               # 6 boxes
+        self.assertEqual((12, False), (shA['label_pages'], shA['ups_labels_missing']))
+        self.assertEqual(('wfTESTPLAN', 'Versa agent test-SWF2'), (shA['workflow'], shA['name']))
+        amz2 = FakeAmazon()
+        amz2.label_files = {I.DEFAULT_PAGE_TYPE: pages(6), I.UNIFIED_PAGE_TYPE: pages(6)}
+        d2 = I.create_draft(amz2, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
+        shA2 = [x for x in I.confirm_draft(amz2, d2)['shipments'] if x['fc'] == 'SWF2'][0]
+        self.assertTrue(shA2['ups_labels_missing'])
+
+    def test_an_unnamed_high_supply_refusal_is_flagged(self):
+        amz = FakeAmazon(high_supply=True)
+        with self.assertRaises(I.RefusedSkus) as ctx:
+            I.create_draft(amz, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
+        self.assertEqual(([], True), (ctx.exception.skus, ctx.exception.high_supply))
+        amz = FakeAmazon(high_supply=True, supply_asin='B0ZZASINM')
+        with self.assertRaises(I.RefusedSkus) as ctx:                     # Amazon names the ASIN in the details
+            I.create_draft(amz, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z',
+                           asins={'AMZZSU903SLS - M': 'B0ZZASINM', 'AMZZSU901SLS-M': 'B0ZZOTHER'})
+        self.assertEqual(['AMZZSU903SLS - M'], ctx.exception.skus)
 
 
 class HelperTests(unittest.TestCase):

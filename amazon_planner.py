@@ -56,7 +56,8 @@ How a style is judged (David's team model, the Sep 2026 Q4 replens):
     held units   units committed to open orders or allocated to other customers never ship; a hold
                  bigger than its own row's stock comes off the style's other rows (Dec 1 2026).
     never sent   -V partial cartons, store accounts' stock (non-AM), AMNASU201WH1/WH2/WH3,
-                 sizes no Amazon listing can take
+                 sizes no Amazon listing can take, and the brands in excluded_brands: Ben Sherman
+                 (AMBE...) and Chaps (AMCH...) never go to Amazon (David, Dec 1 2026)
 """
 import math
 import re
@@ -78,7 +79,22 @@ DEFAULTS = {
     'min_identical_cartons': 5,     # Amazon's free split needs 5+ identical cartons of each carton type
     'max_cover_days': 240,          # never more than this many days of a style's or a size's sales at Amazon after a shipment (David, Dec 1 2026)
     'leftover_shipment': True,      # types Transcal has fewer than 5 of go in a second shipment that pays the fee
+    # brands the agent never ships, by the brand code in the style # (AM + code): David, Dec 1
+    # 2026: "i dont want this agent to ever do ben sherman as a brand, or chaps"
+    'excluded_brands': {'BE': 'Ben Sherman', 'CH': 'Chaps'},
 }
+
+
+def excluded_brand(base, settings=None):
+    """The brand name when this style's brand is one the agent never ships (or a listing never
+    made), else ''. The brand code sits after the 2-letter customer prefix: AM BE YD161RFP."""
+    cfg = dict(DEFAULTS)
+    cfg.update(settings or {})
+    brands = cfg.get('excluded_brands') or {}
+    if not isinstance(brands, dict):
+        brands = {str(b).upper(): str(b).upper() for b in brands}
+    code = K.norm_sku(base)[2:4]
+    return brands.get(code, '') if code else ''
 
 
 def _ceil(x):
@@ -302,6 +318,10 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
             continue                                   # nothing whole to send: not worth a line
         if base in excluded:
             skipped.append({'base': base, 'reason': 'kept out of Amazon shipments (WH1/WH2/WH3 rule)'})
+            continue
+        brand_out = excluded_brand(base, settings)
+        if brand_out:
+            skipped.append({'base': base, 'reason': f'{brand_out} never goes to Amazon (David, Dec 1 2026)'})
             continue
         sizes = by_base.get(base)
         if not sizes:
