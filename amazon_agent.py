@@ -67,7 +67,8 @@ DEFAULT_SETTINGS = {
     'watchers': [],              # copied on every email the agent sends an approver (David's assistant)
     'transcal_to': [],           # Transcal's pick-ticket inbox
     'transcal_cc': [],           # copied on the Transcal email
-    'transcal_reply_to': [],     # where Transcal's replies go (people, never the agent's own mailbox)
+    'transcal_reply_to': [],     # where Transcal's replies go (people; the agent's own mailbox is added in code)
+    'transcal_follow_up': True,  # chase Transcal when a shipment email has no answer after 3 business days
     'transcal_signature': '',    # signature lines under "Thanks," in the Transcal email (David's; kept in settings)
     'source_address': None,      # Amazon AddressInput for Transcal (name, addressLine1, city, ..., phoneNumber)
     'box_spec': {'length': 24, 'width': 18, 'height': 9, 'weight_lb': 25},
@@ -88,6 +89,14 @@ _CAP = re.compile(r'\b(?:only\s+)?(\d{1,4})\s*(?:cartons?|ctns?|boxes|box)\s+(?:
 _NO_LEFTOVERS = re.compile(r'\b(?:no|drop|skip|remove|cancel|without|leave\s+out|take\s+out)\s+(?:the\s+)?'
                            r'left\s*overs?\b', re.I)
 _REF = re.compile(r'\[ref\s+([A-Z0-9-]{4,20})\]', re.I)
+# The Transcal shipment email and every reply on it ("RE: [External] Original Brands - Amazon
+# Shipment 720 pieces"). Those threads are for people: never a YES, a NO or a change.
+_TRANSCAL_SUBJECT = re.compile(r'Amazon Shipment (\d+) pieces', re.I)
+FOLLOW_UP_DAYS = 3                   # business days without an answer from Transcal (David, Dec 1 2026)
+
+
+def transcal_thread(subject):
+    return bool(_TRANSCAL_SUBJECT.search(str(subject or '')))
 
 
 def _now(now=None):
@@ -169,12 +178,26 @@ class Agent:
         st = self._state()
         cur = st['proposals'].get(st['current']) if st['current'] else None
         s = self.settings()
+        follow = []                                 # the Transcal emails being tracked, newest first
+        for p in st['proposals'].values():
+            for e in p.get('transcal_mails') or []:
+                due = None
+                if not (e.get('replied_at') or e.get('closed')):
+                    base = e['followups'][-1] if e.get('followups') else e['sent_at']
+                    due = _iso(_add_business_days(_parse(base), FOLLOW_UP_DAYS))
+                follow.append({'ref': p['id'], 'subject': e.get('subject'), 'sent_at': e.get('sent_at'),
+                               'replied_at': e.get('replied_at'), 'followups': e.get('followups') or [],
+                               'david_told_at': e.get('david_told_at'), 'replies_visible': e.get('replies_visible', True),
+                               'next_step_due': due})
+        follow.sort(key=lambda x: x['sent_at'] or '', reverse=True)
         return {'connected_to_amazon': self.d['client']() is not None,
                 'paused': bool(s.get('paused')),
                 'ready': self._missing(s) == [],
                 'missing_settings': self._missing(s),
                 'current': None if not cur else {k: cur.get(k) for k in ('id', 'status', 'created', 'totals', 'error')},
                 'last_run': st.get('last_run'),
+                'transcal_follow_up': bool(s.get('transcal_follow_up', True)),
+                'transcal_emails': follow[:20],
                 'recent': st['log'][-15:]}
 
     @staticmethod
@@ -530,9 +553,154 @@ class Agent:
             st['current'] = None
         self._log(st, now, status, f"{prop['id']}: {why}")
 
-    # ── David's reply ──
-    def handle_reply(self, sender, subject, text, now=None):
+    # ── Transcal's answers and the follow-up (David, Dec 1 2026: "follow up with Transcal if no
+    # response is received within 3 days on the original email where the pick tickets are sent") ──
+    def _transcal_to(self, s):
+        return list(dict.fromkeys(a for a in list(s.get('transcal_to') or []) + list(s.get('transcal_cc') or []) if a))
+
+    def _transcal_reply_to(self, s):
+        """David and the watchers, plus the agent's own mailbox so it sees whether Transcal answered.
+        It answers nobody there: Transcal's questions reach the people directly."""
+        out = [a for a in (s.get('transcal_reply_to') or [s['david']] + list(s.get('watchers') or [])) if a]
+        box = str(self.d.get('mailbox') or '').strip()
+        if box and box.lower() not in {str(a).strip().lower() for a in out}:
+            out.append(box)
+        return out
+
+    def _transcal_mail(self, sender, subject, text, now, verified=True):
+        """Mail on a Transcal shipment thread. From Transcal: that shipment email is answered, so it
+        is not chased. From anyone else (David answering them, the team): only logged. Never a YES."""
+        with self._lock:
+            st = self._state()
+            s = self.settings()
+            who = str(sender or '').strip().lower()
+            m = _TRANSCAL_SUBJECT.search(subject or '')
+            units = int(m.group(1)) if m else None
+            if _domain(who) not in _transcal_domains(s, self.d.get('mailbox')):
+                self._log(st, now, 'transcal_thread_note', f'{who}: {str(subject)[:90]}')
+                self._save(st)
+                return {'status': 'transcal_thread_noted'}
+            entry, prop = _tracked_for(st, units, text)
+            if entry is None:
+                self._log(st, now, 'transcal_reply_untracked', f'{who}: {str(subject)[:90]}')
+                self._save(st)
+                return {'status': 'transcal_reply_untracked'}
+            first = not entry.get('replied_at')
+            if first:
+                entry.update(replied_at=_iso(now), reply_from=who, reply_text=_new_text(text)[:300],
+                             reply_verified=bool(verified))
+            self._log(st, now, 'transcal_replied', f"{prop['id']}: {entry['subject']} ({who})")
+            self._save(st)
+            return {'status': 'transcal_reply_recorded', 'ref': prop['id'], 'first': first}
+
+    def follow_up_transcal(self, now=None):
+        """Weekdays 9am to 5pm New York. FOLLOW_UP_DAYS business days after a shipment email with
+        no answer from Transcal: one follow-up on the same thread, in David's words. FOLLOW_UP_DAYS
+        more with still nothing: one note to David, and the agent stops. For an email sent before
+        the agent could see Transcal's answers (replies_visible False), David is asked instead,
+        since only he can see whether they answered."""
         now = _now(now)
+        if not _business_hours(now):
+            return {'status': 'outside_hours'}
+        with self._lock:
+            s = self.settings()
+            if s.get('paused') or not s.get('transcal_follow_up', True):
+                return {'status': 'off'}
+            st = self._state()
+            to, reply_to, done = self._transcal_to(s), self._transcal_reply_to(s), []
+            for prop in st['proposals'].values():
+                for e in prop.get('transcal_mails') or []:
+                    if e.get('replied_at') or e.get('closed'):
+                        continue
+                    sent = _parse(e['sent_at'])
+                    ships = _ship_text(e)
+                    if not e.get('replies_visible', True):
+                        if now >= _add_business_days(sent, FOLLOW_UP_DAYS):
+                            self._notify(s, s['david'], f"Transcal follow-up: {e['subject']}",
+                                         f"<p>Transcal's answers to \"{_esc(e['subject'])}\" ({_esc(ships)}), sent "
+                                         f"{_esc(_day(sent))}, go to you and the team, not to me, so I can't see whether "
+                                         'they confirmed it. If they haven\'t, please check with them.</p>')
+                            e.update(david_told_at=_iso(now), closed=True)
+                            done.append(('asked_david', prop['id'], e['subject']))
+                        continue
+                    if not e.get('followups'):
+                        if now < _add_business_days(sent, FOLLOW_UP_DAYS):
+                            continue
+                        ok, detail = self._email(to, f"Re: {e['subject']}",
+                                                 _follow_up_body(e, sent, s.get('transcal_signature'), now), [],
+                                                 reply_to=reply_to)
+                        if ok:
+                            e['followups'].append(_iso(now))
+                            done.append(('followed_up', prop['id'], e['subject']))
+                            self._log(st, now, 'transcal_followed_up', f"{prop['id']}: {e['subject']}")
+                        else:
+                            e['follow_up_failures'] = int(e.get('follow_up_failures') or 0) + 1
+                            self._log(st, now, 'transcal_follow_up_failed', f"{prop['id']}: {detail}")
+                            if e['follow_up_failures'] >= 3:
+                                self._notify(s, s['david'], f"Transcal follow-up: {e['subject']}",
+                                             f"<p>Transcal has not answered \"{_esc(e['subject'])}\" ({_esc(ships)}), sent "
+                                             f"{_esc(_day(sent))}, and my follow-up email to them failed: "
+                                             f'{_esc(str(detail))}. Please check with them.</p>')
+                                e.update(david_told_at=_iso(now), closed=True)
+                                done.append(('follow_up_failed', prop['id'], e['subject']))
+                        continue
+                    last = _parse(e['followups'][-1])
+                    if now >= _add_business_days(last, FOLLOW_UP_DAYS):
+                        self._notify(s, s['david'], f"Transcal follow-up: {e['subject']}",
+                                     f"<p>Transcal has not answered \"{_esc(e['subject'])}\" ({_esc(ships)}), sent "
+                                     f"{_esc(_day(sent))}, or my follow-up of {_esc(_day(last))}. I won't email them "
+                                     'again about it. You may want to call them.</p>')
+                        e.update(david_told_at=_iso(now), closed=True)
+                        done.append(('told_david', prop['id'], e['subject']))
+                        self._log(st, now, 'transcal_no_answer', f"{prop['id']}: {e['subject']}")
+            if done:
+                self._save(st)
+            return {'status': 'checked', 'done': done}
+
+    def track_transcal(self, ref, sent_at, replied_at=None, reply_from=None, replies_visible=False, now=None):
+        """Start tracking the Transcal email(s) of a proposal sent before the agent tracked them
+        (Dec 1 2026: A1201c and A1201d). One entry per confirmed Amazon plan, built from the
+        proposal itself. replies_visible False: that email's Reply-To did not carry the agent's
+        mailbox, so at the due time David is asked instead of Transcal being chased."""
+        now = _now(now)
+        _parse(sent_at)                             # a bad time stops here, before anything is saved
+        if replied_at:
+            _parse(replied_at)
+        with self._lock:
+            st = self._state()
+            prop = st['proposals'].get(ref) if ref else None
+            if not prop:
+                return {'status': 'no_proposal'}
+            if prop['status'] not in ('sent', 'confirmed'):
+                return {'status': 'not_sent', 'ref': ref, 'detail': prop['status']}
+            fba = {x['shipment_id']: x for x in (prop.get('confirmed') or {}).get('shipments') or []}
+            entries = []
+            for d in _drafts(prop):
+                ships = [fba[x['shipment_id']] for x in d['shipments'] if x['shipment_id'] in fba]
+                if not ships:
+                    continue                        # this plan never went (e.g. a cancelled leftover draft)
+                units = sum(sum(int(q) for q in c.values()) for x in d['shipments'] for _w, c in x['cartons'])
+                e = _mail_entry(f'Original Brands - Amazon Shipment {units} pieces', units, ships, sent_at)
+                e.update(replies_visible=bool(replies_visible), replied_at=replied_at or None,
+                         reply_from=(str(reply_from).strip().lower() or None) if reply_from else None)
+                entries.append(e)
+            if not entries:
+                return {'status': 'nothing_confirmed', 'ref': ref}
+            prop['transcal_mails'] = entries
+            self._log(st, now, 'transcal_tracked', f"{ref}: " + '; '.join(e['subject'] for e in entries))
+            self._save(st)
+            return {'status': 'tracked', 'ref': ref, 'entries': entries}
+
+    # ── David's reply ──
+    def handle_reply(self, sender, subject, text, now=None, verified=True):
+        """Mail to the agent's mailbox. verified: the sender passed the DMARC/SPF/DKIM check (the
+        app only lets unverified mail through on a Transcal thread, where it can only note an
+        answer)."""
+        now = _now(now)
+        if transcal_thread(subject):        # checked first: a ref-less YES there must never ship anything
+            return self._transcal_mail(sender, subject, text, now, verified)
+        if not verified:
+            return {'status': 'ignored', 'detail': 'sender not verified'}
         with self._lock:
             st = self._state()
             s = self.settings()
@@ -759,8 +927,8 @@ class Agent:
         snap = self.d['store_get'](SNAPSHOT) or {}
         titles = {str(r[0]): str(r[4]) for r in snap.get('listings') or [] if len(r) > 4}
         packing_list = getattr(self.inbound, 'packing_list_csv', _inbound_module.packing_list_csv)
-        reply_to = [a for a in (s.get('transcal_reply_to') or [s['david']] + list(s.get('watchers') or [])) if a]
-        to = list(dict.fromkeys(a for a in list(s.get('transcal_to') or []) + list(s.get('transcal_cc') or []) if a))
+        reply_to = self._transcal_reply_to(s)     # people + the agent's mailbox, so it sees Transcal's answer
+        to = self._transcal_to(s)
         no_list, ups_missing, mails, tickets, all_ok = [], [], [], [], True
         for d, done in confirmed:
             ships = done['shipments']
@@ -788,6 +956,8 @@ class Agent:
             all_ok = all_ok and ok
             these = ', '.join(f"{x['confirmation_id']} ({x['fc']})" for x in ships)
             mails.append((subject_t, these, ok, detail, files))
+            if ok:                                  # tracked until Transcal answers (follow_up_transcal)
+                prop.setdefault('transcal_mails', []).append(_mail_entry(subject_t, units, ships, _iso(now)))
             self._log(st, now, 'sent_to_transcal' if ok else 'transcal_email_failed', f"{prop['id']}: {these} {detail}")
         prop['status'] = 'sent' if all_ok else 'confirmed'
         st['current'] = None
@@ -901,18 +1071,98 @@ def _attach(filename, data):
     return {'filename': filename, 'content': base64.b64encode(data).decode('ascii')}
 
 
+def _ny(dt=None):
+    """dt (UTC; naive counts as UTC) on David's clock in New York."""
+    dt = dt or datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+        return dt.astimezone(ZoneInfo('America/New_York'))
+    except Exception:                               # no time zone data: Eastern standard time
+        return dt.astimezone(timezone(timedelta(hours=-5)))
+
+
 def _greeting(now=None):
     """'Good morning' before noon, 'Good afternoon' until 5pm, then 'Good evening', on David's
     clock in New York (Dec 1 2026: "why is it saying good morning its 4pm")."""
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    try:
-        from zoneinfo import ZoneInfo
-        hour = now.astimezone(ZoneInfo('America/New_York')).hour
-    except Exception:                               # no time zone data: Eastern standard time
-        hour = (now.astimezone(timezone.utc).hour - 5) % 24
+    hour = _ny(now).hour
     return 'Good morning' if hour < 12 else ('Good afternoon' if hour < 17 else 'Good evening')
+
+
+def _business_hours(now):
+    """Weekdays 9am to 5pm in New York: when a follow-up may go out."""
+    t = _ny(now)
+    return t.weekday() < 5 and 9 <= t.hour < 17
+
+
+def _add_business_days(dt, n):
+    """dt plus n weekdays on the New York calendar (Saturday and Sunday do not count), same
+    clock time, back in UTC."""
+    t, left = _ny(dt), int(n)
+    while left > 0:
+        t = (t.replace(tzinfo=None) + timedelta(days=1)).replace(tzinfo=t.tzinfo)
+        if t.weekday() < 5:
+            left -= 1
+    return t.astimezone(timezone.utc)
+
+
+def _parse(stamp):
+    return datetime.strptime(str(stamp)[:19], '%Y-%m-%dT%H:%M:%S').replace(tzinfo=timezone.utc)
+
+
+def _day(dt):
+    t = _ny(dt)
+    return f'{t:%A, %B} {t.day}'
+
+
+def _domain(addr):
+    a = str(addr or '').strip().lower()
+    return a.rsplit('@', 1)[-1] if '@' in a else ''
+
+
+def _transcal_domains(s, mailbox=None):
+    """The warehouse's own email domains: those of transcal_to, less ours (David's, the
+    approvers', the watchers' and the agent's)."""
+    ours = {_domain(a) for a in [s.get('david'), mailbox] + list(s.get('approvers') or []) + list(s.get('watchers') or [])}
+    return {_domain(a) for a in s.get('transcal_to') or []} - ours - {''}
+
+
+def _mail_entry(subject, units, ships, sent_at):
+    """A Transcal shipment email the agent tracks until Transcal answers it."""
+    return {'subject': subject, 'units': int(units), 'fba_ids': [x['confirmation_id'] for x in ships],
+            'fcs': [x['fc'] for x in ships], 'sent_at': sent_at, 'replied_at': None, 'reply_from': None,
+            'followups': [], 'david_told_at': None, 'replies_visible': True}
+
+
+def _tracked_for(st, units, text):
+    """(entry, proposal) a Transcal answer belongs to: the same piece count; of several, the one
+    whose FBA id the answer quotes, else the newest still open."""
+    found = [(e, p) for p in st['proposals'].values() for e in p.get('transcal_mails') or []
+             if units is None or int(e.get('units') or 0) == units]
+    if not found:
+        return None, None
+    body = str(text or '').upper()
+    quoted = [(e, p) for e, p in found if any(str(f).upper() in body for f in e.get('fba_ids') or [])]
+    pool = quoted or [(e, p) for e, p in found if not e.get('replied_at')] or found
+    return max(pool, key=lambda ep: ep[0].get('sent_at') or '')
+
+
+def _ship_text(entry):
+    return ', '.join(f'{f} ({c})' for f, c in zip(entry.get('fba_ids') or [], entry.get('fcs') or []))
+
+
+def _sign(signature):
+    sig = [x for x in str(signature or 'Versa Amazon team').splitlines() if x.strip()]
+    return '<p>Thanks,</p><p>--<br>' + '<br>'.join(_esc(x) for x in sig) + '</p>'
+
+
+def _follow_up_body(entry, sent, signature=None, now=None):
+    """The follow-up to Transcal, in David's email voice, on the same thread."""
+    lines = [f'{_greeting(now)} Transcal,',
+             f'Just following up on this Amazon shipment from {_day(sent)}: {_ship_text(entry)}.',
+             'Please confirm you received it and let me know when it will be ready to ship.']
+    return ''.join(f'<p>{_esc(x)}</p>' for x in lines) + _sign(signature)
 
 
 def _transcal_body(kinds, single_facility=False, ups_to_follow=None, signature=None, now=None):
@@ -938,9 +1188,7 @@ def _transcal_body(kinds, single_facility=False, ups_to_follow=None, signature=N
     if ups_to_follow:
         lines.append(f"The UPS labels for {', '.join(ups_to_follow)} will follow in a separate email.")
     lines.append('Let me know if you need me to schedule a wally pickup once this is ready.')
-    sig = [x for x in str(signature or 'Versa Amazon team').splitlines() if x.strip()]
-    return (''.join(f'<p>{_esc(x)}</p>' for x in lines) + '<p>Thanks,</p>'
-            + '<p>--<br>' + '<br>'.join(_esc(x) for x in sig) + '</p>')
+    return ''.join(f'<p>{_esc(x)}</p>' for x in lines) + _sign(signature)
 
 
 def _subject_of(prop):

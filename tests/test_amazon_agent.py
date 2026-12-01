@@ -20,6 +20,8 @@ DAVID = 'owner@example.test'
 ASSISTANT = 'helper@example.test'
 STRANGER = 'someone@example.test'
 TRANSCAL = 'tickets@warehouse.example.test'
+WAREHOUSE_PERSON = 'ops@warehouse.example.test'
+AGENT_BOX = 'agent@example.test'
 SLIM = {'S': 4, 'M': 8, 'MT': 4, 'L': 4, 'LT': 8, 'XL': 8}
 NOW = datetime(2026, 11, 23, 13, 0, tzinfo=timezone.utc)
 LATER = NOW + timedelta(hours=1)          # when David answers; the tests never read the real clock
@@ -133,7 +135,8 @@ class Harness:
             'stock_rows': lambda: list(self.rows),
             'prepack_resolver': lambda: (lambda base: SLIM),
             'meta_for': lambda base: {'brand': 'Testbrand'},
-            'send_email': self._send, 'pull': lambda client: snapshot(), 'inbound': self.inbound})
+            'send_email': self._send, 'pull': lambda client: snapshot(), 'inbound': self.inbound,
+            'mailbox': AGENT_BOX})
         if configured:
             self.agent.update_settings({'david': DAVID, 'approvers': [DAVID.upper()], 'transcal_to': [TRANSCAL],
                                         'source_address': {'name': 'Test Warehouse'}})
@@ -231,7 +234,7 @@ class ReplyTests(unittest.TestCase):
                      'This shipment is going to a single facility.',
                      'Let me know if you need me to schedule a wally pickup once this is ready.', 'Thanks,'):
             self.assertIn(line, to_transcal['html'])
-        self.assertEqual([DAVID], to_transcal['reply_to'])              # Transcal's answers reach a person
+        self.assertEqual([DAVID, AGENT_BOX], to_transcal['reply_to'])   # a person, and the agent sees they answered
         packing = base64.b64decode(to_transcal['attachments'][0]['content']).decode('utf-8')
         self.assertIn('"Shipment ID","FBATESTZZZZ"', packing)
         self.assertIn('FBATESTZZZZU000001', packing)
@@ -655,7 +658,7 @@ class AssistantAndTranscalTests(unittest.TestCase):
         to_transcal, to_david = h.sent
         self.assertEqual([TRANSCAL, 'office@example.test'], to_transcal['to'])      # everyone in To, as David sends it
         self.assertIsNone(to_transcal['cc'])
-        self.assertEqual([DAVID, ASSISTANT], to_transcal['reply_to'])
+        self.assertEqual([DAVID, ASSISTANT, AGENT_BOX], to_transcal['reply_to'])
         self.assertEqual([ASSISTANT], to_david['cc'])
         # the assistant's own reply is not an approval (yet)
         self.assertEqual('ignored', h.agent.handle_reply(ASSISTANT, 'Re: x', 'YES')['status'])
@@ -680,6 +683,138 @@ class AssistantAndTranscalTests(unittest.TestCase):
         h.agent.handle_reply(DAVID, subject, 'yes')
         self.assertNotIn('only prepacked units', h.sent[0]['html'])
         self.assertIn('No individual unit preparation is required!', h.sent[0]['html'])
+
+
+def at(day, hour, minute=0):
+    """A UTC time in late 2026 (New York is UTC-5 then)."""
+    month = 11 if day > 15 else 12
+    return datetime(2026, month, day, hour, minute, tzinfo=timezone.utc)
+
+
+class TranscalFollowUpTests(unittest.TestCase):
+    """Transcal's answers and the follow-up (David, Dec 1 2026: "follow up with Transcal if no
+    response is received within 3 days on the original email where the pick tickets are sent").
+    The shipment email goes out Monday Nov 23 at 9am New York (LATER)."""
+
+    THREAD = 'RE: [External] Original Brands - Amazon Shipment 720 pieces'
+
+    def setUp(self):
+        fixed_clock(self)
+        self.h = Harness()
+        self.h.agent.run(NOW)
+        self.h.agent.handle_reply(DAVID, 'Re: ' + self.h.sent[0]['subject'], 'YES')
+        self.to_transcal = self.h.sent[1]
+        self.h.sent.clear()
+
+    def entry(self):
+        return self.h.store['state']['proposals']['A1123a']['transcal_mails'][0]
+
+    def test_the_shipment_email_is_tracked_and_the_agent_is_on_its_reply_to(self):
+        self.assertEqual('Original Brands - Amazon Shipment 720 pieces', self.to_transcal['subject'])
+        self.assertEqual([DAVID, AGENT_BOX], self.to_transcal['reply_to'])
+        e = self.entry()
+        self.assertEqual(('Original Brands - Amazon Shipment 720 pieces', 720, ['FBATESTZZZZ'], ['SWF2'],
+                          '2026-11-23T14:00:00Z', None, [], True),
+                         (e['subject'], e['units'], e['fba_ids'], e['fcs'], e['sent_at'], e['replied_at'], e['followups'],
+                          e['replies_visible']))
+        st = self.h.agent.status()['transcal_emails'][0]
+        self.assertEqual(('A1123a', '2026-11-26T14:00:00Z'), (st['ref'], st['next_step_due']))
+
+    def test_a_yes_on_the_transcal_thread_never_ships_anything(self):
+        self.h.agent.run(LATER + timedelta(hours=1))                  # a new proposal waits for David
+        self.h.sent.clear()
+        out = self.h.agent.handle_reply(DAVID, self.THREAD, 'Yes, ship it Friday.\n\nFrom: Transcal')
+        self.assertEqual('transcal_thread_noted', out['status'])
+        self.assertEqual(['wf1'], self.h.inbound.confirmed)            # only the first shipment, never the new one
+        self.assertEqual('awaiting_ok', self.h.store['state']['proposals']['A1123b']['status'])
+        self.assertEqual([], self.h.sent)                              # and the agent answers nobody
+
+    def test_transcals_answer_stops_the_follow_up(self):
+        out = self.h.agent.handle_reply(WAREHOUSE_PERSON, self.THREAD,
+                                        'Hi David,\n\nOrder well received, thank you.\n\nFrom: Versa Amazon Agent\n'
+                                        'Sent: Monday\nSubject: Original Brands - Amazon Shipment 720 pieces',
+                                        now=at(23, 17), verified=False)
+        self.assertEqual(('transcal_reply_recorded', 'A1123a'), (out['status'], out['ref']))
+        e = self.entry()
+        self.assertEqual(('2026-11-23T17:00:00Z', WAREHOUSE_PERSON, 'Hi David,\n\nOrder well received, thank you.', False),
+                         (e['replied_at'], e['reply_from'], e['reply_text'], e['reply_verified']))
+        self.assertEqual([], self.h.sent)                              # nothing is sent back to them
+        self.assertEqual({'status': 'checked', 'done': []}, self.h.agent.follow_up_transcal(at(26, 14)))
+        self.assertEqual([], self.h.sent)
+        self.assertIsNone(self.h.agent.status()['transcal_emails'][0]['next_step_due'])
+
+    def test_no_answer_gets_one_follow_up_then_david_hears_and_it_stops(self):
+        agent = self.h.agent
+        self.assertEqual([], agent.follow_up_transcal(at(25, 15))['done'])            # 2 business days
+        self.assertEqual('outside_hours', agent.follow_up_transcal(at(26, 13, 59))['status'])   # 8:59am New York
+        out = agent.follow_up_transcal(at(26, 14))                                     # 3 business days, 9am
+        self.assertEqual([('followed_up', 'A1123a', 'Original Brands - Amazon Shipment 720 pieces')], out['done'])
+        (mail,) = self.h.sent
+        self.assertEqual(([TRANSCAL], 'Re: Original Brands - Amazon Shipment 720 pieces', [], [DAVID, AGENT_BOX]),
+                         (mail['to'], mail['subject'], mail['files'], mail['reply_to']))
+        for line in ('<p>Good morning Transcal,</p>',
+                     '<p>Just following up on this Amazon shipment from Monday, November 23: FBATESTZZZZ (SWF2).</p>',
+                     '<p>Please confirm you received it and let me know when it will be ready to ship.</p>',
+                     '<p>Thanks,</p>'):
+            self.assertIn(line, mail['html'])
+        self.h.sent.clear()
+        self.assertEqual([], agent.follow_up_transcal(at(26, 14, 15))['done'])        # never twice
+        self.assertEqual([], agent.follow_up_transcal(at(30, 15))['done'])            # 2 business days later
+        out = agent.follow_up_transcal(at(1, 14))                                      # 3 business days later
+        self.assertEqual('told_david', out['done'][0][0])
+        (note,) = self.h.sent
+        self.assertEqual((DAVID, 'Transcal follow-up: Original Brands - Amazon Shipment 720 pieces'),
+                         (note['to'], note['subject']))
+        self.assertIn("or my follow-up of Thursday, November 26. I won't email them again about it.", note['html'])
+        self.h.sent.clear()
+        self.assertEqual([], agent.follow_up_transcal(at(8, 15))['done'])             # and it stops
+        # David's note goes to the agent's mailbox on reply; that thread is never a YES either
+        self.assertEqual('transcal_thread_noted', agent.handle_reply(DAVID, 'Re: ' + note['subject'], 'yes')['status'])
+
+    def test_it_rests_at_weekends_after_hours_and_when_paused_or_off(self):
+        agent = self.h.agent
+        self.assertEqual('outside_hours', agent.follow_up_transcal(at(28, 16))['status'])    # Saturday
+        self.assertEqual('outside_hours', agent.follow_up_transcal(at(26, 22))['status'])    # 5pm New York
+        agent.update_settings({'paused': True})
+        self.assertEqual('off', agent.follow_up_transcal(at(26, 15))['status'])
+        agent.update_settings({'paused': False, 'transcal_follow_up': False})
+        self.assertEqual('off', agent.follow_up_transcal(at(26, 15))['status'])
+        self.assertEqual([], self.h.sent)
+
+    def test_someone_else_on_the_thread_is_only_noted(self):
+        out = self.h.agent.handle_reply('team@example.test', self.THREAD, 'Thanks Transcal!')
+        self.assertEqual('transcal_thread_noted', out['status'])
+        self.assertIsNone(self.entry()['replied_at'])
+
+    def test_an_email_sent_before_tracking_asks_david_at_the_due_time(self):
+        agent = self.h.agent
+        self.assertEqual('no_proposal', agent.track_transcal('A9999z', '2026-11-23T14:00:00Z')['status'])
+        out = agent.track_transcal('A1123a', '2026-11-23T14:00:00Z', replies_visible=False)
+        self.assertEqual('tracked', out['status'])
+        e = self.entry()
+        self.assertEqual(('Original Brands - Amazon Shipment 720 pieces', ['FBATESTZZZZ'], False),
+                         (e['subject'], e['fba_ids'], e['replies_visible']))
+        out = agent.follow_up_transcal(at(26, 14))
+        self.assertEqual('asked_david', out['done'][0][0])
+        (note,) = self.h.sent                                          # David, never Transcal
+        self.assertEqual(DAVID, note['to'])
+        self.assertIn("go to you and the team, not to me, so I can't see whether they confirmed it", note['html'])
+        # one already answered is tracked as answered: nothing is ever sent for it
+        self.h.sent.clear()
+        agent.track_transcal('A1123a', '2026-11-23T14:00:00Z', replied_at='2026-11-23T15:00:00Z',
+                             reply_from='Ops@Warehouse.example.test')
+        self.assertEqual(('2026-11-23T15:00:00Z', WAREHOUSE_PERSON), (self.entry()['replied_at'], self.entry()['reply_from']))
+        self.assertEqual([], agent.follow_up_transcal(at(30, 15))['done'])
+        self.assertEqual([], self.h.sent)
+        with self.assertRaises(ValueError):
+            agent.track_transcal('A1123a', 'not a time')
+
+    def test_business_days_skip_weekends_and_keep_new_york_time_across_the_clock_change(self):
+        self.assertEqual(at(2, 15), A._add_business_days(at(27, 15), 3))           # Fri -> Wed
+        march = datetime(2026, 3, 6, 14, 0, tzinfo=timezone.utc)                    # Fri 9am EST
+        self.assertEqual(datetime(2026, 3, 11, 13, 0, tzinfo=timezone.utc), A._add_business_days(march, 3))  # 9am EDT
+        self.assertTrue(A.transcal_thread('RE: [External] Original Brands - Amazon Shipment 1440 pieces'))
+        self.assertFalse(A.transcal_thread('Re: Amazon shipment for your OK: 33 cartons, 1,188 units [ref A0101a]'))
 
 
 if __name__ == '__main__':

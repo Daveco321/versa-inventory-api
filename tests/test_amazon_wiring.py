@@ -62,10 +62,23 @@ class RouteTests(unittest.TestCase):
     def test_registered(self):
         rules = {r.rule for r in self.a.app.url_map.iter_rules()}
         for path in ('/admin/amazon/status', '/admin/amazon/run', '/admin/amazon/settings', '/admin/amazon/cancel',
-                     '/admin/amazon/audit'):
+                     '/admin/amazon/audit', '/admin/amazon/track-transcal'):
             self.assertIn(path, rules)
         self.assertIn('/admin/amazon/status', self.a._AUTHZ_MACHINE_EXTRA)
         self.assertIn('/admin/amazon/audit', self.a._AUTHZ_MACHINE_EXTRA)
+
+    def test_tracking_a_transcal_email_takes_the_machine_key_and_a_ref(self):
+        calls = []
+        self.agent.track_transcal = lambda ref, sent_at, **kw: calls.append((ref, sent_at, kw)) or {'status': 'tracked'}
+        r = self.client.post('/admin/amazon/track-transcal', json={'ref': 'A0101a', 'sent_at': '2026-01-01T15:00:00Z',
+                                                                    'replies_visible': False})
+        self.assertEqual((200, 'tracked'), (r.status_code, r.get_json()['status']))
+        self.assertEqual([('A0101a', '2026-01-01T15:00:00Z',
+                           {'replied_at': None, 'reply_from': None, 'replies_visible': False})], calls)
+        self.assertEqual(400, self.client.post('/admin/amazon/track-transcal', json={'ref': 'A0101a'}).status_code)
+        self.ident = {'tier': 'staff', 'email': 'someone@example.test'}
+        self.assertEqual(403, self.client.post('/admin/amazon/track-transcal',
+                                               json={'ref': 'A0101a', 'sent_at': 'x'}).status_code)
 
     def test_the_audit_view_is_read_only_and_gated(self):
         self.assertEqual('A0101a', self.client.get('/admin/amazon/audit').get_json()['ref'])
@@ -210,8 +223,9 @@ class ReplyAgent(FakeAgent):
     def settings(self):
         return {'approvers': [APPROVER], 'david': APPROVER}
 
-    def handle_reply(self, sender, subject, text, now=None):
+    def handle_reply(self, sender, subject, text, now=None, verified=True):
         self.replies.append((sender, subject, text))
+        self.verified = verified
         return {'status': 'sent'}
 
 
@@ -247,9 +261,11 @@ class MailboxTests(unittest.TestCase):
         for n, v in self.saved_ea.items():
             setattr(EA, n, v)
 
-    def event(self, to, email_id='e1'):
-        return {'type': 'email.received', 'data': {'email_id': email_id, 'from': f'Owner <{APPROVER}>', 'to': to,
-                                                    'subject': 'Re: Amazon shipment [ref A1123a]'}}
+    def event(self, to, email_id='e1', subject='Re: Amazon shipment [ref A1123a]', sender=APPROVER, cc=None):
+        data = {'email_id': email_id, 'from': f'Someone <{sender}>', 'to': to, 'subject': subject}
+        if cc is not None:
+            data['cc'] = cc
+        return {'type': 'email.received', 'data': data}
 
     def wait_threads(self):
         import threading
@@ -263,6 +279,20 @@ class MailboxTests(unittest.TestCase):
         self.assertFalse(self.a._amz_wants(self.event(['inventory@example.test'])['data']))
         self.a.AMAZON_MAILBOX = ''
         self.assertFalse(self.a._amz_wants(self.event([BOX])['data']))
+
+    def test_a_reply_all_with_the_box_on_the_cc_line_is_wanted(self):
+        self.assertTrue(self.a._amz_wants(self.event(['people@example.test'], cc=[f'Agent <{BOX}>'])['data']))
+        self.assertFalse(self.a._amz_wants(self.event(['people@example.test'], cc=['other@example.test'])['data']))
+
+    def test_an_unverified_warehouse_answer_on_its_thread_only_reaches_the_agent_marked_so(self):
+        # it can only mark the shipment email answered there; nothing else passes unverified
+        self.authentic = (False, 'dmarc=none')
+        self.a._amz_accept(self.event([BOX], 'e3', subject='RE: [External] Original Brands - Amazon Shipment 720 pieces',
+                                      sender='ops@warehouse.example.test'))
+        self.wait_threads()
+        self.assertEqual(1, len(self.agent.replies))
+        self.assertFalse(self.agent.verified)
+        self.assertEqual([], self.notes)
 
     def test_a_verified_reply_reaches_the_agent_once(self):
         self.assertEqual('queued', self.a._amz_accept(self.event([BOX])))

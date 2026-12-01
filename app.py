@@ -12978,7 +12978,10 @@ def authz_gate():
                                              # again for a YES (Dec 1 2026)
                                              '/admin/amazon/run', '/admin/amazon/settings',
                                              '/admin/amazon/cancel', '/admin/amazon/finish',
-                                             '/admin/amazon/leftovers'):
+                                             '/admin/amazon/leftovers',
+                                             # track a Transcal email sent before the agent
+                                             # tracked them (Dec 1 2026)
+                                             '/admin/amazon/track-transcal'):
                 return None
         if tier == 'oo' and ((method == 'GET' and path in _AUTHZ_CATALOG_READS)
                              or (method == 'POST' and path == '/suppression-overrides')):
@@ -25939,7 +25942,10 @@ try:
 
     _amazon_agent = _amz.Agent({'client': _amz_client, 'store_get': _amz_get, 'store_put': _amz_put,
                                 'stock_rows': _amz_stock_rows, 'prepack_resolver': _amz_prepack_resolver,
-                                'meta_for': _amz_meta_for, 'send_email': _amz_send})
+                                'meta_for': _amz_meta_for, 'send_email': _amz_send,
+                                # its own mailbox goes on the Transcal email's Reply-To, so Transcal's
+                                # answer reaches it and it knows not to chase them (Dec 1 2026)
+                                'mailbox': AMAZON_MAILBOX})
     # The Amazon mailbox rides email_agent.add_mailbox (the same hand-off the invoice mailbox
     # uses): the webhook checks Resend's signature, the claim stops a second delivery, and the
     # reply is read on a background thread so Resend gets its 200 at once.
@@ -25947,9 +25953,11 @@ try:
         if not AMAZON_MAILBOX:
             return False
         import email_agent as _ea
-        to = data.get('to') or []
-        to = to if isinstance(to, (list, tuple)) else [to]
-        return any(_ea._addr(t) == AMAZON_MAILBOX for t in to)
+        seen = []
+        for key in ('to', 'cc'):                    # a reply-all can carry the mailbox on either line
+            v = data.get(key) or []
+            seen += list(v) if isinstance(v, (list, tuple)) else [v]
+        return any(_ea._addr(t) == AMAZON_MAILBOX for t in seen)
 
     def _amz_read_reply(event):
         """Fetch the body, prove the sender is who they claim (DMARC/SPF/DKIM, email_agent's own
@@ -25963,7 +25971,9 @@ try:
             body = _ea._fetch_received(email_id, data)
             headers = body.get('headers') or {}
             ok, why = _ea._sender_is_authentic(sender, headers)
-            if not ok:
+            # On a Transcal shipment thread an unverified sender may only mark the email answered
+            # (it can never ship anything there), so those pass with verified=False (Dec 1 2026)
+            if not ok and not _amz.transcal_thread(subject):
                 print(f'[Amazon] reply claiming to be {sender} not verified ({why}); nothing done', flush=True)
                 try:
                     david = _amazon_agent.settings().get('david')
@@ -25976,7 +25986,7 @@ try:
             if _ea._is_machine_mail(data, headers):
                 return
             text = body.get('text') or _ea._plain_from_html(body.get('html'))
-            result = _amazon_agent.handle_reply(sender, subject, text)
+            result = _amazon_agent.handle_reply(sender, subject, text, verified=bool(ok))
             print(f"[Amazon] reply from {sender}: {(result or {}).get('status')}", flush=True)
         except Exception as e:
             print(f'[Amazon] reply handling failed: {type(e).__name__}: {e}', flush=True)
@@ -26168,11 +26178,50 @@ try:
             except Exception as e:
                 print(f'[Amazon] scheduler: {type(e).__name__}: {e}', flush=True)
 
+    def _amz_follow_ups():
+        """Leader worker only, every 15 minutes: chase Transcal when a shipment email has had no
+        answer for 3 business days (David, Dec 1 2026). Separate from the morning run, which can
+        stay off: shipments David confirms by hand get followed up too. The agent itself keeps to
+        weekdays 9am to 5pm New York and does nothing while paused."""
+        while True:
+            time.sleep(900)
+            try:
+                if worker_leader.is_leader():
+                    out = _amazon_agent.follow_up_transcal()
+                    if (out or {}).get('done'):
+                        print(f"[Amazon] Transcal follow-ups: {out['done']}", flush=True)
+            except Exception as e:
+                print(f'[Amazon] follow-ups: {type(e).__name__}: {e}', flush=True)
+
+    @app.route('/admin/amazon/track-transcal', methods=['POST', 'OPTIONS'])
+    def admin_amazon_track_transcal():
+        """Start tracking the Transcal email(s) of a proposal sent before the agent tracked them:
+        {ref, sent_at, replied_at?, reply_from?, replies_visible?} (Dec 1 2026)."""
+        if request.method == 'OPTIONS':
+            return '', 204
+        if not _amz_allowed():
+            return jsonify({'error': 'not allowed'}), 403
+        body = request.get_json(silent=True) or {}
+        ref, sent_at = str(body.get('ref') or '').strip(), str(body.get('sent_at') or '').strip()
+        if not ref or not sent_at:
+            return jsonify({'ok': False, 'error': 'ref and sent_at are required'}), 400
+        try:
+            return jsonify(_amazon_agent.track_transcal(ref, sent_at, replied_at=body.get('replied_at') or None,
+                                                        reply_from=body.get('reply_from') or None,
+                                                        replies_visible=bool(body.get('replies_visible'))))
+        except ValueError as e:
+            return jsonify({'ok': False, 'error': f'bad time: {e}'[:200]}), 400
+        except Exception as e:
+            return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
+
     if AMAZON_AGENT_ENABLED:
         threading.Thread(target=_amz_scheduler, daemon=True, name='amazon-agent-scheduler').start()
+    if AMAZON_MAILBOX:                          # the follow-up needs Transcal's answers to reach the mailbox
+        threading.Thread(target=_amz_follow_ups, daemon=True, name='amazon-transcal-follow-ups').start()
     print(f"[Amazon] agent registered | store {'ok' if getattr(_amz_store, 'ok', False) else 'NOT CONFIGURED'} | "
           f"{'scheduled' if AMAZON_AGENT_ENABLED else 'not scheduled'} | "
-          f"mailbox {'on' if AMAZON_MAILBOX else 'off'}", flush=True)
+          f"mailbox {'on' if AMAZON_MAILBOX else 'off'} | "
+          f"Transcal follow-ups {'on' if AMAZON_MAILBOX else 'off'}", flush=True)
 except Exception as _amazon_err:
     print(f'[Amazon] agent NOT registered: {type(_amazon_err).__name__}: {_amazon_err}', flush=True)
 
