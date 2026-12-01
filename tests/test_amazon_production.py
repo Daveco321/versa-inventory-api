@@ -63,6 +63,8 @@ class MoreTests(unittest.TestCase):
                 'sold30': 50, 'months': {}}]
         (x,) = run(lst)['more']
         self.assertEqual(('by size', {'M': 828, 'L': 432}), (x['packed_as'], x['produce']))
+        self.assertFalse(x['your_call'])                # sizes really short: never "your call"
+        self.assertEqual('short sizes: M 828, L 432', x['notes'][0])
 
     def test_a_style_sold_out_at_amazon_is_planned_on_last_q4(self):
         q4 = {'2025-10': 20, '2025-11': 20, '2025-12': 10}                  # 50 a size, 300 for the style
@@ -134,7 +136,8 @@ class LessAndSkippedTests(unittest.TestCase):
         import openpyxl
         out = run(listings('AMZZSU901SLS', months=steady(30)))
         wb = openpyxl.load_workbook(io.BytesIO(AP.workbook(out, TODAY)))
-        self.assertEqual(['Production Summary', 'B0ZZPARENT1', 'Less Production'], wb.sheetnames)
+        self.assertEqual(['Production Summary', 'B0ZZPARENT1', 'Less Production', 'Coming, not on Amazon'],
+                         wb.sheetnames)
         self.assertEqual(('AMZZSU901SLS', 1404, 39), tuple(wb['Production Summary'].cell(5, c).value for c in (2, 6, 7)))
 
 

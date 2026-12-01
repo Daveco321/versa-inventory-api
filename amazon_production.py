@@ -271,6 +271,8 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
                  'target': round(max(style_target, floor)), 'starved': starved, 'floor': floor, 'q4': q4_units,
                  'lots': style_lots, 'factories': sorted({x.get('factory') for x in style_lots if x.get('factory')}),
                  'unknown_wh': w['unknown'], 'held': w['held'], 'notes': [], 'rate': round(rate, 1),
+                 # the last 3 full months' average, next to the 30 days (a holiday month runs high)
+                 'avg3': round(sum(c['months'].get(m, 0) for c in mine.values() for m in recent3) / 3.0),
                  'months_now': round(supply / rate, 1) if rate else None, 'your_call': False}
         unlisted = [sz for sz in ratio if sz not in mine]
         if unlisted:
@@ -313,9 +315,11 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
                     f'{k} {v:,}' for k, v in sorted(produce.items(), key=lambda kv: K.size_rank(kv[0]))))
             after = round((supply + units) / rate, 1) if rate else None
             # the 20-carton minimum can mean years of stock for a slow seller: David's call, as in
-            # his Oct 2 sheet ("slow sellers, your call"), kept out of the totals
+            # his Oct 2 sheet ("slow sellers, your call"), kept out of the totals. Only when the
+            # minimum made the lot bigger than the need: a by-size style short in one size is not slow.
+            needed = max(ceil36(gap), sum(ceil36(r['short']) for r in rows) if bysize else 0)
             style.update(produce=produce, units=units, cartons=units // CARTON, gap=gap, months_after=after,
-                         your_call=bool(after is None or after > s['less_months']))
+                         your_call=bool(units > needed and (after is None or after > s['less_months'])))
             more.append(style)
             continue
         # LESS: over 12 months on hand and coming, with production still to ship. A lot is never cut
@@ -391,8 +395,9 @@ def email(result, when, meta_for=None, notes=None):
             note.append(f"sold out at Amazon, planned on last Q4 ({x['q4']:,} sold)")
         note += x['notes']
         months = f"{x['months_now']} to {x['months_after']}" if x['months_now'] is not None else 'no sales yet'
-        return [x['base'], look(x['base']), x['packed_as'], x['units'], x['cartons'], x['sold30'], x['at_amazon'],
-                x['warehouse'], x['coming'], months, ', '.join(x['factories']) or 'none open', '; '.join(note)]
+        return [x['base'], look(x['base']), x['packed_as'], x['units'], x['cartons'], x['sold30'], x['avg3'],
+                x['at_amazon'], x['warehouse'], x['coming'], months, ', '.join(x['factories']) or 'none open',
+                '; '.join(note)]
     more_rows = [more_row(x) for x in result['more'] if not x['your_call']]
     call_rows = [more_row(x) for x in result['more'] if x['your_call']]
     less_rows = [[x['base'], look(x['base']), x['sold30'], x['supply'], x['open_units'], x['cut'],
@@ -408,8 +413,8 @@ def email(result, when, meta_for=None, notes=None):
             f'{t["less_styles"]} styles, {t["less_units"]:,} units could come off. {t["covered"]} more styles are '
             'covered for 8 months.</p>']
     body += [f'<p style="{p}">{e(n)}</p>' for n in (notes or []) if n]
-    cols = ['Style', 'Brand, color', 'Packed as', 'Produce', 'Cartons', 'Sold 30 days', 'At Amazon', 'Warehouse',
-            'Coming in', 'Months of stock', 'Factory', 'Note']
+    cols = ['Style', 'Brand, color', 'Packed as', 'Produce', 'Cartons', 'Sold 30 days', 'Avg month (last 3)',
+            'At Amazon', 'Warehouse', 'Coming in', 'Months of stock', 'Factory', 'Note']
     if more_rows:
         body.append('<p style="margin:16px 0 6px;font-size:15px"><b>Needs more production</b> (8 months of sales, '
                     'whole 36-piece cartons, at least 20 cartons a style)</p>')
@@ -481,9 +486,9 @@ def workbook(result, when, meta_for=None):
     ws['A2'] = (f"More production: {t['more_styles']} styles, {t['more_units']:,} units ({t['more_cartons']} cartons). "
                 f"Less production: {t['less_styles']} styles, {t['less_units']:,} units could come off.")
     cols = ['Brand', 'Style', 'Color', 'Parent ASIN', 'Packed as', 'Units to produce', 'Cartons', 'Sold 30 days',
-            'Same 8 months last year', 'At Amazon', 'Warehouse (free)', 'Coming in', 'Months of stock now',
-            'Months after', 'Factory', 'Notes']
-    header(ws, 4, cols, [14, 16, 28, 14, 26, 11, 9, 9, 12, 10, 11, 10, 10, 9, 16, 40])
+            'Avg month (last 3)', 'Same 8 months last year', 'At Amazon', 'Warehouse (free)', 'Coming in',
+            'Months of stock now', 'Months after', 'Factory', 'Notes']
+    header(ws, 4, cols, [14, 16, 28, 14, 26, 11, 9, 9, 10, 12, 10, 11, 10, 10, 9, 16, 40])
     r = 5
     for x in result['more']:
         m = meta_for(x['base']) or {}
@@ -495,7 +500,7 @@ def workbook(result, when, meta_for=None):
         if x['your_call']:
             notes.insert(0, f"YOUR CALL: 20 cartons is {x['months_after']} months of stock")
         put(ws, r, [m.get('brand') or x['brand'], x['base'], m.get('color') or '', ', '.join(x['parents']),
-                    x['packed_as'], x['units'], x['cartons'], x['sold30'], x['last_year_8'], x['at_amazon'],
+                    x['packed_as'], x['units'], x['cartons'], x['sold30'], x['avg3'], x['last_year_8'], x['at_amazon'],
                     x['warehouse'], x['coming'], x['months_now'], x['months_after'], ', '.join(x['factories']),
                     '; '.join(notes)])
         r += 1
@@ -545,6 +550,13 @@ def workbook(result, when, meta_for=None):
                     why + ('; ' + '; '.join(x['notes']) if x['notes'] else ''), _lot_text(x['unshipped'])])
         r += 1
     ls.freeze_panes = 'A2'
+    ns = wb.create_sheet(title='Coming, not on Amazon')
+    header(ns, 1, ['Style', 'Why', 'Coming in', 'Lots'], [16, 40, 11, 80])
+    r = 2
+    for x in result['no_sales_yet']:
+        put(ns, r, [x['base'], x['why'], x['coming'], _lot_text(x.get('lots') or [])])
+        r += 1
+    ns.freeze_panes = 'A2'
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
