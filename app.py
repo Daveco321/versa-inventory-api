@@ -32,6 +32,7 @@ from botocore.exceptions import ClientError, NoCredentialsError
 import worker_leader
 import versa_docs_feed as _vdf
 import tjx_sections
+import nj_line_sheet
 from flask import Flask, request, jsonify, send_file, Response, make_response, g
 from flask_cors import CORS
 import xlsxwriter
@@ -4004,6 +4005,8 @@ def _setup_worksheet(workbook, worksheet, has_color=False, view_mode='all',
         'Est. Price': 12, 'Est. Value': 14,
         # TJX layout columns
         'Color Family': 14, 'New Fabric': 12, 'Source': 16, 'Arrival to Warehouse': 16, 'Landing in': 14,
+        # NJ line sheets (build_nj_line_sheet, Dec 1 2026)
+        'NJ Units': 12, 'Sizes in NJ': 24, 'By Size SKUs': 31, 'Size Scale': 50, 'Notes': 40,
     }
     for c, h in enumerate(headers):
         # under the TJX colour key (header_row > 0) the bold 'Arrival to Warehouse'
@@ -4105,6 +4108,13 @@ def _write_rows(workbook, worksheet, data, images, fmts, has_color=False,
         'Source': lambda item: item.get('tjx_source', ''),
         'Arrival to Warehouse': lambda item: item.get('arrival', ''),
         'Landing in': lambda item: _landing_in_label(item, _landing_idx, catalog_mode),
+        # NJ line sheets (build_nj_line_sheet, Dec 1 2026). Only that tool asks for these
+        # headers, so no other workbook changes.
+        'NJ Units': lambda item: item.get('nj_units', 0),
+        'Sizes in NJ': lambda item: item.get('nj_sizes_text', ''),
+        'By Size SKUs': lambda item: item.get('nj_size_skus', ''),
+        'Size Scale': lambda item: item.get('nj_size_scale', ''),
+        'Notes': lambda item: item.get('nj_notes', ''),
     }
 
     # Determine which columns are numeric for formatting
@@ -4113,7 +4123,7 @@ def _write_rows(workbook, worksheet, data, images, fmts, has_color=False,
         'Total Warehouse', 'Total ATS', 'Overseas ATS',
         'JTW ATS', 'TR ATS', 'DCW ATS', 'QA ATS', 'Warehouse ATS',
         'Committed', 'Allocated', 'Units to Ship', 'Shortfall',
-        'Units', 'Units Allocated'
+        'Units', 'Units Allocated', 'NJ Units'
     }
 
     # Brand bands: group the item indexes by brand in order of first appearance (a stable
@@ -18110,12 +18120,16 @@ def _ai_agent_color(style, brand_abbr, members=()):
     return ''
 
 
-def _ai_agent_agg_inventory():
+def _ai_agent_agg_inventory(exclude_nj=False):
     """Aggregate the per-size feed rows to one record per base style.
     Physical quantities SUM across size rows; committed/allocated are
     style-level NEGATIVE figures duplicated onto each size row, so keep
     the largest magnitude — never sum (the BUGBSA002SLS lesson).
-    '_skus' lists the feed SKUs behind the record (for the color fallback only)."""
+    '_skus' lists the feed SKUs behind the record (for the color fallback only).
+    exclude_nj: leave NJ stock out, as if the NJ warehouse did not exist: no nj units, and
+    each row's ATS loses its NJ units (the hourly file's Total ATS counts them). The mailbox
+    asks for this unless the email asks about NJ (David, Dec 1 2026: "only give NJ when NJ
+    is specifically requested"). A style whose only stock is NJ then has nothing."""
     with _inv_lock:
         items = list(_inventory.get('items') or [])
     agg = {}
@@ -18128,15 +18142,27 @@ def _ai_agent_agg_inventory():
             r = {'style': base, 'brand_abbr': (it.get('brand_abbr') or it.get('brand') or '').upper(),
                  'jtw': 0, 'tr': 0, 'dcw': 0, 'qa': 0, 'nj': 0, 'abfi': 0, 'incoming': 0, 'total_ats': 0,
                  'committed': 0, 'allocated': 0, 'size_rows': 0, '_skus': []}
+            if exclude_nj:
+                r['_nj_removed'] = 0
             agg[base] = r
         _sku_u = str(it.get('sku') or '').strip().upper()
         if _sku_u and _sku_u not in r['_skus'] and len(r['_skus']) < 50:
             r['_skus'].append(_sku_u)
         for k in ('jtw', 'tr', 'dcw', 'qa', 'nj', 'abfi', 'incoming', 'total_ats'):
+            if exclude_nj and k == 'nj':
+                continue
             try:
                 r[k] += int(it.get(k) or 0)
             except (TypeError, ValueError):
                 pass
+        if exclude_nj:
+            try:
+                _nj_row = max(0, int(it.get('nj') or 0))   # negatives never count
+            except (TypeError, ValueError):
+                _nj_row = 0
+            if _nj_row:
+                r['total_ats'] -= _nj_row
+                r['_nj_removed'] += _nj_row
         for k in ('committed', 'allocated'):
             try:
                 v = int(it.get(k) or 0)
@@ -18147,6 +18173,10 @@ def _ai_agent_agg_inventory():
         r['size_rows'] += 1
     for r in agg.values():
         r['total_warehouse'] = r['jtw'] + r['tr'] + r['dcw'] + r['qa'] + r.get('nj', 0) + r.get('abfi', 0)
+        if exclude_nj and r.get('_nj_removed') and _one_time_nj_first(r['style']):
+            # The one-time NJ-first style (ends Dec 31 2026): the order its NJ units cover
+            # leaves with them, the same as on every customer screen.
+            r['total_ats'] += _one_time_nj_cover(dict(r, sku=r['style']), r['_nj_removed'])
     return agg
 
 
@@ -18181,8 +18211,9 @@ def _ai_agent_prod_for(base, prods=None):
 
 def _ai_agent_filter(params):
     """Shared filter over aggregated inventory. Returns (rows, prods_snapshot).
-    Rows are enriched with color/fit/fabrication lazily AFTER filtering."""
-    agg = _ai_agent_agg_inventory()
+    Rows are enriched with color/fit/fabrication lazily AFTER filtering.
+    params['_exclude_nj'] (set by the mailbox, never by the model) leaves NJ stock out."""
+    agg = _ai_agent_agg_inventory(exclude_nj=True) if params.get('_exclude_nj') else _ai_agent_agg_inventory()
     with _production_lock:
         prods = list(_production_data)
 
@@ -18355,10 +18386,26 @@ def _ai_tool_style_detail(params):
     base = _ai_agent_base(params.get('style'))
     if not base:
         return {'error': 'style required'}
-    agg = _ai_agent_agg_inventory()
+    # The mailbox leaves NJ out unless the email asks about NJ (Dec 1 2026).
+    no_nj = bool(params.get('_exclude_nj'))
+    agg = _ai_agent_agg_inventory(exclude_nj=True) if no_nj else _ai_agent_agg_inventory()
     r = agg.get(base)
     with _inv_lock:
         size_rows = [dict(it) for it in (_inventory.get('items') or []) if _ai_agent_base(it.get('sku')) == base]
+    if no_nj:
+        for s in size_rows:
+            try:
+                _n = max(0, int(s.get('nj') or 0))
+            except (TypeError, ValueError):
+                _n = 0
+            s['nj'] = 0
+            try:
+                s['total_ats'] = int(s.get('total_ats') or 0) - _n
+            except (TypeError, ValueError):
+                pass
+        # A size line whose only stock was NJ has nothing left to show.
+        size_rows = [s for s in size_rows
+                     if any(int(s.get(k) or 0) for k in ('jtw', 'tr', 'dcw', 'qa', 'abfi', 'incoming', 'total_ats'))]
     if not r and not size_rows:
         # Style not in the current feed — still report classification + production
         try:
@@ -18391,9 +18438,12 @@ def _ai_tool_style_detail(params):
                                    'cancel': o.get('cancelDate')})
     except Exception:
         pass
+    _wh_out = {'jtw': r['jtw'], 'tr': r['tr'], 'dcw': r['dcw'], 'qa': r['qa'], 'nj': r.get('nj', 0), 'abfi': r.get('abfi', 0),
+               'total': r['total_warehouse']}
+    if no_nj:
+        _wh_out.pop('nj', None)
     return {'style': base, 'brand': r['brand_abbr'], 'color': color, 'fit': fit, 'fabrication': fab,
-            'category': category, 'warehouse': {'jtw': r['jtw'], 'tr': r['tr'], 'dcw': r['dcw'], 'qa': r['qa'], 'nj': r.get('nj', 0), 'abfi': r.get('abfi', 0),
-            'total': r['total_warehouse']}, 'incoming': r['incoming'], 'total_ats': r['total_ats'],
+            'category': category, 'warehouse': _wh_out, 'incoming': r['incoming'], 'total_ats': r['total_ats'],
             'committed_units': abs(r['committed']), 'allocated_units': abs(r['allocated']),
             'size_variants': [{'sku': s.get('sku'), 'warehouse': (s.get('jtw') or 0) + (s.get('tr') or 0) + (s.get('dcw') or 0) + (s.get('qa') or 0) + (s.get('nj') or 0) + (s.get('abfi') or 0),
                                'incoming': s.get('incoming'), 'total_ats': s.get('total_ats')} for s in size_rows[:40]],
@@ -18402,7 +18452,7 @@ def _ai_tool_style_detail(params):
 
 
 def _ai_tool_brand_summary(params):
-    agg = _ai_agent_agg_inventory()
+    agg = _ai_agent_agg_inventory(exclude_nj=True) if params.get('_exclude_nj') else _ai_agent_agg_inventory()
     brand = (params.get('brand') or '').strip().upper()
     if brand:
         for abbr, full in (BRAND_FULL_NAMES or {}).items():
@@ -20909,6 +20959,369 @@ def _ai_tool_build_line_sheet(params):
     url = f"https://{S3_BUCKET}.s3.us-east-2.amazonaws.com/{quote(key)}"
     return {'download_url': url, 'tabs': summary, 'customer_view': customer_view,
             'note': 'give the user this link as a clickable download'}
+
+
+# ============================================================
+# NJ LINE SHEETS (build_nj_line_sheet, David Dec 1 2026)
+# ============================================================
+# "can you train ATS@versa-docs.com email to be able to fill out NJ warehouse requests in this
+# format? Like showing the sizes in NJ and prepack ... i want it to only give NJ when NJ is
+# specifically requested". The format is the Von Dutch NJ line sheet of Dec 1 2026: a tab per
+# brand with a row per style (photo, color, fit, fabrication, NJ units, the sizes in NJ, each
+# size's own SKU, how the goods are packed, notes), then a By Size tab with a line per size.
+# NJ is admin-only stock, so this sheet is internal and no customer surface builds it. The
+# cell text rules live in nj_line_sheet.py; the pack facts come from the 3PL's daily file.
+NJ_3PL_DROPBOX_DIR = os.environ.get('NJ_3PL_DROPBOX_DIR', '/3PL-Backup/Inventory')
+_NJ_3PL_FILE_RE = re.compile(r'^VEGR_Inventory_(\d{4}-\d{2}-\d{2})\.xlsx$', re.I)
+_NJ_PACK_TTL = 3 * 3600
+_nj_pack_lock = threading.Lock()
+_nj_pack_cache = {'at': 0.0, 'info': None, 'file': None}
+_NJ_STYLE_HEADERS = ['IMAGE', 'SKU', 'Brand', 'Category', 'Color', 'Fit', 'Fabrication', 'NJ Units',
+                     'Sizes in NJ', 'By Size SKUs', 'Size Scale', 'Notes']
+_NJ_SIZE_HEADERS = ['IMAGE', 'SKU', 'Brand', 'Category', 'Color', 'Fit', 'Fabrication', 'Style NJ Units',
+                    'Size', 'Size NJ Units', 'Size SKU', 'Size Scale', 'Notes']
+# The By Size tab's rows are short, so its text columns are wider (one line, not three).
+_NJ_SIZE_WIDTHS = {'Color': 34, 'Fabrication': 48, 'Style NJ Units': 13, 'Size': 11,
+                   'Size NJ Units': 14, 'Size SKU': 32, 'Size Scale': 34, 'Notes': 40}
+
+
+def _nj_dropbox_json(url, body, timeout=20):
+    """POST one Dropbox API call, refreshing the token once on a 401. Returns the JSON."""
+    global _dropbox_token_expires
+    for attempt in (0, 1):
+        token = get_dropbox_token()
+        if not token:
+            raise RuntimeError('no Dropbox token')
+        resp = http_requests.post(url, headers={'Authorization': f'Bearer {token}',
+                                                'Content-Type': 'application/json'},
+                                  json=body, timeout=timeout)
+        if resp.status_code == 401 and attempt == 0:
+            _dropbox_token_expires = 0
+            continue
+        if resp.status_code != 200:
+            raise RuntimeError(f"Dropbox {url.rsplit('/', 1)[-1]} {resp.status_code}: {resp.text[:150]}")
+        return resp.json()
+    raise RuntimeError('Dropbox refused the token twice')
+
+
+def _nj_3pl_pack_info(force=False):
+    """(pack facts by SKU, file name, problem) from the 3PL's newest VEGR_Inventory_<date>.xlsx.
+    Cached 3 hours per worker. A failed refresh keeps the last good copy and says so; with no
+    copy at all the sheet still builds and its Size Scale prints only what KNOWN_PACKS holds."""
+    now = time.time()
+    with _nj_pack_lock:
+        cached = dict(_nj_pack_cache)
+    if not force and cached['info'] is not None and now - cached['at'] < _NJ_PACK_TTL:
+        return cached['info'], cached['file'], None
+    try:
+        got = _nj_dropbox_json('https://api.dropboxapi.com/2/files/list_folder',
+                               {'path': NJ_3PL_DROPBOX_DIR, 'recursive': False, 'limit': 2000})
+        entries = list(got.get('entries') or [])
+        pages = 0
+        while got.get('has_more') and pages < 20:
+            pages += 1
+            got = _nj_dropbox_json('https://api.dropboxapi.com/2/files/list_folder/continue',
+                                   {'cursor': got.get('cursor')})
+            entries.extend(got.get('entries') or [])
+        files = []
+        for e in entries:
+            m = _NJ_3PL_FILE_RE.match(str(e.get('name') or ''))
+            if e.get('.tag') == 'file' and m:
+                files.append((m.group(1), e))
+        if not files:
+            raise RuntimeError(f'no VEGR_Inventory_<date>.xlsx in {NJ_3PL_DROPBOX_DIR}')
+        files.sort(key=lambda x: x[0])
+        entry = files[-1][1]
+        data = _dropbox_download_path(entry.get('path_lower') or entry.get('path_display'), timeout=60)
+        if not data:
+            raise RuntimeError(f"could not download {entry.get('name')}")
+        info = nj_line_sheet.parse_3pl_workbook(data)
+        if not info:
+            raise RuntimeError(f"{entry.get('name')} has no item rows")
+        with _nj_pack_lock:
+            _nj_pack_cache.update(at=now, info=info, file=entry.get('name'))
+        return info, entry.get('name'), None
+    except Exception as e:
+        print(f'  [NJ sheet] 3PL pack file: {e}', flush=True)
+        if cached['info'] is not None:
+            return cached['info'], cached['file'], f'could not refresh the 3PL file, used the earlier copy ({e})'
+        return None, None, str(e)[:200]
+
+
+def _nj_color_ok(color, brand_abbr, color_q):
+    """build_line_sheet's colour filter: solids / fancies buckets, the blue family, or a word."""
+    if not color_q:
+        return True
+    try:
+        bucket = _apo_classify_color(color, brand_abbr)
+    except Exception:
+        bucket = ''
+    if color_q in ('solid', 'solids'):
+        return bucket != 'fancies'
+    if color_q in ('fancy', 'fancies'):
+        return bucket == 'fancies'
+    if color_q in ('blue', 'indigo', 'navy/blue', 'navy blue') and bucket == 'navy':
+        return True
+    return color_q in (color or '').lower() or color_q == bucket
+
+
+def _nj_total_cells(ws, headers, row, values, ftxt, fnum):
+    """One TOTAL row in header colours: every column written so the band is unbroken."""
+    for c, h in enumerate(headers):
+        v = values.get(h)
+        if isinstance(v, tuple):                        # (formula, cached value)
+            ws.write_formula(row, c, v[0], fnum, v[1])
+        elif v is None or v == '':
+            ws.write_blank(row, c, None, ftxt)
+        else:
+            ws.write_string(row, c, str(v), ftxt)
+
+
+def _nj_print_setup(ws, footer):
+    ws.set_landscape()
+    ws.set_paper(1)
+    ws.fit_to_pages(1, 0)
+    ws.repeat_rows(0)
+    ws.set_margins(left=0.3, right=0.3, top=0.5, bottom=0.5)
+    ws.set_footer('&L&8' + footer.replace('&', '&&') + '&R&8Page &P of &N')
+
+
+def _nj_line_sheet_xlsx(tabs, footer):
+    """The workbook: one tab per brand (a row per style, the platform's line sheet look), then
+    By Size (a line per size, the style's photo once per style). Returns xlsx bytes."""
+    from xlsxwriter.utility import xl_col_to_name
+    all_items = [it for t in tabs for it in t['items']]
+    raw = download_images_for_items([{'sku': it['sku'], 'brand_abbr': it['brand_abbr'],
+                                      'brand': it['brand_abbr']} for it in all_items],
+                                    S3_PHOTOS_URL, use_cache=True)
+    photos = {}
+    for i, it in enumerate(all_items):
+        img = raw.get(i)
+        if img and img.get('image_data') is not None:
+            img['image_data'].seek(0)
+            photos[it['sku']] = dict(img, image_bytes=img['image_data'].read())
+
+    def _img(sku):
+        # A fresh stream per picture: the same photo sits on two tabs.
+        p = photos.get(sku)
+        if not p:
+            return None
+        d = {k: v for k, v in p.items() if k != 'image_bytes'}
+        d['image_data'] = BytesIO(p['image_bytes'])
+        return d
+
+    buf = BytesIO()
+    wb = xlsxwriter.Workbook(buf, {'in_memory': True, 'strings_to_formulas': False})
+    wb.set_properties({'title': 'NJ Warehouse Line Sheet', 'author': 'Versa Inventory System'})
+    _tot = {'bold': True, 'font_name': STYLE_CONFIG['font_name'], 'font_size': 11,
+            'bg_color': STYLE_CONFIG['header_bg'], 'border': 1, 'border_color': STYLE_CONFIG['border_color'],
+            'align': 'center', 'valign': 'vcenter', 'text_wrap': True}
+    ftxt = wb.add_format(_tot)
+    fnum = wb.add_format(dict(_tot, num_format='#,##0'))
+    seen = set()
+    for ti, t in enumerate(tabs):
+        ws = wb.add_worksheet(_safe_multi_sheet_name(t['name'], seen, ti))
+        fmts, headers = _setup_worksheet(wb, ws, headers_override=_NJ_STYLE_HEADERS)
+        items = t['items']
+        imgs = {}
+        for i, it in enumerate(items):
+            d = _img(it['sku'])
+            if d:
+                imgs[i] = d
+        last = _write_rows(wb, ws, items, imgs, fmts, headers=headers)
+        for i, it in enumerate(items):
+            # A dress shirt in a dozen neck sizes needs a taller row than the photo does.
+            n_lines = max(str(it.get(k) or '').count('\n') + 1
+                          for k in ('nj_sizes_text', 'nj_size_skus', 'nj_size_scale', 'nj_notes'))
+            if n_lines > 8:
+                ws.set_row(i + 1, round(13.5 * n_lines + 8, 1))
+        sizes_tot = nj_line_sheet.size_totals_text([it['_lines'] for it in items])
+        col = xl_col_to_name(headers.index('NJ Units'))
+        ws.set_row(last + 1, max(30, 15 * (sizes_tot.count('\n') + 1) + 12))
+        _nj_total_cells(ws, headers, last + 1, {
+            'IMAGE': 'TOTAL', 'SKU': f"{len(items)} style{'s' if len(items) != 1 else ''}",
+            'NJ Units': (f'=SUM({col}2:{col}{last + 1})', sum(it['nj_units'] for it in items)),
+            'Sizes in NJ': sizes_tot}, ftxt, fnum)
+        _nj_print_setup(ws, footer)
+
+    ws = wb.add_worksheet(_safe_multi_sheet_name('By Size', seen, len(tabs)))
+    fmts, headers = _setup_worksheet(wb, ws, headers_override=_NJ_SIZE_HEADERS)
+    for c, h in enumerate(headers):
+        if h in _NJ_SIZE_WIDTHS:
+            ws.set_column(c, c, _NJ_SIZE_WIDTHS[h])
+    cols = {h: c for c, h in enumerate(headers)}
+    row = 0
+    for si, it in enumerate(all_items):
+        lines = it['_lines']
+        cf = fmts['even'] if si % 2 else fmts['odd']
+        nf = fmts['num_even'] if si % 2 else fmts['num_odd']
+        row_h = max(30.0, round(112.0 / len(lines), 2))
+        first = row + 1
+        category = _export_category(it['sku'], it['brand_abbr'], it.get('fabrication'))
+        for k, (lab, sku, n) in enumerate(lines):
+            row += 1
+            ws.set_row(row, row_h)
+            vals = {'SKU': it['sku'], 'Brand': it['brand_full'], 'Category': category,
+                    'Color': it.get('color') or '', 'Fit': it.get('fit') or '',
+                    'Fabrication': it.get('fabrication') or '', 'Size': it['_size_names'][k],
+                    'Size NJ Units': n, 'Size SKU': sku}
+            if k == 0:
+                vals.update({'Style NJ Units': it['nj_units'],
+                             'Size Scale': nj_line_sheet.size_scale_short(it.get('nj_size_scale')),
+                             'Notes': it.get('nj_notes') or ''})
+            for h, c in cols.items():
+                if h == 'IMAGE':
+                    continue
+                v = vals.get(h)
+                if h in ('Style NJ Units', 'Size NJ Units') and v is not None:
+                    ws.write_number(row, c, v, nf)
+                elif v is None or v == '':
+                    ws.write_blank(row, c, None, cf)
+                else:
+                    ws.write_string(row, c, str(v), cf)
+        d = _img(it['sku'])
+        if row > first:
+            # one photo cell per style, no inner borders behind the photo
+            ws.merge_range(first, 0, row, 0, '' if d else 'No Image', cf)
+        else:
+            ws.write(first, 0, '' if d else 'No Image', cf)
+        if d:
+            opts = _padded_image_opts(d)
+            block_px = row_h * len(lines) * 96 / 72
+            opts['y_offset'] = opts.get('y_offset', 0) + max(0, (block_px - TARGET_H) / 2)
+            if not opts.get('url'):
+                opts.pop('url', None)
+            ws.insert_image(first, 0, 'img.png', opts)
+    c_style, c_size = xl_col_to_name(cols['Style NJ Units']), xl_col_to_name(cols['Size NJ Units'])
+    total = sum(it['nj_units'] for it in all_items)
+    ws.set_row(row + 1, 25)
+    _nj_total_cells(ws, headers, row + 1, {
+        'IMAGE': 'TOTAL', 'SKU': f"{len(all_items)} style{'s' if len(all_items) != 1 else ''}",
+        'Style NJ Units': (f'=SUM({c_style}2:{c_style}{row + 1})', total),
+        'Size NJ Units': (f'=SUM({c_size}2:{c_size}{row + 1})', total)}, ftxt, fnum)
+    _nj_print_setup(ws, footer)
+    wb.close()
+    return buf.getvalue()
+
+
+def _ai_tool_build_nj_line_sheet(params):
+    """build_nj_line_sheet: an internal Excel of NJ warehouse stock only, in the Dec 1 2026
+    Von Dutch NJ sheet's format. NJ units = the feed's nj per SKU (the 3PL's available units,
+    negatives never count); sizes and packs per style; the 3PL's own file says how it is packed."""
+    params = params or {}
+    with _inv_lock:
+        feed = list(_inventory.get('items') or [])
+    nj_lines = {}
+    for it in feed:
+        try:
+            n = int(it.get('nj') or 0)
+        except (TypeError, ValueError):
+            continue
+        if n <= 0:
+            continue
+        sku = str(it.get('sku') or '').strip().upper()
+        base = _ai_agent_base(sku)
+        if base:
+            nj_lines.setdefault(base, []).append((nj_line_sheet.size_label(sku, base), sku, n))
+    if not nj_lines:
+        return {'error': 'the inventory feed shows no NJ stock right now'}
+    min_units = max(0, _pres_int(params.get('min_units')))
+    agg = _ai_agent_agg_inventory()
+    not_in_nj = []
+    if params.get('skus'):
+        picked, seen_b = [], set()
+        for s in params.get('skus') or []:
+            b = _ai_agent_base(str(s or '').strip().upper())
+            if not b or b in seen_b:
+                continue
+            seen_b.add(b)
+            if b in nj_lines and b in agg:
+                picked.append(agg[b])
+            else:
+                not_in_nj.append(b)
+    else:
+        filt = {k: params.get(k) for k in ('brands', 'brand', 'category', 'fabric_codes', 'search',
+                                           'customer_prefixes') if params.get(k)}
+        filt['stock'] = 'any'
+        rows, _ = _ai_agent_filter(filt)
+        picked = [r for r in rows if r['style'] in nj_lines]
+    color_q = (params.get('color') or '').strip().lower() or None
+    pack, pack_file, pack_problem = _nj_3pl_pack_info()
+    pack = pack or {}
+    styles, below_min = [], []
+    for r in picked:
+        base = r['style']
+        lines = sorted(nj_lines[base], key=lambda x: nj_line_sheet.size_sort_key(x[0]))
+        units = sum(n for _l, _s, n in lines)
+        if min_units and units < min_units:
+            below_min.append(base)
+            continue
+        color, fit, fab = _ai_agent_enrich(r)
+        if not _nj_color_ok(color, r['brand_abbr'], color_q):
+            continue
+        bkey = _pres_card_brand(base, r['brand_abbr'])
+        bname = _pres_brand_name(bkey)
+        if bname == bkey and bkey.isalpha() and len(bkey) > 4:
+            bname = bkey.title()            # ARCHITECT, BUFFALO: a feed code with no platform name
+        styles.append({'sku': base, 'brand_abbr': r['brand_abbr'], 'brand_key': bkey,
+                       'brand_full': bname, 'color': color, 'fit': fit,
+                       'fabrication': fab, 'nj_units': units, '_lines': lines,
+                       '_size_names': [nj_line_sheet.display_size(l, pack.get(s), base) for l, s, _n in lines],
+                       'committed': r.get('committed') or 0, 'allocated': r.get('allocated') or 0})
+    if not styles:
+        out = {'error': 'no NJ stock matched these filters'}
+        if not_in_nj:
+            out['skus_not_in_nj'] = not_in_nj
+        if below_min:
+            out['styles_below_min_units'] = below_min
+        return out
+    bases = {s['sku'] for s in styles}
+    for s in styles:
+        s['nj_sizes_text'] = nj_line_sheet.sizes_text(s['_lines'], pack, s['sku'])
+        s['nj_size_skus'] = nj_line_sheet.size_skus_text(s['_lines'])
+        s['nj_size_scale'] = nj_line_sheet.size_scale(s['sku'], s['_lines'], pack)
+        s['nj_notes'] = nj_line_sheet.style_notes(s['_lines'], nj_line_sheet.twins_of(s['sku'], bases),
+                                                  s['committed'], s['allocated'])
+    by_brand = OrderedDict()
+    for s in sorted(styles, key=lambda x: (-x['nj_units'], x['sku'])):
+        by_brand.setdefault(s['brand_key'], []).append(s)
+    ordered = sorted(by_brand.items(), key=lambda kv: (-sum(x['nj_units'] for x in kv[1]), kv[0]))
+    tabs = [{'name': f"{items[0]['brand_full']} NJ", 'items': items} for _k, items in ordered]
+    now = _pres_now_et()
+    footer = f'NJ warehouse stock, {now:%b} {now.day}, {now.year}'
+    xl = _nj_line_sheet_xlsx(tabs, footer)
+    default = f"{tabs[0]['items'][0]['brand_full']} NJ Line Sheet" if len(tabs) == 1 else 'NJ Warehouse Line Sheet'
+    fname = re.sub(r'[^A-Za-z0-9 _.-]+', '', str(params.get('filename') or default)).strip() or default
+    key = f"claude uploaded/{fname} {datetime.now().strftime('%Y-%m-%d %H%M%S')}.xlsx"
+    get_s3().put_object(Bucket=S3_BUCKET, Key=key, Body=xl,
+                        ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    from urllib.parse import quote
+    url = f"https://{S3_BUCKET}.s3.us-east-2.amazonaws.com/{quote(key)}"
+    # Pieces the 3PL still holds for these styles that are on its own open orders: in the
+    # building, not free, and not counted (the feed's NJ is the 3PL's available).
+    held = {}
+    for sku, rec in pack.items():
+        oh, av = rec.get('on_hand'), rec.get('available')
+        if oh is not None and av is not None and oh > av and _ai_agent_base(sku) in bases:
+            held[sku] = oh - av
+    out = {'download_url': url, 'format': 'xlsx',
+           'tabs': [{'tab': t['name'], 'styles': len(t['items']),
+                     'nj_units': sum(x['nj_units'] for x in t['items'])} for t in tabs] + [
+               {'tab': 'By Size', 'lines': sum(len(s['_lines']) for s in styles)}],
+           'total_styles': len(styles), 'total_nj_units': sum(s['nj_units'] for s in styles),
+           'nj_units_are': "the 3PL's available units: on hand minus its own open orders",
+           'pack_source': pack_file or None,
+           'note': ('Internal sheet: NJ is admin-only stock, never send it to a customer. '
+                    'Give the user this link as a clickable download.')}
+    if pack_problem:
+        out['pack_problem'] = pack_problem
+    if held:
+        out['pieces_on_3pl_open_orders_not_counted'] = held
+    if not_in_nj:
+        out['skus_not_in_nj'] = not_in_nj
+    if below_min:
+        out['styles_below_min_units'] = below_min
+    return out
 
 
 # ============================================================
@@ -24092,6 +24505,27 @@ _AI_AGENT_TOOLS = [
              'limit': {'type': 'integer'}}}},
          'customer_view': {'type': 'boolean'}, 'filename': {'type': 'string'}},
          'required': ['tabs']}},
+    {'name': 'build_nj_line_sheet',
+     'description': ("Build an INTERNAL Excel line sheet of NJ warehouse stock only. NJ is the New Jersey 3PL "
+                     "warehouse in Edison: restricted stock, used last, never on a customer sheet or deck. Use "
+                     "this ONLY when the user specifically asks for NJ ('Von Dutch in NJ', 'everything in the NJ "
+                     "warehouse', 'an NJ line sheet'); never offer NJ stock otherwise. One tab per brand with a "
+                     "row per style: photo, color, fit, fabrication, NJ units, the sizes in NJ with their units, "
+                     "each size's own SKU, and how the goods are packed (prepack or by size, pieces per carton, "
+                     "the prepack size scale when it is on file), plus notes (sizes that are gone, the same "
+                     "design under another customer prefix, committed or allocated units on the style); then a "
+                     "By Size tab with one line per size. NJ units are what the 3PL has free: on hand minus its "
+                     "own open orders. Filters work like query_inventory (brands, category, fabric_codes, color, "
+                     "search, customer_prefixes), or skus for an exact list of styles; min_units is the fewest NJ "
+                     "units a style may have. For NJ stock use this tool, not build_line_sheet. Returns "
+                     "download_url; takes up to a minute."),
+     'input_schema': {'type': 'object', 'properties': {
+         'brands': {'type': 'array', 'items': {'type': 'string'}},
+         'category': {'type': 'string'}, 'fabric_codes': {'type': 'array', 'items': {'type': 'string'}},
+         'color': {'type': 'string'}, 'search': {'type': 'string'},
+         'customer_prefixes': {'type': 'array', 'items': {'type': 'string'}},
+         'skus': {'type': 'array', 'items': {'type': 'string'}},
+         'min_units': {'type': 'integer'}, 'filename': {'type': 'string'}}}},
     {'name': 'list_style_numbers',
      'description': ("ONE call listing base style numbers with color and lifetime units sold - use this INSTEAD of "
                      "paging query_inventory whenever you need a whole program: 'every DKNY knit ever', 'all Nautica "
@@ -24223,6 +24657,7 @@ _AI_AGENT_TOOL_FNS = {
     'colour_sales_lookup': _ai_tool_colour_sales,
     'build_sales_sheet': _ai_tool_build_sales_sheet,
     'build_line_sheet': _ai_tool_build_line_sheet,
+    'build_nj_line_sheet': _ai_tool_build_nj_line_sheet,
     'build_presentation': _ai_tool_build_presentation,
     'build_allocation_sheet': _ai_tool_build_allocation_sheet,
     'list_style_numbers': _ai_tool_list_style_numbers,
@@ -24235,7 +24670,9 @@ _AI_AGENT_ADMIN_FLAG_TOOLS = {'build_presentation'}
 
 
 def _ai_agent_tool_input(name, raw, admin_ok):
-    params = {k: v for k, v in (raw or {}).items() if k != '_admin_ok'} if isinstance(raw, dict) else {}
+    # Every '_' key is the server's to set (_admin_ok, the mailbox's _exclude_nj, the line
+    # sheet's _category_group): none is in a tool schema, and the model can never send one.
+    params = {k: v for k, v in (raw or {}).items() if not str(k).startswith('_')} if isinstance(raw, dict) else {}
     if name in _AI_AGENT_ADMIN_FLAG_TOOLS:
         params['_admin_ok'] = bool(admin_ok)
     return params
@@ -24255,6 +24692,7 @@ COLOUR MIX IN PAST SALES: for ANY question about how many White Solids, Black So
 CURATED SELECTIONS: when a request needs styles no single filter expresses (e.g. several specific colors in one tab), query_inventory FIRST, pick the exact styles from the results yourself, then pass them as an explicit style list — build_line_sheet tabs[].skus. Never ask the user to paste style numbers you can look up.
 MINIMUMS: when the user asks for a minimum quantity ("36 pc minimum", "only styles with 500+ available"), pass min_units on every build_line_sheet tab and on build_presentation. They apply it to the ATS they print. query_inventory's min_units counts stock before committed and allocated come out, so a style it returns can have less available than the minimum, even 0: never quote one as meeting an ATS minimum on that filter alone.
 ONE CUSTOMER'S BOOKED, ON-ORDER AND SHIPPED GOODS: "booked", "allocated", "allocations", "set aside" or "booked goods" means the customer's open allocations on the APO file (no customer PO yet); "on order" means their open POs; "shipped", "sold" or "what went out" means invoices plus shipments awaiting invoice. A customer's brand ("Ross Von Dutch", "Burlington's Nautica") is the customer plus brands, never a style search. Presentations, print-outs and decks: build_presentation source 'allocations', 'open_orders' or 'shipped' for one of them, or source 'account' for several in ONE deck (sections narrows it). Line sheets and Excel: build_allocation_sheet for booked goods; build_sales_sheet with include ['allocated','on_order','invoiced','shipped_pending'] when booked goods and past selling go in one workbook. Do not decide that a customer has no POs or no allocations from memory or from a style search: run the tool with customer and brands. Example: "print me out what's on order and already shipped for Ross Von Dutch and also the spring booked goods" = build_presentation {source:'account', customer:'Ross', brands:['VD']}. Never mention substitute allocations in a reply (a reply can reach the buyer); name any style_mismatches in one line, they are internal data to fix.
+NJ WAREHOUSE: NJ is the New Jersey 3PL warehouse in Edison, restricted stock that is used last. Bring NJ up only when the user asks about NJ. When they want NJ stock as a line sheet, spreadsheet or Excel ("Von Dutch in NJ", "a line sheet of everything in NJ"), use build_nj_line_sheet (NJ units, the sizes in NJ, each size's SKU and the carton pack), never build_line_sheet. It is an internal sheet: never offer to send it to a customer.
 CATEGORIES: "by category" means the categories of the sheet's Category column: Dress Shirts, Sportswear, Dress Pants, Shorts, Blazers, Vests, Shirt & Tie Sets, Accessories. A line sheet "by category" is ONE build_line_sheet tab with split_by_category:true; "by category by brand", "each brand by category" or "a tab per brand per category" adds split_by_brand:true to that same tab. The long_sleeve and short_sleeve categories are DRESS SHIRTS only; polos, tees and other sportswear are Sportswear. Split sportswear into short and long sleeve ONLY when the user asks for it: split_sleeve:["sportswear"] on the tab, or category sportswear_short_sleeve / sportswear_long_sleeve when they want one sleeve only ("short sleeve polos"). The sleeve comes from the style number's fit code, the two letters before the last letter: SS = short sleeve, SL = long sleeve.
 """
 
@@ -24436,7 +24874,7 @@ _MCP_PROTOCOL_VERSION = '2025-06-18'
 
 _MCP_INSTRUCTIONS = """Versa Group live inventory connector. Versa is a men's apparel manufacturer/reseller (Nautica, DKNY, Chaps, U.S. Polo Assn., Von Dutch, and ~20 more brands).
 Conventions: styles are SKUs shaped [CUSTOMER 2][BRAND 2][FABRIC 2][SERIAL 3][FIT 2][COLLAR 1]; a base style is the part before any -size suffix. Warehouse = stock on hand now (JTW/TR/DCW/QA/NJ). Incoming/overseas = on production order. Total ATS = available to sell. committed/allocated come back as positive magnitudes already deducted from ATS. NT is Nautica overflow (NT 201 and NA 201 are DIFFERENT styles).
-Use query_inventory for any quantity/availability question (totals cover all matches even when rows truncate), style_detail for one style, brand_summary for rollups, open_orders_lookup for customer demand and dollars, past_orders_lookup for order history from the daily order-book archive since Jun 2026 (each PO that left the book has a status: invoiced, shipped and awaiting invoice as an estimate, not confirmed yet, moved to another PO, or left without shipping; only shipped POs count), sales_history_lookup for INVOICED sales going back to Nov 2019 (real invoice dates and shipped quantities; the ground truth for what shipped). Both answer with invoices_through and history_label: always state the invoice cut-off with past numbers, and call anything after it an estimate. Dropship is never in this archive: it is only in the invoices. build_sales_sheet to turn one customer's past selling + open orders into a downloadable Excel sales sheet with photos, build_line_sheet to produce a current-inventory Excel with photos (both return a download URL; each takes up to a minute). build_presentation produces a print-ready PDF PRESENTATION of photo cards (brand logo on top, 8 cards per page, a new page per brand) for warehouse stock, overseas stock, one customer's open orders, one customer's BOOKED goods (source allocations: open APO allocations, no PO yet), what one customer was shipped and when (source shipped), or all of that for one customer in one deck with a summary page (source account); it also returns a download URL and takes up to a minute or two. build_allocation_sheet makes the Excel line sheet of one customer's booked goods, a tab per brand. A customer's brand ("Ross Von Dutch") is customer plus brands on every one of these tools, never a style search. Whenever the user says presentation, presentation format, deck, print-out or photo cards, use build_presentation, never build_line_sheet."""
+Use query_inventory for any quantity/availability question (totals cover all matches even when rows truncate), style_detail for one style, brand_summary for rollups, open_orders_lookup for customer demand and dollars, past_orders_lookup for order history from the daily order-book archive since Jun 2026 (each PO that left the book has a status: invoiced, shipped and awaiting invoice as an estimate, not confirmed yet, moved to another PO, or left without shipping; only shipped POs count), sales_history_lookup for INVOICED sales going back to Nov 2019 (real invoice dates and shipped quantities; the ground truth for what shipped). Both answer with invoices_through and history_label: always state the invoice cut-off with past numbers, and call anything after it an estimate. Dropship is never in this archive: it is only in the invoices. build_sales_sheet to turn one customer's past selling + open orders into a downloadable Excel sales sheet with photos, build_line_sheet to produce a current-inventory Excel with photos (both return a download URL; each takes up to a minute). build_presentation produces a print-ready PDF PRESENTATION of photo cards (brand logo on top, 8 cards per page, a new page per brand) for warehouse stock, overseas stock, one customer's open orders, one customer's BOOKED goods (source allocations: open APO allocations, no PO yet), what one customer was shipped and when (source shipped), or all of that for one customer in one deck with a summary page (source account); it also returns a download URL and takes up to a minute or two. build_allocation_sheet makes the Excel line sheet of one customer's booked goods, a tab per brand. A customer's brand ("Ross Von Dutch") is customer plus brands on every one of these tools, never a style search. Whenever the user says presentation, presentation format, deck, print-out or photo cards, use build_presentation, never build_line_sheet. build_nj_line_sheet makes an internal Excel of NJ warehouse stock only (NJ units, the sizes in NJ, each size's SKU and the carton pack); use it only when the user asks about NJ."""
 
 
 def _mcp_rpc_result(rid, result):

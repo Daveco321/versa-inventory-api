@@ -454,7 +454,7 @@ ANSWERING BY EMAIL
 You are answering an EMAIL, not the platform chat. There is no UI to drive and no JSON envelope: what you write IS the body of the reply.
 Write simple HTML: <p>, <b>, <br>, <ul>/<li>, <a href>. No markdown, no <html>/<head>/<body> wrapper, no CSS, no tables wider than about six columns. Do not use em dashes; split the sentence instead.
 Lead with one sentence that answers the question, then the detail. Keep it to the length of an email, not a report.
-Everything you build here is CUSTOMER VIEW, always, and by-size rows never appear. Do not offer an internal or admin version; it is not available from this mailbox.
+Everything you build here is CUSTOMER VIEW, always, and by-size rows never appear. Do not offer an internal or admin version; it is not available from this mailbox. The one exception is the NJ line sheet, and only when the NJ section below says the sender asked about NJ.
 A line sheet you build here shows availability PER WAREHOUSE: JTW, TR, DCW and QA columns that add up to Warehouse ATS. If the result names styles where the warehouse had to be inferred, say so in one line and name them.
 Every file a tool builds is attached to this reply automatically. Say in one line that it is attached AND keep the <a href> link in the body, because a very large file is sent as a link only.
 The sender wrote in their own words and may be vague. Make the obvious call, do it, and say what you assumed in one line. Never reply asking them to supply parameters you could choose yourself.
@@ -484,7 +484,48 @@ _TIER_NOTES = {
 }
 
 
-def _email_tool_fns():
+# NJ only when the email asks for it (David, Dec 1 2026: "i want it to only give NJ when NJ is
+# specifically requested"). NJ is the New Jersey 3PL in Edison, which staff also call Allen's
+# warehouse. The test reads the subject and the NEWEST message only, never the quoted thread.
+_NJ_ASK = re.compile(r"\bNJ\b|\bnew\s+jersey\b|\bedison\b|\ballen'?s\s+warehouse\b", re.I)
+_QUOTED_THREAD = re.compile(
+    r"(?im)^[ \t]*(?:"
+    r"on\s[^\n]{0,300}(?:\n[^\n]{0,300})?\bwrote:[ \t]*$"           # Gmail / Apple Mail
+    r"|-{2,}\s*original message\s*-{2,}"                              # Outlook (old)
+    r"|from:[^\n]*\n(?:[^\n]*\n){0,4}?[ \t]*(?:sent|date):"           # Outlook header block
+    r"|_{8,}[ \t]*$"                                                  # Outlook divider
+    r"|>)")
+
+
+def _newest_part(text):
+    """The newest message of an email: everything above the first quoted-thread marker."""
+    text = str(text or '')
+    m = _QUOTED_THREAD.search(text)
+    head = text[:m.start()] if m else text
+    return head if head.strip() else text
+
+
+def _nj_requested(subject, text):
+    """True when the subject or the newest message names NJ. Only then does the mailbox
+    show NJ stock or offer the NJ line sheet."""
+    subj = re.sub(r'(?i)^\s*(?:(?:re|fwd?|fw)\s*:\s*)+', '', str(subject or ''))
+    return bool(_NJ_ASK.search(subj) or _NJ_ASK.search(_newest_part(text)))
+
+
+_NJ_ON = """
+NJ (the sender asked about NJ)
+NJ is the New Jersey 3PL warehouse in Edison: restricted stock, used last. The sender's email names it, so NJ stock is open to you for this answer.
+For NJ stock as a line sheet, spreadsheet or Excel, or a list of what is in NJ, use build_nj_line_sheet. It shows only NJ units, the sizes in NJ, each size's own SKU and how the goods are packed (prepack or by size, pieces per carton, the prepack scale when it is on file). Never answer an NJ request with build_line_sheet: those sheets never show NJ.
+In the reply give the styles and NJ units per brand from the result, say in one line that the sheet is internal, and say in one line if the result lists pieces on 3PL open orders (they are in the building but not free). If the email also asks for stock outside NJ, answer that part with the usual tools.
+"""
+
+_NJ_OFF = """
+NJ
+The sender did not ask about NJ (the New Jersey 3PL warehouse in Edison). Never mention NJ or NJ stock, and never offer an NJ sheet. Your tools already leave NJ out of every number.
+"""
+
+
+def _email_tool_fns(nj_ok=False):
     """The mailbox's own tool implementations.
 
     A line sheet asked for BY EMAIL comes back broken out per warehouse: JTW,
@@ -493,10 +534,21 @@ def _email_tool_fns():
     combined column they have always had (David, Sep 18 2026), so the same
     request through those surfaces produces the same file it did yesterday.
 
+    nj_ok (David, Dec 1 2026): only an email that asks about NJ sees NJ. Without it the
+    stock tools answer as if the NJ warehouse did not exist and the NJ line sheet refuses.
+
     Done by wrapping the shared function rather than by checking who is asking
     inside the data layer: a number must not mean different things depending on
     which person triggered it."""
     fns = dict(_HOOKS.get('tool_fns') or {})
+    if not nj_ok:
+        for name in ('query_inventory', 'style_detail', 'brand_summary'):
+            fn = fns.get(name)
+            if fn is not None:
+                fns[name] = (lambda f: lambda params: f({**(params or {}), '_exclude_nj': True}))(fn)
+        if 'build_nj_line_sheet' in fns:
+            fns['build_nj_line_sheet'] = lambda params: {
+                'error': 'NJ stock is only shared when the email asks for NJ.'}
     # Customer view, always. A sheet that leaves this mailbox is a sheet someone
     # forwards to a customer, so it must never carry committed, allocated, NJ or
     # ABFI (David, Sep 18 2026). The model cannot opt out of it.
@@ -563,13 +615,13 @@ def _addr(value):
     return (parseaddr(str(value or ''))[1] or '').strip().lower()
 
 
-def _build_system(ident, cfg):
+def _build_system(ident, cfg, nj_ok=False):
     who = ident.get('name') or ident['email']
     return ('You are the Versa Group inventory assistant, answering a request that arrived by email '
             f'from {who} <{ident["email"]}>. Answer using the live tools. Be concise and concrete; '
             'cite real numbers from tool results. '
             + _TIER_NOTES.get(ident['tier'], '')
-            + _HOOKS['guidance_core'] + _EMAIL_TAIL)
+            + _HOOKS['guidance_core'] + _EMAIL_TAIL + (_NJ_ON if nj_ok else _NJ_OFF))
 
 
 # ── Reading the incoming message ─────────────────────────────────────────────
@@ -760,14 +812,18 @@ def _compose_answer(ident, subject, text, cfg, collect=True):
     and the dry run, so a dry run proves exactly what an email would get."""
     prompt = (f'Subject: {subject}\n\n{text}' if text else f'Subject: {subject}')
     convo = [{'role': 'user', 'content': prompt}]
-    system = [{'type': 'text', 'text': _build_system(ident, cfg),
+    # NJ only when this email asks for it (David, Dec 1 2026).
+    nj_ok = _nj_requested(subject, text)
+    system = [{'type': 'text', 'text': _build_system(ident, cfg, nj_ok),
                'cache_control': {'type': 'ephemeral'}}]
     admin_ok = ident['tier'] == 'admin'
     tools = _HOOKS['tools'] if admin_ok else [t for t in _HOOKS['tools']
                                               if t['name'] not in _HOOKS['admin_tools']]
+    if not nj_ok:
+        tools = [t for t in tools if t['name'] != 'build_nj_line_sheet']
     run = _HOOKS['agent_run'](_HOOKS['agent_client'](), convo, system, tools,
                               _HOOKS['model'](), 8192, admin_ok, label='EmailAgent',
-                              tool_fns=_email_tool_fns())
+                              tool_fns=_email_tool_fns(nj_ok))
     answer = (run.get('final_text') or '').strip()
     # The shared loop formats a refusal as the platform's JSON envelope.
     if answer.startswith('{'):

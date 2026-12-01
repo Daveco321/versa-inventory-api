@@ -985,10 +985,14 @@ class WarehouseBreakdownScopeTests(unittest.TestCase):
         self.assertNotIn('warehouse_breakdown', original)
 
     def test_every_other_tool_is_passed_through_untouched(self):
-        marker = object()
-        EA._HOOKS['tool_fns'] = {'build_line_sheet': lambda p: None, 'query_inventory': marker}
+        marker, other = object(), object()
+        EA._HOOKS['tool_fns'] = {'build_line_sheet': lambda p: None, 'query_inventory': marker,
+                                 'open_orders_lookup': other}
         self.addCleanup(EA._HOOKS.pop, 'tool_fns', None)
-        self.assertIs(marker, EA._email_tool_fns()['query_inventory'])
+        # An email that asks about NJ gets the shared stock tools as they are.
+        self.assertIs(marker, EA._email_tool_fns(True)['query_inventory'])
+        # Any other email: only the three stock tools change, to leave NJ out (Dec 1 2026).
+        self.assertIs(other, EA._email_tool_fns()['open_orders_lookup'])
 
     def test_a_missing_line_sheet_tool_is_not_an_error(self):
         EA._HOOKS['tool_fns'] = {'query_inventory': lambda p: None}
