@@ -131,6 +131,12 @@ class EmailTests(unittest.TestCase):
                           'AMZZ3: only S 2 and L 4 cartons free at Transcal.',
                           'AMZZ4 prepacks: only 3 free at Transcal.'], M.waiting_lines({'held': held}))
 
+    def test_restocked_sizes_are_named(self):
+        plan = {'restocks': [{'base': 'AMZZ1', 'size': 'LT'}, {'base': 'AMZZ1', 'size': 'M'}, {'base': 'AMZZ2', 'size': 'S'}]}
+        self.assertEqual('Restocks sizes that ran out. Amazon lists them as Inactive until the stock arrives: '
+                         'AMZZ1 M, LT; AMZZ2 S.', M.restock_line(plan))
+        self.assertEqual('', M.restock_line({}))
+
     def test_html_is_escaped(self):
         _s, body, _t = self.email(meta_for=lambda b: {'brand': 'A&B <x>'})
         self.assertIn('A&amp;B &lt;x&gt;', body)

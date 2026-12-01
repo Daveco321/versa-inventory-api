@@ -25857,7 +25857,10 @@ try:
 
     def _amz_stock_rows():
         """AM rows: units available at Transcal and the units held for anyone but Amazon (open
-        orders plus other customers' APO). Amazon's own APO is its supply, never a hold."""
+        orders plus other customers' APO). Amazon's own APO is its supply, never a hold, and it
+        only ever offsets allocations: it can never free units committed to an open order (David,
+        Dec 1 2026: "make sure it knows not to take units that are allocated or committed against").
+        A hold larger than its own row's stock comes off the style's other rows in the planner."""
         items = list(_inventory.get('items') or [])
         with _apo_lock:
             apo = list(_apo_data or [])
@@ -25871,8 +25874,9 @@ try:
             sku = _amz_skus.norm_sku(r.get('sku'))
             if not sku.startswith(_amz_skus.AMAZON_PREFIX):
                 continue
-            hold = abs(_amz_int(r.get('committed'))) + abs(_amz_int(r.get('allocated'))) - amazon_apo.get(sku, 0)
-            rows.append(_amz_planner.StockRow(sku, _amz_int(r.get('tr')), max(0, hold)))
+            others_allocated = max(0, abs(_amz_int(r.get('allocated'))) - amazon_apo.get(sku, 0))
+            hold = abs(_amz_int(r.get('committed'))) + others_allocated
+            rows.append(_amz_planner.StockRow(sku, _amz_int(r.get('tr')), hold))
         return rows
 
     def _amz_prepack_resolver():

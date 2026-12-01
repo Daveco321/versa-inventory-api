@@ -248,10 +248,23 @@ def failure_email(plan, when=None, error='', ref=None):
     return subject, body, '\n\n'.join(lines)
 
 
+def restock_line(plan):
+    """One sentence naming the sizes this shipment brings back: Amazon lists an FBA size as
+    Inactive once it runs out, and the agent restocks it anyway (David, Dec 1 2026)."""
+    by = {}
+    for r in plan.get('restocks') or []:
+        by.setdefault(r['base'], []).append(r['size'])
+    if not by:
+        return ''
+    parts = [f"{b} {', '.join(sorted(set(sizes), key=K.size_rank))}" for b, sizes in by.items()]
+    return ('Restocks sizes that ran out. Amazon lists them as Inactive until the stock arrives: '
+            + '; '.join(parts) + '.')
+
+
 def _heads_up(plan, meta_for):
     """Styles about to run out at Amazon that this shipment cannot fill: every free carton at
-    Transcal is already on it."""
-    out = []
+    Transcal is already on it. The sizes it brings back come first."""
+    out = [x for x in (restock_line(plan),) if x]
     for st in plan.get('styles') or []:
         days = st.get('days_left')
         if days is None or days >= 30:

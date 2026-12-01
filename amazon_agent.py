@@ -297,23 +297,26 @@ class Agent:
         ready = self.inbound.ready_window_start(now)
         notes = [note] if note else []
         try:
-            if plan['cartons']:
-                prop['drafts'].append(self.inbound.create_draft(
-                    client, f'Versa agent {ref}', s['source_address'], plan['cartons'], spec, ready,
-                    min_identical=P.min_cartons(s.get('planner'))))
+            draft, plan = self._create(client, s, plan, 'cartons', f'Versa agent {ref}', spec, ready, notes,
+                                       min_identical=P.min_cartons(s.get('planner')))
+            if draft:
+                prop['drafts'].append(draft)
             if plan.get('leftovers'):
                 try:
-                    prop['drafts'].append(self.inbound.create_draft(
-                        client, f'Versa agent {ref} leftovers', s['source_address'], plan['leftovers'], spec, ready,
-                        min_identical=1, free_only=False))
+                    draft, plan = self._create(client, s, plan, 'leftovers', f'Versa agent {ref} leftovers', spec, ready,
+                                               notes, min_identical=1, free_only=False)
+                    if draft:
+                        prop['drafts'].append(draft)
                 except Exception as e:
                     if not prop['drafts']:
                         raise
                     plan, _kept, _moved = _trim(plan, set(), {}, no_leftovers=True)   # the $0 shipment still goes
-                    prop.update(plan=_compact(plan), totals=plan['totals'])
                     notes.append('The leftover shipment could not be set up at Amazon, so this is only the '
                                  f'shipment with no placement fee. Amazon said: {M.amazon_reason(e)}')
                     self._log(st, now, 'leftovers_failed', str(e))
+            if not prop['drafts']:
+                raise _inbound_module.InboundError('plan', 'Amazon would not take any of the cartons')
+            prop.update(plan=_compact(plan), totals=plan['totals'])
         except Exception as e:                      # Amazon would not set it up: tell David, keep nothing open
             for d in prop['drafts']:
                 try:
@@ -342,6 +345,24 @@ class Agent:
         self._log(st, now, 'proposed', f"{ref}: {plan['totals']['cartons']} cartons, {plan['totals']['units']} units")
         self._save(st)
         return {'status': 'proposed', 'ref': ref, 'totals': plan['totals'], 'email': ok}
+
+    def _create(self, client, s, plan, which, name, spec, ready, notes, **kw):
+        """(draft or None, plan) for one part of the plan ('cartons' = the $0 shipment, 'leftovers').
+        When Amazon will not take some seller SKUs at all (a closed listing, not just one that ran
+        out), their cartons are left out, the email says so, and Amazon is asked again."""
+        last = None
+        for _ in range(3):
+            part = plan.get(which) or []
+            if not part:
+                return None, plan
+            try:
+                return self.inbound.create_draft(client, name, s['source_address'], part, spec, ready, **kw), plan
+            except _inbound_module.RefusedSkus as e:
+                last = e
+                plan = _without_skus(plan, set(e.skus))
+                notes.append(f"Amazon would not take {', '.join(e.skus)}, so those cartons were left out. "
+                             f'Amazon said: {M.amazon_reason(e)}')
+        raise last
 
     def _proposal_email(self, s, plan, now, ref, drafts, note=None):
         """The proposal email from a plan and its unconfirmed Amazon drafts (none: a preview)."""
@@ -690,17 +711,38 @@ def _all_cartons(plan):
     return list(plan.get('cartons') or []) + list(plan.get('leftovers') or [])
 
 
+def _without_skus(plan, skus):
+    """The plan without every carton that holds one of these seller SKUs (whole carton types go,
+    so the $0 shipment keeps 5+ identical cartons of every type that stays)."""
+    keep = lambda cs: [c for c in cs if not (set(c.contents) & skus)]
+    new, _kept, _moved = _trim(dict(plan, cartons=keep(plan['cartons']), leftovers=keep(plan.get('leftovers') or [])),
+                               set(), {})
+    return new
+
+
+def _restocks_of(styles):
+    """[{'base', 'size', 'sku'}] for the sizes these styles send to an Amazon listing that ran out."""
+    out, seen = [], set()
+    for st in styles:
+        for ln in st.get('lines') or []:
+            key = (st['base'], ln.get('size'))
+            if ln.get('restock') and key not in seen:
+                seen.add(key)
+                out.append({'base': st['base'], 'size': ln.get('size'), 'sku': ln.get('amazon_sku')})
+    return out
+
+
 def _compact(plan):
     """A plan that survives JSON: cartons as [warehouse SKU, contents]."""
     return {'styles': plan['styles'], 'totals': plan['totals'], 'held': plan.get('held') or [],
-            'min_cartons': plan.get('min_cartons'),
+            'min_cartons': plan.get('min_cartons'), 'restocks': plan.get('restocks') or [],
             'cartons': [[c.warehouse_sku, c.contents] for c in plan['cartons']],
             'leftovers': [[c.warehouse_sku, c.contents] for c in plan.get('leftovers') or []]}
 
 
 def _expand(compact):
     return {'styles': compact['styles'], 'totals': compact['totals'], 'held': compact.get('held') or [],
-            'min_cartons': compact.get('min_cartons'),
+            'min_cartons': compact.get('min_cartons'), 'restocks': compact.get('restocks') or [],
             'cartons': [T.Carton(w, c) for w, c in compact['cartons']],
             'leftovers': [T.Carton(w, c) for w, c in compact.get('leftovers') or []], 'skipped': []}
 
@@ -788,5 +830,5 @@ def _trim(plan, drops, caps, minimum=1, no_leftovers=False):
         styles.append(new)
     every = keep_free + keep_left
     return ({'styles': styles, 'cartons': keep_free, 'leftovers': keep_left, 'skipped': [],
-             'held': plan.get('held') or [], 'min_cartons': plan.get('min_cartons'),
+             'held': plan.get('held') or [], 'min_cartons': plan.get('min_cartons'), 'restocks': _restocks_of(styles),
              'totals': {'styles': len(styles), 'cartons': len(every), 'units': sum(c.units for c in every)}}, kept, moved)

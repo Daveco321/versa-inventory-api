@@ -61,6 +61,21 @@ class RuleError(InboundError):
     rule = True
 
 
+class RefusedSkus(InboundError):
+    """Amazon would not take these seller SKUs into a plan (for example a listing that is closed,
+    not just out of stock). The agent leaves their cartons out and asks again."""
+
+    def __init__(self, step, message, skus):
+        super().__init__(step, message)
+        self.skus = list(skus)
+
+
+def refused_skus(text, mskus):
+    """Our seller SKUs that an Amazon error names, matched whole ('X-M' never matches 'X-MT')."""
+    text = str(text or '')
+    return sorted(m for m in set(mskus) if m and re.search(r'(?<![A-Za-z0-9-])' + re.escape(m) + r'(?![A-Za-z0-9-])', text))
+
+
 FREE = 0.004                         # a placement fee at or under this is $0
 
 
@@ -335,8 +350,12 @@ def create_draft(client, name, source_address, cartons, box_spec, ready_start, l
                 'items': items, 'name': str(name)[:40]})
             break
         except Exception as e:                  # Amazon names an item whose owner it will not take: fix, retry
-            if attempt >= OWNER_RETRIES or not _fix_owners(owners, str(e)):
-                raise
+            if attempt < OWNER_RETRIES and _fix_owners(owners, str(e)):
+                continue
+            named = refused_skus(str(e), units)
+            if named:                           # Amazon will not take these SKUs at all: the caller drops them
+                raise RefusedSkus('create the plan', str(e), named) from e
+            raise
     warnings += w
     plan_id = r.get('inboundPlanId')
     draft = {'inbound_plan_id': plan_id, 'name': str(name)[:40], 'warnings': warnings,

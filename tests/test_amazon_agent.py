@@ -46,7 +46,8 @@ class FakeInbound:
     ready_window_start = staticmethod(I.ready_window_start)
     ticket_shipments = staticmethod(I.ticket_shipments)
 
-    def __init__(self, fail_create=False, box_list=True, fee=0.0, leftover_fee=25.0, fail_leftovers=False):
+    def __init__(self, fail_create=False, box_list=True, fee=0.0, leftover_fee=25.0, fail_leftovers=False, refuse=()):
+        self.refuse = set(refuse)               # Amazon will not take these seller SKUs
         self.created, self.cancelled, self.confirmed, self.minimums, self.kinds = [], [], [], [], []
         self.fail_create = fail_create
         self.box_list = box_list
@@ -61,6 +62,9 @@ class FakeInbound:
                 'placement options', 'Amazon refused')
         if self.fail_leftovers and not free_only:
             raise I.InboundError('placement options', 'Amazon refused the small one')
+        named = sorted({m for c in cartons for m in c.contents} & self.refuse)
+        if named:
+            raise I.RefusedSkus('create the plan', f'ERROR: {named[0]} is closed', named)
         self.created.append([c.warehouse_sku for c in cartons])
         self.kinds.append('free' if free_only else 'leftovers')
         n = len(self.created)
@@ -393,6 +397,14 @@ class SwitchAndPreviewTests(unittest.TestCase):
         self.assertIn('instead of UPS', A._breaks_rules({'kind': 'leftovers', 'placement_fee': 5,
                                                          'shipments': [{'carrier': 'Other Freight'}]}))
         self.assertEqual([{'x': 1}], A._drafts({'draft': {'x': 1}}))                # a proposal from before Dec 1
+
+    def test_a_sku_amazon_will_not_take_is_left_out_and_the_rest_still_goes(self):
+        h = Harness()
+        h.inbound.refuse = {f'AMZZSU902SLS-{s}-FBA' for s in SLIM}
+        self.assertEqual('proposed', h.agent.run(NOW)['status'])
+        self.assertTrue(all(w.startswith('AMZZSU901SLS') for w in h.inbound.created[0]))
+        self.assertIn('so those cartons were left out', h.sent[0]['html'])
+        self.assertEqual(10, h.store['state']['proposals']['A1123a']['totals']['cartons'])
 
     def test_the_audit_view_shows_the_proposal_its_inputs_and_what_was_skipped(self):
         h = Harness(stock=[P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU902SLS', 360, 0),

@@ -182,6 +182,15 @@ class FeedMathTests(unittest.TestCase):
         self.assertEqual((720, 56), (rows['AMZZSU901SLS'].transcal, rows['AMZZSU901SLS'].hold))
         self.assertEqual(0, rows['AMZZSU901SLS-1515.53233'].hold)                        # all of it is Amazon's
 
+    def test_amazons_own_allocation_never_frees_committed_units(self):
+        # 50 committed to an open order, nothing allocated, and an Amazon APO of 80 on the same SKU:
+        # the 50 stay held (Dec 1 2026; the old sum let Amazon's APO cancel the commitment)
+        a = self.a
+        a._inventory['items'] = [{'sku': 'AMZZSU902SLS', 'tr': 360, 'committed': -50, 'allocated': 0,
+                                  'brand_abbr': 'NAUTICA'}]
+        a._apo_data[:] = [{'customer': 'AMAZON', 'style': 'AMZZSU902SLS', 'qty': 80, 'po': 'X'}]
+        self.assertEqual(50, {r.sku: r for r in a._amz_stock_rows()}['AMZZSU902SLS'].hold)
+
     def test_prepack_comes_from_the_platform_rules(self):
         a = self.a
         a._inventory['items'] = [{'sku': 'AMZZSU901SLS', 'tr': 36, 'brand_abbr': 'NAUTICA'}]

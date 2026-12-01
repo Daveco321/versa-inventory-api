@@ -33,7 +33,8 @@ class Config:
 
 class FakeAmazon:
     def __init__(self, fail_op=None, bad_split=False, prep_details=None, prep_reject=(), split_ups=(40.0, 20.0),
-                 one_ups=30.0, split_fee=0.0, carrier=None):
+                 one_ups=30.0, split_fee=0.0, carrier=None, refuse=()):
+        self.refuse = set(refuse)               # Amazon will not take these SKUs at all
         self.split_ups = split_ups              # UPS for the 2-warehouse option (shA, shB)
         self.one_ups = one_ups                  # UPS for the 1-warehouse option (shONE)
         self.split_fee = split_fee              # placement fee of the split (0: Amazon's free split)
@@ -86,6 +87,10 @@ class FakeAmazon:
             return {'mskuPrepDetails': [{'msku': m, 'prepCategory': 'TEXTILE', 'prepTypes': ['ITEM_POLYBAGGING']}
                                         for m in params['mskus']]}
         if op == 'createInboundPlan':
+            for it in body['items']:
+                if it['msku'] in self.refuse:
+                    raise RuntimeError(f"createInboundPlan: HTTP 400 BadRequest (ERROR: Seller SKU {it['msku']} is "
+                                       'not available for inbound.)')
             for it in body['items']:                         # Amazon reports one refused item at a time
                 if it['msku'] in self.prep_reject and it['prepOwner'] == 'NONE':
                     raise RuntimeError(f"createInboundPlan: HTTP 400 BadRequest (ERROR: {it['msku']} requires prepOwner "
@@ -208,6 +213,15 @@ class DraftTests(unittest.TestCase):
                                min_identical=1, free_only=False)
         self.assertEqual(('plSPLIT', 0.0), (cheap['placement_option_id'], cheap['placement_fee']))   # free when cheaper
         self.assertEqual('free', I.create_draft(FakeAmazon(), 'x', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')['kind'])
+
+    def test_a_sku_amazon_will_not_take_is_named_so_the_agent_can_leave_it_out(self):
+        amz = FakeAmazon(refuse={'AMZZSU903SLS - M'})
+        with self.assertRaises(I.RefusedSkus) as ctx:
+            I.create_draft(amz, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
+        self.assertEqual(['AMZZSU903SLS - M'], ctx.exception.skus)
+        self.assertEqual(['X-M'], I.refused_skus('ERROR: X-M is closed', ['X-M', 'X-MT']))       # whole SKUs only
+        self.assertEqual(['X-MT'], I.refused_skus('ERROR: X-MT is closed', ['X-M', 'X-MT']))
+        self.assertEqual([], I.refused_skus('ERROR: address is invalid', ['X-M']))
 
     def test_no_free_placement_means_no_draft(self):
         amz = FakeAmazon(split_fee=25.0)

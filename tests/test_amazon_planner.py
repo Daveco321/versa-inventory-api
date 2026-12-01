@@ -53,17 +53,21 @@ class PlanTests(unittest.TestCase):
         sold = {'S': 2, 'M': 2, 'MT': 2, 'L': 50, 'LT': 2, 'XL': 2}                  # 60 sold: MODERATE, 720
         lst = [P.Listing(f'{BASE}-{s}-FBA', f'B0ZZ{s}', 'B0ZZPARENT', 0 if s == 'L' else 60, 0, q) for s, q in sold.items()]
         stock = [P.StockRow(BASE, 4320, 0)]                                          # 120 prepack cartons free
-        st = plan(lst, stock)['styles'][0]
+        st = plan(lst, stock, max_cover_days=None)['styles'][0]
         self.assertEqual((720, 300), (st['target'], st['at_amazon']))
         self.assertEqual((12, 12, 432), (st['cartons'], st['prepack_cartons'], st['units']))   # ceil(420 / 36)
         self.assertTrue(any('held to 12 cartons' in n for n in st['notes']))
-        self.assertEqual(111, plan(lst, stock, cap_at_target=False)['styles'][0]['cartons'])   # the old rule
+        self.assertEqual(111, plan(lst, stock, cap_at_target=False, max_cover_days=None)['styles'][0]['cartons'])
+        # 60 a month with 300 at Amazon: 8 months of sales is 480, so 5 cartons at most (Dec 1 2026)
+        st = plan(lst, stock)['styles'][0]
+        self.assertEqual((5, 180), (st['cartons'], st['units']))
+        self.assertTrue(any('no more than 8 months of its sales' in n for n in st['notes']))
 
     def test_inside_the_cap_single_sizes_go_to_the_neediest_size(self):
         sold = {'S': 2, 'M': 2, 'MT': 2, 'L': 50, 'LT': 2, 'XL': 2}
         lst = [P.Listing(f'{BASE}-{s}-FBA', f'B0ZZ{s}', 'B0ZZPARENT', 0 if s == 'L' else 60, 0, q) for s, q in sold.items()]
         stock = [P.StockRow(BASE, 180, 0), P.StockRow(f'{BASE}-1616.53233', 720, 0)]  # 5 prepacks, 20 single L
-        st = plan(lst, stock)['styles'][0]
+        st = plan(lst, stock, max_cover_days=None)['styles'][0]
         self.assertEqual((12, 5, 7), (st['cartons'], st['prepack_cartons'], st['single_cartons']))
         self.assertEqual({'L'}, {ln['size'] for ln in st['lines'] if ln['kind'] == 'single'})
         self.assertEqual('prepack', st['lines'][0]['kind'])                             # prepack lines first
@@ -119,7 +123,7 @@ class PlanTests(unittest.TestCase):
         sold = {'S': 20, 'M': 100, 'MT': 40, 'L': 60, 'LT': 60}            # no XL listing
         res = plan(listings(sold=sold), [P.StockRow(BASE, 360, 0)])
         self.assertEqual([], res['styles'])
-        self.assertIn('no active Amazon listing for size XL', res['skipped'][0]['reason'])
+        self.assertIn('no Amazon listing can take size XL', res['skipped'][0]['reason'])
 
     def test_inactive_listing_is_not_shipped_to(self):
         lst = listings()
@@ -144,11 +148,16 @@ class FiveCartonTests(unittest.TestCase):
         # M short 72 (2 cartons), L short 49 (2), XL short 73 (3); every size has 6 free at Transcal
         lst = by_size({'M': 360, 'L': 200, 'XL': 160})
         stock = [P.StockRow(M_ROW, 216, 0), P.StockRow(L_ROW, 216, 0), P.StockRow(XL_ROW, 216, 0)]
-        res = plan(lst, stock)
+        res = plan(lst, stock, max_cover_days=None)
         st = res['styles'][0]
         sent = {ln['size']: ln['cartons'] for ln in st['lines']}
         self.assertEqual({'M': 5, 'L': 5, 'XL': 5}, sent)
         self.assertEqual(22, st['cap'])
+        # XL sells 40 a month and Amazon has 160: 5 more cartons would be 255 days, past 8 months
+        capped = plan(lst, stock)
+        self.assertEqual({'M': 5, 'L': 5}, {ln['size']: ln['cartons'] for ln in capped['styles'][0]['lines']})
+        self.assertEqual([{'base': BASE, 'what': 'XL', 'cartons': 3, 'why': '5 cartons would be over 8 months of its sales'}],
+                         capped['held'])
         self.assertTrue(all(n >= 5 for _c, n, _w in P.carton_types(res['cartons'])))
         self.assertEqual({'M': 2, 'L': 2, 'XL': 3}, {ln['size']: ln['cartons'] for ln in
                                                      plan(lst, stock, min_identical_cartons=1)['styles'][0]['lines']})
@@ -159,7 +168,7 @@ class FiveCartonTests(unittest.TestCase):
         stock = [P.StockRow(S_ROW, 216, 0), P.StockRow(M_ROW, 216, 0)]
         res = plan(lst, stock)
         self.assertEqual({'M': 5}, {ln['size']: ln['cartons'] for ln in res['styles'][0]['lines']})
-        self.assertEqual([{'base': BASE, 'what': 'S', 'cartons': 2, 'why': '5 cartons would be more than a year of its sales'}],
+        self.assertEqual([{'base': BASE, 'what': 'S', 'cartons': 2, 'why': 'more would be over 8 months of its sales'}],
                          res['held'])
 
     def test_fewer_than_five_free_go_in_the_leftover_shipment(self):
@@ -193,6 +202,40 @@ class FiveCartonTests(unittest.TestCase):
         self.assertEqual(0, res['totals']['cartons'])
         self.assertEqual('prepacks', res['held'][0]['what'])
         self.assertIn('less than 5 cartons short of its target', res['skipped'][0]['reason'])
+
+    def test_a_size_that_ran_out_is_restocked_even_though_amazon_lists_it_inactive(self):
+        # Amazon marks an FBA listing Inactive once it hits zero; its zero sales say nothing about demand
+        sold = dict(SOLD, M=0)
+        lst = [x._replace(active=False, available=0) if x.sku.endswith('-M-FBA') else x
+               for x in by_size({'S': 10, 'MT': 10, 'L': 10, 'LT': 10, 'XL': 10}, sold=sold)]
+        lst.append(P.Listing(f'{BASE}-M', 'B0ZZOLD', 'B0ZZPARENT', 0, 0, 0, False))          # an old twin, also out
+        res = plan(lst, [P.StockRow(M_ROW, 360, 0)])
+        st = res['styles'][0]
+        self.assertEqual({'M'}, {ln['size'] for ln in st['lines']})
+        self.assertGreaterEqual(st['cartons'], 5)
+        self.assertEqual({f'{BASE}-M-FBA'}, {sku for c in res['cartons'] for sku in c.contents})  # the style's usual SKU form
+        self.assertEqual([{'base': BASE, 'size': 'M', 'sku': f'{BASE}-M-FBA'}], res['restocks'])
+        self.assertTrue(all(ln['restock'] for ln in st['lines']))
+        # a listing Amazon calls Inactive while it still holds units is inactive for another reason
+        held_back = [x._replace(available=7) if x.sku.endswith('-M-FBA') else x for x in lst]
+        self.assertEqual([], plan(held_back, [P.StockRow(M_ROW, 360, 0)])['restocks'])
+
+    def test_units_held_for_others_never_ship_even_when_held_on_another_row(self):
+        # 200 held on the style itself (no stock there) while the stock sits in the size rows
+        stock = [P.StockRow(BASE, 0, 200), P.StockRow(M_ROW, 216, 0), P.StockRow(L_ROW, 216, 0)]
+        res = plan(listings(available=0), stock, max_cover_days=None)
+        self.assertLessEqual(res['totals']['units'], 216 + 216 - 200)
+        free = plan(listings(available=0), [P.StockRow(M_ROW, 216, 0), P.StockRow(L_ROW, 216, 0)], max_cover_days=None)
+        self.assertGreater(free['totals']['units'], res['totals']['units'])
+        self.assertEqual('AMZZSU901SLS', P._style('AMZZSU901SLS-1616.53233-V'))
+        self.assertEqual('AMZZSU901SLS', P._style('AMZZSU901SLS-V'))
+
+    def test_leftovers_stop_at_eight_months_of_that_size(self):
+        # XL sells 7 a month and is out; Transcal has 3 cartons: 8 months of XL is 56, so 1 carton
+        sold = {'S': 9, 'M': 40, 'MT': 5, 'L': 10, 'LT': 5, 'XL': 7}                      # 76: MODERATE
+        lst = by_size({'S': 4, 'M': 0, 'MT': 10, 'L': 10, 'LT': 10, 'XL': 0}, sold=sold)
+        res = plan(lst, [P.StockRow(XL_ROW, 108, 0), P.StockRow(M_ROW, 216, 0)])
+        self.assertEqual(1, sum(1 for c in res['leftovers'] if f'{BASE}-XL-FBA' in c.contents))
 
     def test_cutting_a_style_keeps_five_of_each_carton_type(self):
         self.assertEqual([5, 5, 0, 0], P.fit_cartons([11, 6, 5, 3], 10, 5))
