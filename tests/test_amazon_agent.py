@@ -126,11 +126,11 @@ class Harness:
         self.store = {}
         self.sent = []
         self.inbound = FakeInbound(fail_create, box_list, fee, fail_leftovers=fail_leftovers)
-        rows = stock or [P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU902SLS', 360, 0)]
+        self.rows = stock or [P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU902SLS', 360, 0)]
         self.agent = A.Agent({
             'client': (lambda: object()) if connected else (lambda: None),
             'store_get': lambda n: self.store.get(n), 'store_put': self.store.__setitem__,
-            'stock_rows': lambda: list(rows),
+            'stock_rows': lambda: list(self.rows),
             'prepack_resolver': lambda: (lambda base: SLIM),
             'meta_for': lambda base: {'brand': 'Testbrand'},
             'send_email': self._send, 'pull': lambda client: snapshot(), 'inbound': self.inbound})
@@ -316,6 +316,41 @@ class ReplyTests(unittest.TestCase):
         self.assertEqual(['wf2', 'wf2'], self.h.inbound.confirmed)
         self.assertIn('The leftover shipment was not confirmed, because Amazon no longer has it as you approved it '
                       '(the plan is VOIDED at Amazon)', note['html'])
+
+    def _free_went_leftovers_voided(self):
+        subject = self._with_leftovers()
+        self.h.inbound.files_fail = {'wf2'}
+        self.h.agent.handle_reply(DAVID, subject, 'YES')
+        self.h.inbound.voided = {'wf3'}
+        self.assertEqual('sent', self.h.agent.finish('A1123b')['status'])
+        self.h.sent.clear()
+
+    def test_the_leftovers_can_be_proposed_again_after_the_free_shipment_went(self):
+        self._free_went_leftovers_voided()
+        out = self.h.agent.repropose_leftovers('A1123b')
+        self.assertEqual(('proposed', 'A1123c'), (out['status'], out['ref']))
+        self.assertEqual(['AMZZSU902SLS', 'AMZZSU902SLS'], self.h.inbound.created[-1])   # the same cartons
+        self.assertEqual('leftovers', self.h.inbound.kinds[-1])
+        (mail,) = self.h.sent
+        self.assertEqual(DAVID, mail['to'])
+        self.assertIn('2 cartons, 72 units', mail['subject'])
+        self.assertIn('[ref A1123c]', mail['subject'])
+        self.assertIn('This is the leftover shipment from A1123b, which you said YES to.', mail['html'])
+        self.assertIn('What it sends: leftovers, with a placement fee', mail['html'])
+        self.assertNotIn('NO LEFTOVERS', mail['html'])
+        self.assertEqual('A1123b', self.h.store['state']['proposals']['A1123c']['replaces'])
+        self.assertEqual('busy', self.h.agent.repropose_leftovers('A1123b')['status'])      # one at a time
+        self.assertEqual('cancelled', self.h.agent.handle_reply(DAVID, 'Re: ' + mail['subject'], 'no')['status'])
+        self.assertEqual('proposed', self.h.agent.repropose_leftovers('A1123b')['status'])  # a NO frees it again
+
+    def test_leftovers_are_not_proposed_again_without_the_stock(self):
+        self._free_went_leftovers_voided()
+        self.h.rows[:] = [P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU902SLS', 50, 0)]
+        out = self.h.agent.repropose_leftovers('A1123b')
+        self.assertEqual(('short_stock', 'AMZZSU902SLS (72 needed, 50 free)'), (out['status'], out['detail']))
+        self.assertEqual([], self.h.sent)
+        self.assertEqual('no_proposal', self.h.agent.repropose_leftovers('A9999z')['status'])
+        self.assertEqual('not_sent', self.h.agent.repropose_leftovers('A1123a')['status'])   # replaced, never sent
 
     def test_finish_needs_an_approvers_yes(self):
         subject = self._with_leftovers()

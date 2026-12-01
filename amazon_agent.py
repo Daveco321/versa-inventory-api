@@ -608,6 +608,54 @@ class Agent:
             subject = prop.get('subject') or _subject_of(prop)
             return self._confirm(client, st, s, prop, now, subject, resume=True)
 
+    def repropose_leftovers(self, ref, now=None):
+        """Set up again, for David's YES, the leftover shipment of a proposal whose $0 shipment went
+        but whose leftover draft did not (Dec 1 2026: A1201c's leftover plan was cancelled after the
+        label download failed). The same cartons, checked against Transcal's free stock now, less
+        what the shipment that went still has to pick (so it can only err on the safe side), then a
+        new Amazon draft at today's price and a new email. Nothing is confirmed without a YES."""
+        now = _now(now)
+        with self._lock:
+            st = self._state()
+            s = self.settings()
+            prop = st['proposals'].get(ref) if ref else None
+            if not prop:
+                return {'status': 'no_proposal'}
+            if prop['status'] not in ('sent', 'confirmed'):
+                return {'status': 'not_sent', 'ref': ref, 'detail': prop['status']}
+            if st.get('current'):
+                return {'status': 'busy', 'detail': f"proposal {st['current']} is waiting for an answer"}
+            plan = _expand(prop['plan'])
+            if not plan.get('leftovers'):
+                return {'status': 'no_leftovers', 'ref': ref}
+            done = {x['shipment_id'] for x in (prop.get('confirmed') or {}).get('shipments') or []}
+            if any(x['shipment_id'] in done for d in _drafts(prop) if d.get('kind') == 'leftovers' for x in d['shipments']):
+                return {'status': 'already_sent', 'ref': ref}
+            if any(p.get('replaces') == ref and p['status'] in ('awaiting_ok', 'sent', 'confirmed', 'needs_files')
+                   for p in st['proposals'].values()):
+                return {'status': 'already_proposed', 'ref': ref}
+            picking, free, need = {}, {}, {}
+            for c in plan['cartons']:
+                picking[c.warehouse_sku] = picking.get(c.warehouse_sku, 0) + c.units
+            for r in self.d['stock_rows']():
+                k = K.norm_sku(r.sku)
+                free[k] = free.get(k, 0) + int(r.transcal or 0) - int(r.hold or 0)
+            for c in plan['leftovers']:
+                need[c.warehouse_sku] = need.get(c.warehouse_sku, 0) + c.units
+            short = sorted(f'{w} ({n} needed, {free.get(w, 0) - picking.get(w, 0)} free)' for w, n in need.items()
+                           if n > free.get(w, 0) - picking.get(w, 0))
+            if short:
+                return {'status': 'short_stock', 'ref': ref, 'detail': '; '.join(short)}
+            client = self.d['client']()
+            if client is None:
+                return {'status': 'error', 'detail': 'not connected to Amazon'}
+            left, _kept, _moved = _trim(dict(plan, cartons=[]), set(), {})
+            left['held'] = []
+            note = (f'This is the leftover shipment from {ref}, which you said YES to. Its Amazon draft was cancelled when '
+                    'the box labels failed to download, so it never went. These are the same cartons, set up again at '
+                    "Amazon's price today.")
+            return self._propose(client, st, s, left, now, note=note, replaces=ref)
+
     def _confirm(self, client, st, s, prop, now, subject, resume=False):
         """David's YES. resume (finish()): the YES was given earlier and Amazon may already hold
         part of it, so nothing is cancelled or set up again."""

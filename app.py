@@ -12974,9 +12974,11 @@ def authz_gate():
                                              # Amazon agent: a run (dry run by default) and its
                                              # non-secret settings (Nov 23 2026); cancel the
                                              # waiting draft (Nov 30 2026); finish a YES whose
-                                             # labels did not download (Dec 1 2026)
+                                             # labels did not download, set its leftovers up
+                                             # again for a YES (Dec 1 2026)
                                              '/admin/amazon/run', '/admin/amazon/settings',
-                                             '/admin/amazon/cancel', '/admin/amazon/finish'):
+                                             '/admin/amazon/cancel', '/admin/amazon/finish',
+                                             '/admin/amazon/leftovers'):
                 return None
         if tier == 'oo' and ((method == 'GET' and path in _AUTHZ_CATALOG_READS)
                              or (method == 'POST' and path == '/suppression-overrides')):
@@ -26099,6 +26101,32 @@ try:
             return jsonify(_amazon_agent.finish(ref))
         except Exception as e:
             return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
+
+    @app.route('/admin/amazon/leftovers', methods=['POST', 'OPTIONS'])
+    def admin_amazon_leftovers():
+        """Set up again, for David's YES, the leftover shipment of a sent proposal whose leftover
+        draft never went (Dec 1 2026). Runs in the background like a run (Amazon takes a minute or
+        two to price it); the new proposal shows in /admin/amazon/status."""
+        if request.method == 'OPTIONS':
+            return '', 204
+        if not _amz_allowed():
+            return jsonify({'error': 'not allowed'}), 403
+        ref = str((request.get_json(silent=True) or {}).get('ref') or '').strip()
+        if not ref:
+            return jsonify({'ok': False, 'error': 'ref is required'}), 400
+        if _amz_job['thread'] is not None and _amz_job['thread'].is_alive():
+            return jsonify({'ok': False, 'detail': 'a run is already going'}), 409
+
+        def work():
+            try:
+                _amz_job['last'] = {'leftovers': ref, 'result': _amazon_agent.repropose_leftovers(ref),
+                                    'at': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')}
+            except Exception as e:
+                _amz_job['last'] = {'leftovers': ref, 'error': f'{type(e).__name__}: {e}'[:400]}
+                print(f'[Amazon] leftovers for {ref} failed: {type(e).__name__}: {e}', flush=True)
+        _amz_job['thread'] = threading.Thread(target=work, daemon=True, name='amazon-agent-leftovers')
+        _amz_job['thread'].start()
+        return jsonify({'ok': True, 'started': True, 'ref': ref}), 202
 
     @app.route('/admin/amazon/cancel', methods=['POST', 'OPTIONS'])
     def admin_amazon_cancel():
