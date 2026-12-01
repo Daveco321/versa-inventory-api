@@ -1,4 +1,4 @@
-"""amazon_inbound.py: the unconfirmed Amazon draft (plan, box contents, cheapest placement, UPS
+"""amazon_inbound.py: the unconfirmed Amazon draft (plan, box contents, the $0 placement, UPS
 quotes) and the confirm step after David's YES, against a fake Amazon that follows the
 v2024-03-20 shapes. Synthetic SKUs, ids and addresses only."""
 import csv
@@ -24,7 +24,7 @@ BOX = {'length': 24, 'width': 18, 'height': 9, 'weight_lb': 25}
 
 
 def cartons():
-    return [Carton('AMZZSU901SLS', PREPACK) for _ in range(3)] + [Carton('AMZZSU903SLS-1515.53233', SINGLE) for _ in range(2)]
+    return [Carton('AMZZSU901SLS', PREPACK) for _ in range(5)] + [Carton('AMZZSU903SLS-1515.53233', SINGLE) for _ in range(5)]
 
 
 class Config:
@@ -33,9 +33,11 @@ class Config:
 
 class FakeAmazon:
     def __init__(self, fail_op=None, bad_split=False, prep_details=None, prep_reject=(), split_ups=(40.0, 20.0),
-                 one_ups=30.0):
+                 one_ups=30.0, split_fee=0.0, carrier=None):
         self.split_ups = split_ups              # UPS for the 2-warehouse option (shA, shB)
         self.one_ups = one_ups                  # UPS for the 1-warehouse option (shONE)
+        self.split_fee = split_fee              # placement fee of the split (0: Amazon's free split)
+        self.carrier = carrier or {'name': 'UPS', 'alphaCode': 'UPSN'}      # the partnered carrier Amazon quotes
         self.config = Config()
         self.fail_op = fail_op
         self.bad_split = bad_split
@@ -109,17 +111,18 @@ class FakeAmazon:
                                 'value': {'code': 'USD', 'amount': amt}}]
             return {'placementOptions': [
                 {'placementOptionId': 'plMINIMAL', 'shipmentIds': ['shONE'], 'status': 'OFFERED', 'fees': fee(61.2), 'discounts': []},
-                {'placementOptionId': 'plSPLIT', 'shipmentIds': ['shA', 'shB'], 'status': 'OFFERED', 'fees': fee(0), 'discounts': []}]}
+                {'placementOptionId': 'plSPLIT', 'shipmentIds': ['shA', 'shB'], 'status': 'OFFERED', 'fees': fee(self.split_fee),
+                 'discounts': []}]}
         if op == 'listShipmentItems':
             sid = p.split('/shipments/')[1].split('/')[0]
             if sid == 'shONE':
+                return {'items': [{'msku': m, 'quantity': n * 5} for m, n in PREPACK.items()]
+                        + [{'msku': 'AMZZSU903SLS - M', 'quantity': 180}]}
+            if sid == 'shA':                    # 3 prepacks + 3 single M (bad split: units, not whole boxes)
                 return {'items': [{'msku': m, 'quantity': n * 3} for m, n in PREPACK.items()]
-                        + [{'msku': 'AMZZSU903SLS - M', 'quantity': 72}]}
-            if sid == 'shA':
-                q = 36 if self.bad_split else 72
-                return {'items': [{'msku': m, 'quantity': n * (2 if not self.bad_split else 1)} for m, n in PREPACK.items()]
-                        + [{'msku': 'AMZZSU903SLS - M', 'quantity': q}]}
-            return {'items': [{'msku': m, 'quantity': n} for m, n in PREPACK.items()]}
+                        + [{'msku': 'AMZZSU903SLS - M', 'quantity': 90 if self.bad_split else 108}]}
+            return {'items': [{'msku': m, 'quantity': n * 2} for m, n in PREPACK.items()]
+                    + [{'msku': 'AMZZSU903SLS - M', 'quantity': 72}]}
         if op == 'getShipment':
             sid = p.split('/shipments/')[1]
             dest = {'shA': {'warehouseId': 'SWF2', 'address': {}},
@@ -138,17 +141,17 @@ class FakeAmazon:
             for sid, base in ships:
                 opts += [
                     {'transportationOptionId': f'to{sid}cheap', 'shipmentId': sid, 'shippingSolution': 'AMAZON_PARTNERED_CARRIER',
-                     'shippingMode': 'GROUND_SMALL_PARCEL', 'carrier': {'name': 'UPS', 'alphaCode': 'UPSN'},
+                     'shippingMode': 'GROUND_SMALL_PARCEL', 'carrier': dict(self.carrier),
                      'quote': {'cost': {'code': 'USD', 'amount': base}}, 'preconditions': []},
                     {'transportationOptionId': f'to{sid}dear', 'shipmentId': sid, 'shippingSolution': 'AMAZON_PARTNERED_CARRIER',
-                     'shippingMode': 'GROUND_SMALL_PARCEL', 'carrier': {'name': 'UPS', 'alphaCode': 'UPSN'},
+                     'shippingMode': 'GROUND_SMALL_PARCEL', 'carrier': dict(self.carrier),
                      'quote': {'cost': {'code': 'USD', 'amount': base * 3}}, 'preconditions': []},
                     {'transportationOptionId': f'to{sid}own', 'shipmentId': sid, 'shippingSolution': 'USE_YOUR_OWN_CARRIER',
                      'shippingMode': 'GROUND_SMALL_PARCEL', 'carrier': {'name': 'Other'}, 'preconditions': ['CONFIRMED_DELIVERY_WINDOW']}]
             return {'transportationOptions': opts}
         if op == 'listShipmentBoxes':
             sid = p.split('/shipments/')[1].split('/')[0]
-            return {'boxes': [{'packageId': 'pk1', 'quantity': 4 if sid == 'shA' else 1}]}
+            return {'boxes': [{'packageId': 'pk1', 'quantity': 6 if sid == 'shA' else 4}]}
         if op == 'getLabels':
             assert params['LabelType'] == 'UNIQUE' and params['PageType'] == I.DEFAULT_PAGE_TYPE
             return {'payload': {'DownloadURL': 'https://labels.example.test/' + path.split('/')[-2]}}
@@ -165,32 +168,63 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(('wfTESTPLAN', 'plSPLIT', 0.0, 60.0), (d['inbound_plan_id'], d['placement_option_id'],
                                                                 d['placement_fee'], d['shipping_cost']))
         plan_items = {x['msku']: x for x in amz.bodies['createInboundPlan']['items']}
-        self.assertEqual(72, plan_items['AMZZSU903SLS - M']['quantity'])
+        self.assertEqual(180, plan_items['AMZZSU903SLS - M']['quantity'])
         self.assertEqual(('NONE', 'SELLER'), (plan_items['AMZZSU901SLS-M']['labelOwner'], plan_items['AMZZSU901SLS-M']['prepOwner']))
         boxes = amz.bodies['setPackingInformation']['packageGroupings'][0]['boxes']
-        self.assertEqual(sorted([3, 2]), sorted(b['quantity'] for b in boxes))       # identical cartons grouped
+        self.assertEqual([5, 5], sorted(b['quantity'] for b in boxes))               # identical cartons grouped
         self.assertEqual({'length': 24, 'width': 18, 'height': 9, 'unitOfMeasurement': 'IN'}, boxes[0]['dimensions'])
         by_fc = {s['fc']: s for s in d['shipments']}
         self.assertEqual(['SWF2', 'ZZT1'], sorted(by_fc))
-        self.assertEqual(4, len(by_fc['SWF2']['cartons']))                # 2 prepacks + 2 single M
+        self.assertEqual(6, len(by_fc['SWF2']['cartons']))                # 3 prepacks + 3 single M
         self.assertEqual('toshAcheap', by_fc['SWF2']['transport_option_id'])           # cheapest partnered UPS
         self.assertEqual(('557 Tuckahoe Road', 'label-verified'), (by_fc['SWF2']['address']['line1'], by_fc['SWF2']['address_source']))
         self.assertEqual(('9 Sample Rd', 'amazon'), (by_fc['ZZT1']['address']['line1'], by_fc['ZZT1']['address_source']))
         self.assertIn('W1: just a warning', d['warnings'])
 
-    def test_the_cheapest_total_wins_not_the_cheapest_fee(self):
-        # default: the split option is free to place and $60 of UPS; one warehouse is $61.20 + $30
+    def test_only_a_free_placement_is_taken(self):
+        # the split is free to place and $60 of UPS; one warehouse would be $61.20 + $30
         d = I.create_draft(FakeAmazon(), 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
-        self.assertEqual('plSPLIT', d['placement_option_id'])
-        self.assertEqual([(2, 0.0, 60.0, 60.0, True), (1, 61.2, 30.0, 91.2, False)],
-                         sorted(((c['shipments'], c['fee'], c['ups'], c['total'], c['chosen'])
-                                 for c in d['placement_choices']), key=lambda c: c[3]))
-        # when splitting costs far more in UPS, one warehouse wins even with its placement fee
+        self.assertEqual(('plSPLIT', 0.0), (d['placement_option_id'], d['placement_fee']))
+        self.assertEqual([(2, 0.0, 60.0, 60.0, True)], [(c['shipments'], c['fee'], c['ups'], c['total'], c['chosen'])
+                                                        for c in d['placement_choices']])
+        self.assertEqual([{'shipments': 2, 'fee': 0.0}, {'shipments': 1, 'fee': 61.2}], d['placement_offers'])
+        # even when one paid warehouse would cost less in total, the $0 placement is taken (David, Dec 1 2026)
         d = I.create_draft(FakeAmazon(split_ups=(500.0, 400.0)), 'Versa agent test', SOURCE, cartons(), BOX,
                            '2026-11-24T16:00Z')
-        self.assertEqual(('plMINIMAL', 61.2, 30.0), (d['placement_option_id'], d['placement_fee'], d['shipping_cost']))
-        self.assertEqual(['ONE1'], [s['fc'] for s in d['shipments']])
-        self.assertEqual(5, len(d['shipments'][0]['cartons']))
+        self.assertEqual(('plSPLIT', 0.0, 900.0), (d['placement_option_id'], d['placement_fee'], d['shipping_cost']))
+        self.assertEqual(['SWF2', 'ZZT1'], sorted(x['fc'] for x in d['shipments']))
+
+    def test_no_free_placement_means_no_draft(self):
+        amz = FakeAmazon(split_fee=25.0)
+        with self.assertRaises(I.RuleError) as ctx:
+            I.create_draft(amz, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
+        self.assertEqual('placement options', ctx.exception.step)
+        self.assertIn('no placement without a fee. The cheapest was $25.00 for 2 warehouses', ctx.exception.message)
+        self.assertTrue(ctx.exception.rule)
+        self.assertTrue(amz.cancelled)                                     # nothing left sitting in Seller Central
+        self.assertFalse(any(c[2] == 'generateTransportationOptions' for c in amz.calls))
+
+    def test_ups_only(self):
+        amz = FakeAmazon(carrier={'name': 'Other Ground Co', 'alphaCode': 'OGCX'})
+        with self.assertRaises(I.RuleError) as ctx:
+            I.create_draft(amz, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
+        self.assertEqual('UPS quotes', ctx.exception.step)
+        self.assertTrue(amz.cancelled)
+        for carrier in ({'name': 'UPS', 'alphaCode': 'UPSN'}, {'name': 'United Parcel Service Inc.'}, 'UPS'):
+            self.assertTrue(I.is_ups(carrier))
+        for carrier in ({'name': 'FedEx Ground', 'alphaCode': 'FDEG'}, 'Other', None, {'name': 'SUPSHIP'}):
+            self.assertFalse(I.is_ups(carrier))
+
+    def test_fewer_than_five_identical_cartons_never_reach_amazon(self):
+        amz = FakeAmazon()
+        few = [Carton('AMZZSU901SLS', PREPACK) for _ in range(5)] + [Carton('AMZZSU903SLS-1515.53233', SINGLE) for _ in range(2)]
+        with self.assertRaises(I.RuleError) as ctx:
+            I.create_draft(amz, 'Versa agent test', SOURCE, few, BOX, '2026-11-24T16:00Z')
+        self.assertEqual('plan', ctx.exception.step)
+        self.assertIn('AMZZSU903SLS size M (2)', ctx.exception.message)
+        self.assertEqual([], amz.calls)                                    # Amazon was never asked
+        self.assertEqual(['AMZZSU903SLS size M (2)'], I.short_types(few, 5))
+        self.assertEqual([], I.short_types(few, 1))
 
     def test_cartons_get_their_own_size_and_amazons_box_names_map_to_styles(self):
         big = {'length': 28, 'width': 18, 'height': 12, 'weight_lb': 22}
@@ -199,9 +233,9 @@ class DraftTests(unittest.TestCase):
                            lambda wh: big if wh.startswith('AMZZSU903') else BOX, '2026-11-24T16:00Z')
         boxes = amz.bodies['setPackingInformation']['packageGroupings'][0]['boxes']
         dims = sorted((b['quantity'], b['dimensions']['length'], b['dimensions']['height']) for b in boxes)
-        self.assertEqual([(2, 28, 12), (3, 24, 9)], dims)
-        self.assertEqual({'P1 - B1': 'AMZZSU901SLS', 'P1 - B2': 'AMZZSU901SLS', 'P1 - B3': 'AMZZSU901SLS',
-                          'P1 - B4': 'AMZZSU903SLS', 'P1 - B5': 'AMZZSU903SLS'}, d['box_names'])
+        self.assertEqual([(5, 24, 9), (5, 28, 12)], dims)
+        self.assertEqual({f'P1 - B{i}': 'AMZZSU901SLS' if i <= 5 else 'AMZZSU903SLS' for i in range(1, 11)},
+                         d['box_names'])
         self.assertIsNone(d['box_spec'])
 
     def test_a_failed_step_names_amazons_reason_and_cancels_the_draft(self):
@@ -231,11 +265,11 @@ class ConfirmTests(unittest.TestCase):
         sel = amz.bodies['confirmTransportationOptions']['transportationSelections']
         self.assertEqual({'toshAcheap', 'toshBcheap'}, {s['transportationOptionId'] for s in sel})
         got = {s['fc']: s for s in done['shipments']}
-        self.assertEqual(('FBATESTAAAA', 4, b'%PDF-1.4 fake labels'),
+        self.assertEqual(('FBATESTAAAA', 6, b'%PDF-1.4 fake labels'),
                          (got['SWF2']['confirmation_id'], got['SWF2']['boxes'], got['SWF2']['labels_pdf']))
         final = I.ticket_shipments(d, done)
         self.assertEqual(['FBATESTAAAA', 'FBATESTBBBB'], [s.shipment_id for s in final])
-        self.assertEqual(144, final[0].expected_units)          # 2 prepack + 2 single-size cartons
+        self.assertEqual(216, final[0].expected_units)          # 3 prepack + 3 single-size cartons
         # this fake's boxes carry no box IDs or contents, so no packing list is guessed
         self.assertIsNone(I.packing_list_csv(got['SWF2']))
 

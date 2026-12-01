@@ -15,8 +15,13 @@ Replies reach it through the amazon@ mailbox (email_agent.py checks the sender i
                                      then tell David it is done
     NO / cancel                      cancel the draft; nothing goes anywhere
     drop <style>                     a new draft without that style and a new email
-    only N cartons of <style>        the same, with that style cut to N cartons
+    only N cartons of <style>        the same, with that style cut to about N cartons (each carton
+                                     type keeps 5 or more, or the style is left out)
     anything else                    a short note on what it can do
+
+Shipping rules (David, Dec 1 2026): UPS only and a $0 placement fee, every time. The planner
+sends 5+ identical cartons of every carton type, amazon_inbound only takes Amazon's $0 placement
+and its partnered UPS quotes, and a YES on a draft that has a fee or another carrier is refused.
 
 deps (a dict, so the server and the tests wire different things):
     client()             SpApiClient, or None while Amazon has not approved the app
@@ -260,6 +265,7 @@ class Agent:
         if plan is not None:
             out['totals'] = plan['totals']
             out['styles'] = [{k: x[k] for k in ('base', 'cartons', 'units', 'why')} for x in plan['styles']]
+            out['held'] = plan.get('held') or []
         if not dry_run:
             st['last_run'] = {'at': _iso(now), 'status': status, 'detail': detail}
             self._log(st, now, 'run', f'{status}: {detail}')
@@ -280,7 +286,8 @@ class Agent:
         spec = self.box_spec_for(s)
         try:
             draft = self.inbound.create_draft(client, f'Versa agent {ref}', s['source_address'], plan['cartons'],
-                                              spec, self.inbound.ready_window_start(now))
+                                              spec, self.inbound.ready_window_start(now),
+                                              min_identical=P.min_cartons(s.get('planner')))
         except Exception as e:                      # Amazon would not set it up: tell David, keep nothing open
             prop.update(status='failed', error=str(e)[:500])
             st['current'] = None
@@ -316,7 +323,7 @@ class Agent:
                 fcs.append({'fc': x['fc'], 'city': a.get('city', ''), 'state': a.get('state', ''),
                             'cartons': len(x['cartons']), 'units': sum(sum(c.values()) for _w, c in x['cartons'])})
             costs = {'placement_fee': draft.get('placement_fee', 0), 'shipping': draft.get('shipping_cost', 0),
-                     'choices': draft.get('placement_choices') or []}
+                     'warehouses': len(draft['shipments'])}
             spec = self.box_spec_for(s)
 
             def sent_as(style):
@@ -444,6 +451,14 @@ class Agent:
         if client is None:
             return {'status': 'error', 'detail': 'not connected to Amazon'}
         draft = prop['draft']
+        broken = _breaks_rules(draft)
+        if broken:                                  # $0 placement and UPS only, even on a YES (David, Dec 1 2026)
+            self._cancel_quietly(client, prop, st, now, 'refused', broken)
+            self._save(st)
+            self._notify(s, s['david'], f'Re: {subject}',
+                         f'<p>Nothing was confirmed. This draft {_esc(broken)}, and your rule is UPS only with a $0 '
+                         'placement fee. I cancelled it at Amazon. The next run sends a new proposal.</p>')
+            return {'status': 'refused', 'ref': prop['id'], 'detail': broken}
         try:
             done = self.inbound.confirm_draft(client, draft)
         except Exception as e:
@@ -505,14 +520,29 @@ class Agent:
             self._notify(s, s['david'], f'Re: {subject}', f"<p>{_esc(', '.join(unknown))} is not on this shipment. "
                                                           'Nothing was changed.</p>')
             return {'status': 'not_on_shipment', 'unknown': unknown}
-        new_plan = _trim(plan, drops, caps)
+        minimum = P.min_cartons(s.get('planner'))
+        before = {x['base']: x['cartons'] for x in plan['styles']}
+        new_plan, kept = _trim(plan, drops, caps, minimum)
         self._cancel_quietly(client, prop, st, now, 'replaced', 'David asked for changes')
+        changes = [f'dropped {b}' for b in sorted(drops)]
+        for b, n in sorted(caps.items()):
+            got = kept.get(b, 0)
+            if n >= before.get(b, 0):
+                changes.append(f'{b} stays at {got} cartons')
+            elif got == n:
+                changes.append(f'{b} cut to {n} cartons')
+            elif not got:
+                changes.append(f'{b} left out, because {n} cartons is under the {minimum} identical cartons Amazon '
+                               'needs for a $0 placement fee')
+            else:
+                changes.append(f'{b} cut to {got} cartons, the closest to {n} that keeps {minimum} or more of each '
+                               'carton type for a $0 placement fee')
         if not new_plan['cartons']:
             self._save(st)
-            self._notify(s, s['david'], f'Re: {subject}', '<p>That leaves nothing to ship, so the shipment is cancelled.</p>')
+            self._notify(s, s['david'], f'Re: {subject}', f"<p>{_esc('; '.join(changes))}. That leaves nothing to ship, "
+                                                          'so the shipment is cancelled.</p>')
             return {'status': 'cancelled', 'ref': prop['id']}
-        changes = [f'dropped {b}' for b in sorted(drops)] + [f'{b} cut to {n} cartons' for b, n in sorted(caps.items())]
-        return self._propose(client, st, s, new_plan, now, note='Updated as you asked: ' + ', '.join(changes) + '.',
+        return self._propose(client, st, s, new_plan, now, note='Updated as you asked: ' + '; '.join(changes) + '.',
                              replaces=prop['id'])
 
 
@@ -520,6 +550,19 @@ class Agent:
 def _esc(text):
     import html
     return html.escape(str(text))
+
+
+def _breaks_rules(draft):
+    """'' when a draft keeps David's shipping rules ($0 placement, UPS only), else what breaks them.
+    Drafts made before Dec 1 2026 could carry a placement fee."""
+    fee = float((draft or {}).get('placement_fee') or 0)
+    if fee > _inbound_module.FREE:
+        return f'has a ${fee:,.2f} placement fee'
+    other = sorted({str(x.get('carrier') or '?') for x in (draft or {}).get('shipments') or []
+                    if not _inbound_module.is_ups(x.get('carrier') or 'UPS')})
+    if other:
+        return 'ships with ' + ', '.join(other) + ' instead of UPS'
+    return ''
 
 
 def _attach(filename, data):
@@ -540,18 +583,22 @@ def _transcal_body(prepacks_only):
 
 def _compact(plan):
     """A plan that survives JSON: cartons as [warehouse SKU, contents]."""
-    return {'styles': plan['styles'], 'totals': plan['totals'],
+    return {'styles': plan['styles'], 'totals': plan['totals'], 'held': plan.get('held') or [],
             'cartons': [[c.warehouse_sku, c.contents] for c in plan['cartons']]}
 
 
 def _expand(compact):
-    return {'styles': compact['styles'], 'totals': compact['totals'],
+    return {'styles': compact['styles'], 'totals': compact['totals'], 'held': compact.get('held') or [],
             'cartons': [T.Carton(w, c) for w, c in compact['cartons']], 'skipped': []}
 
 
-def _trim(plan, drops, caps):
-    """The plan without dropped styles and with capped styles cut to N cartons (prepacks kept first)."""
-    keep, count = [], {}
+def _trim(plan, drops, caps, minimum=1):
+    """(plan, {style: cartons kept}): the plan without dropped styles, and capped styles cut to
+    about N cartons. Prepacks are kept first, then the sizes with the fewest days left at Amazon,
+    and every carton type kept keeps at least `minimum` identical cartons (Amazon's $0 split), so
+    a cut can land under N, or leave the style out."""
+    days_of = {(st['base'], ln['amazon_sku']): ln.get('days_left') for st in plan['styles'] for ln in st['lines']}
+    keep, count, kept = [], {}, {}
     by_base = {}
     for c in plan['cartons']:
         base = K.split_sku(c.warehouse_sku).base
@@ -561,7 +608,24 @@ def _trim(plan, drops, caps):
             continue
         cs = sorted(cs, key=lambda c: (not c.is_prepack, c.warehouse_sku))
         if base in caps:
-            cs = cs[:max(0, caps[base])]
+            types, order = {}, []
+            for c in cs:
+                key = tuple(sorted(c.contents.items()))
+                if key not in types:
+                    types[key] = []
+                    order.append(key)
+                types[key].append(c)
+
+            def urgency(key, base=base, types=types):
+                days = [days_of.get((base, m)) for m, _q in key]
+                days = [d for d in days if d is not None]
+                return (not types[key][0].is_prepack, min(days) if days else 10 ** 6, key)
+            order.sort(key=urgency)
+            counts = P.fit_cartons([len(types[key]) for key in order], max(0, caps[base]), minimum)
+            cs = [c for key, n in zip(order, counts) for c in types[key][:n]]
+        kept[base] = len(cs)
+        if not cs:
+            continue
         keep += cs
         count[base] = cs
     styles = []
@@ -583,11 +647,11 @@ def _trim(plan, drops, caps):
             for m in c.contents:
                 lines[(c.warehouse_sku, m)]['cartons'] += 1
         new = dict(st)
-        new['lines'] = list(lines.values())
+        new['lines'] = sorted(lines.values(), key=lambda ln: (ln['kind'] != 'prepack', K.size_rank(ln['size'])))
         new['cartons'] = len(cs)
         new['prepack_cartons'] = sum(1 for c in cs if c.is_prepack)
         new['single_cartons'] = new['cartons'] - new['prepack_cartons']
         new['units'] = sum(c.units for c in cs)
         styles.append(new)
-    return {'styles': styles, 'cartons': keep, 'skipped': [],
-            'totals': {'styles': len(styles), 'cartons': len(keep), 'units': sum(c.units for c in keep)}}
+    return ({'styles': styles, 'cartons': keep, 'skipped': [], 'held': plan.get('held') or [],
+             'totals': {'styles': len(styles), 'cartons': len(keep), 'units': sum(c.units for c in keep)}}, kept)

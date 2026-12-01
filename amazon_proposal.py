@@ -207,16 +207,20 @@ def _amazon_reason(error):
 def failure_email(plan, when=None, error='', ref=None):
     """(subject, html, text) when Amazon will not even set up the unconfirmed draft."""
     t = plan.get('totals') or {}
-    reason = _amazon_reason(error)
+    rule = bool(getattr(error, 'rule', False))          # UPS only and $0 placement (David, Dec 1 2026)
+    reason = str(getattr(error, 'message', '') or error) if rule else _amazon_reason(error)
+    label = 'Why' if rule else 'What Amazon said'
     subject = 'Amazon shipment could not be set up' + (f' [ref {ref}]' if ref else '')
-    lines = ['Amazon turned down the shipment draft, so nothing was created at Amazon and nothing was sent.',
-             f'What Amazon said: {reason}',
+    lines = [('Amazon did not offer a shipment that keeps your rules (UPS only and a $0 placement fee), so nothing '
+              'was set up at Amazon and nothing was sent.') if rule else
+             'Amazon turned down the shipment draft, so nothing was created at Amazon and nothing was sent.',
+             f'{label}: {reason}',
              f"The plan was {_plural(t.get('cartons', 0), 'carton')} ({t.get('units', 0):,} units, "
              f"{_plural(t.get('styles', 0), 'style')}). The Amazon SKU list is attached."]
     e = html.escape
     body = ('<div style="font-family:Calibri,Arial,sans-serif;font-size:14px;color:#111827">'
             f'<p>{e(lines[0])}</p>'
-            f'<p><b>What Amazon said:</b> {e(reason)}</p>'
+            f'<p><b>{e(label)}:</b> {e(reason)}</p>'
             f'<p>{e(lines[2])}</p></div>')
     return subject, body, '\n\n'.join(lines)
 
@@ -249,18 +253,41 @@ def _heads_up(plan, meta_for):
 
 
 def _examples(plan):
+    """Two reply examples taken from this shipment; the cut keeps 5+ cartons of each carton type."""
     styles = plan.get('styles') or []
+    minimum = int(plan.get('min_cartons') or 5)
     drop = styles[-1]['base'] if styles else 'AMNASU207SLS'
-    cap = next((st for st in styles if st.get('cartons', 0) >= 2), None)
-    cap_text = f"only {cap['cartons'] - 1} cartons of {cap['base']}" if cap else 'only 2 cartons of AMNASU207SLS'
+    big = next((st for st in styles if st.get('cartons', 0) > minimum), None)
+    cap_text = (f"only {max(minimum, big['cartons'] - 5)} cartons of {big['base']}" if big
+                else f'only {minimum} cartons of {drop}')
     return f'"drop {drop}"', f'"{cap_text}"'
+
+
+def _and(items):
+    items = [str(x) for x in items]
+    return items[0] if len(items) == 1 else ', '.join(items[:-1]) + ' and ' + items[-1]
+
+
+def waiting_lines(plan):
+    """Carton types left for a later shipment because they could not go as 5+ identical cartons
+    (Amazon's rule for a $0 placement fee): one line per style and reason."""
+    groups = {}
+    for h in plan.get('held') or []:
+        groups.setdefault((h['base'], h['why']), []).append(h['what'])
+    out = []
+    for (base, why), whats in groups.items():
+        sizes = [w for w in whats if w != 'prepacks']
+        bits = (['prepacks'] if 'prepacks' in whats else []) + (
+            [('size ' if len(sizes) == 1 else 'sizes ') + _and(sizes)] if sizes else [])
+        out.append(f"{base} {' and '.join(bits)}: {why}.")
+    return out
 
 
 def proposal_email(plan, when=None, fcs=None, ref=None, extra=None, costs=None, notes=None,
                    meta_for=None, cartons_line=None, expires=None):
     """(subject, html, text) for the confirmation email.
     fcs: [{'fc', 'city', 'state', 'cartons', 'units'}] from the unconfirmed Amazon draft.
-    costs: {'placement_fee', 'shipping', 'choices': [{'shipments', 'fee', 'ups', 'total', 'chosen'}]}.
+    costs: {'placement_fee', 'shipping', 'warehouses'} (UPS only, $0 placement: David, Dec 1 2026).
     ref: the proposal reference a reply is matched on. extra: sentences that go first (what
     changed). notes: Amazon's warnings in plain words. expires: when an unanswered draft is cancelled."""
     d = _d(when)
@@ -280,13 +307,8 @@ def proposal_email(plan, when=None, fcs=None, ref=None, extra=None, costs=None, 
                         + f": {_plural(x['cartons'], 'carton')}, {x['units']:,} units"))
     if costs:
         fee, ups = float(costs.get('placement_fee') or 0), float(costs.get('shipping') or 0)
-        per = f' ({_money((fee + ups) / n_units)} a unit)' if n_units else ''
-        summary.append(('Cost', f'placement fee {_money(fee)} + UPS {_money(ups)} = {_money(fee + ups)}{per}'))
-        others = [c for c in costs.get('choices') or [] if not c.get('chosen')]
-        if others:
-            summary.append(('Other choices', '; '.join(
-                f"{_plural(c['shipments'], 'warehouse')}: {_money(c['fee'])} + UPS {_money(c['ups'])} = {_money(c['total'])}"
-                for c in sorted(others, key=lambda c: c['total'])) + '. The agent picks the cheapest total.'))
+        per = f', {_money((fee + ups) / n_units)} a unit' if n_units else ''
+        summary.append(('Cost', f'UPS {_money(ups)}{per}. Placement fee {_money(fee)}.'))
     if cartons_line:
         summary.append(('Cartons', cartons_line))
 
@@ -299,6 +321,9 @@ def proposal_email(plan, when=None, fcs=None, ref=None, extra=None, costs=None, 
         rows.append((st['base'], look, packed_as(st), st['cartons'], st['units'], st.get('velocity', 0),
                      st.get('at_amazon', 0), days_txt))
     heads = _heads_up(plan, meta_for)
+    waiting = waiting_lines(plan)
+    wait_intro = (f"Every carton type ships as {int(plan.get('min_cartons') or 5)} or more identical cartons, so the "
+                  'placement fee is $0. These could not make that this time:')
     drop_ex, cap_ex = _examples(plan)
     answer = [('YES', 'to send it. The agent confirms it at Amazon and sends Transcal the pick ticket and box labels.'),
               ('NO', 'to cancel it. Nothing ships.'),
@@ -316,6 +341,8 @@ def proposal_email(plan, when=None, fcs=None, ref=None, extra=None, costs=None, 
                      f'Sold {sold:,} in 30 days, {at_amz:,} at Amazon' + (f', days left {days_txt}' if days_txt else '') + '.')
     if heads:
         lines += ['', 'Heads-up:'] + [f'- {h}' for h in heads]
+    if waiting:
+        lines += ['', 'Waiting for a later shipment:', wait_intro] + [f'- {w}' for w in waiting]
     if notes:
         lines += ['', 'Amazon notes:'] + [f'- {n}' for n in notes]
     lines += ['', after, '', 'To answer, reply to this email:'] + [f'{k} {v}' for k, v in answer]
@@ -350,6 +377,9 @@ def proposal_email(plan, when=None, fcs=None, ref=None, extra=None, costs=None, 
         f'{table}</table>'
         + (f'<p style="{section}"><b>Heads-up</b></p><ul style="margin:0;padding-left:20px">'
            + ''.join(f'<li style="margin:0 0 4px">{e(h)}</li>' for h in heads) + '</ul>' if heads else '')
+        + (f'<p style="{section}"><b>Waiting for a later shipment</b></p><p style="margin:0 0 4px">{e(wait_intro)}</p>'
+           '<ul style="margin:0;padding-left:20px">'
+           + ''.join(f'<li style="margin:0 0 4px">{e(w)}</li>' for w in waiting) + '</ul>' if waiting else '')
         + (f'<p style="{section}"><b>Amazon notes</b></p><ul style="margin:0;padding-left:20px">'
            + ''.join(f'<li style="margin:0 0 4px">{e(n)}</li>' for n in notes) + '</ul>' if notes else '')
         + f'<p style="margin:16px 0 8px">{e(after)}</p>'

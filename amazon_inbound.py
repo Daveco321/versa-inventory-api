@@ -6,8 +6,14 @@ David's rule (Nov 23 2026): the agent may set up an UNCONFIRMED draft before ask
 email shows the real Amazon warehouses, the placement fee and the UPS cost. Nothing is confirmed,
 charged or sent until he replies YES.
 
-    create_draft(client, name, source_address, cartons, box_spec, ready_start)
-        createInboundPlan -> packing option -> box contents -> placement options (cheapest)
+David's rule (Dec 1 2026): "the agent MUST make sure that we use UPS only, and that there are $0
+in placement fees". Amazon's free placement ("Amazon-optimized splits", usually 5 warehouses) needs
+5 or more identical cartons of every carton type, so a plan that breaks that is never sent to
+Amazon, only a $0 placement option is ever taken, and only Amazon's partnered UPS quotes are used.
+When Amazon offers no such option the draft is cancelled and RuleError says why.
+
+    create_draft(client, name, source_address, cartons, box_spec, ready_start, min_identical=5)
+        createInboundPlan -> packing option -> box contents -> the $0 placement option
         -> UPS partnered small-parcel quotes. Returns a JSON-safe draft; confirms NOTHING.
     confirm_draft(client, draft)
         confirmPlacementOption -> confirmTransportationOptions -> FBA shipment ids -> box labels.
@@ -37,10 +43,31 @@ DEFAULT_PAGE_TYPE = 'PackageLabel_Thermal'      # thermal labels, works with par
 
 
 class InboundError(Exception):
+    rule = False
+
     def __init__(self, step, message):
         self.step = step
         self.message = str(message)[:600]
         super().__init__(f'{step}: {self.message}')
+
+
+class RuleError(InboundError):
+    """Amazon (or the plan) cannot meet David's shipping rules: $0 placement, UPS only."""
+    rule = True
+
+
+FREE = 0.004                         # a placement fee at or under this is $0
+
+
+def is_ups(carrier):
+    """True for Amazon's partnered UPS (alpha code UPSN, or a name like 'UPS' / 'United Parcel Service')."""
+    if isinstance(carrier, dict):
+        code = str(carrier.get('alphaCode') or '').upper()
+        if code.startswith('UPS'):
+            return True
+        carrier = carrier.get('name')
+    name = str(carrier or '').upper()
+    return 'UPS' in re.findall(r'[A-Z]+', name) or 'UNITED PARCEL' in name
 
 
 # FC street addresses read off real FBA box labels (Jul-Sep 2026 tickets). Amazon's own address
@@ -260,16 +287,31 @@ def _assign(cartons, shipment_items):
     return placed
 
 
-def create_draft(client, name, source_address, cartons, box_spec, ready_start, label_default='NONE'):
+def short_types(cartons, minimum):
+    """'AMZZSU901SLS size M (2)' for each carton type with fewer than `minimum` identical cartons."""
+    out = []
+    for contents, n, _spec, wh in _carton_groups(cartons):
+        if n < minimum:
+            what = K.base_of(wh) + (f' size {K.split_sku(next(iter(contents))).size}' if len(contents) == 1 else ' prepack')
+            out.append(f'{what} ({n})')
+    return out
+
+
+def create_draft(client, name, source_address, cartons, box_spec, ready_start, label_default='NONE', min_identical=5):
     """Set up an UNCONFIRMED inbound plan for these cartons and price it. Confirms nothing.
     source_address: Amazon AddressInput dict (Transcal). box_spec: {'length','width','height',
     'weight_lb'} for a 36-pc carton, or a function warehouse SKU -> that dict.
-    Every placement option Amazon offers is priced with its UPS quotes and the cheapest TOTAL
-    (placement fee + UPS) wins: the cheapest fee alone once cost $1,075 more than splitting
-    (Nov 30 2026). Returns a JSON-safe draft dict."""
+    Only a $0 placement option is taken (Amazon's free split, David Dec 1 2026); when Amazon
+    offers several, each is priced with its partnered UPS quotes and the cheapest UPS wins.
+    A carton type with fewer than min_identical identical cartons stops the plan before
+    Amazon is asked. Returns a JSON-safe draft dict."""
     spec_of = _spec_of(box_spec)
     if not cartons:
         raise InboundError('plan', 'no cartons')
+    short = short_types(cartons, max(1, int(min_identical or 1)))
+    if short:
+        raise RuleError('plan', f'every carton type needs at least {min_identical} identical cartons for a $0 '
+                                f'placement fee, and these have fewer: {", ".join(short)}')
     units = {}
     for c in cartons:
         for m, q in c.contents.items():
@@ -348,9 +390,17 @@ def create_draft(client, name, source_address, cartons, box_spec, ready_start, l
         offered = [o for o in options if o.get('status') == 'OFFERED' and o.get('shipmentIds')]
         if not offered:
             raise InboundError('placement options', 'Amazon offered no placement option')
-        offered = sorted(offered, key=lambda o: (_net_fee(o), len(o['shipmentIds'])))[:MAX_PLACEMENTS_PRICED]
+        draft['placement_offers'] = sorted(({'shipments': len(o['shipmentIds']), 'fee': _net_fee(o)} for o in offered),
+                                           key=lambda x: (x['fee'], -x['shipments']))
+        free = [o for o in offered if _net_fee(o) <= FREE]          # $0 placement only (David, Dec 1 2026)
+        if not free:
+            cheapest = draft['placement_offers'][0]
+            raise RuleError('placement options',
+                            f"Amazon offered no placement without a fee. The cheapest was ${cheapest['fee']:,.2f} for "
+                            f"{cheapest['shipments']} warehouse{'' if cheapest['shipments'] == 1 else 's'}")
+        offered = sorted(free, key=lambda o: -len(o['shipmentIds']))[:MAX_PLACEMENTS_PRICED]
         choices, last_error = [], None
-        for o in offered:                                   # UPS for every option: the total decides
+        for o in offered:                                   # UPS for every $0 option: the cheapest UPS wins
             try:
                 _, w = _post_and_wait(client, f'{API}/inboundPlans/{plan_id}/transportationOptions',
                                       'generateTransportationOptions', 'UPS quotes', body={
@@ -369,8 +419,8 @@ def create_draft(client, name, source_address, cartons, box_spec, ready_start, l
             ups = round(sum(_quote(option_picks[sid]) for sid in o['shipmentIds']), 2)
             choices.append({'option': o, 'picks': option_picks, 'fee': _net_fee(o), 'ups': ups})
         if not choices:
-            raise last_error or InboundError('UPS quotes', 'Amazon offered no partnered UPS quote')
-        best = min(choices, key=lambda c: (round(c['fee'] + c['ups'], 2), len(c['option']['shipmentIds'])))
+            raise last_error or RuleError('UPS quotes', 'Amazon offered no partnered UPS quote')
+        best = min(choices, key=lambda c: (round(c['fee'] + c['ups'], 2), -len(c['option']['shipmentIds'])))
         placement, picks = best['option'], best['picks']
         draft.update(placement_option_id=placement['placementOptionId'], placement_fee=best['fee'],
                      currency=_currency(placement))
@@ -426,12 +476,13 @@ def _packs_by_box_content(option):
 
 
 def _pick_transport(options, shipment_ids):
-    """Cheapest partnered UPS small-parcel quote per shipment, one carrier for all (Amazon's rule)."""
+    """Cheapest partnered UPS small-parcel quote per shipment (UPS only: David, Dec 1 2026; one
+    carrier for all the shipments: Amazon's rule)."""
     by_ship = {}
     for o in options:
         if o.get('shippingSolution') != PARTNERED or o.get('shippingMode') != SMALL_PARCEL:
             continue
-        if o.get('preconditions'):
+        if o.get('preconditions') or not is_ups(o.get('carrier')):
             continue
         by_ship.setdefault(o.get('shipmentId'), []).append(o)
     carriers = None
@@ -439,7 +490,7 @@ def _pick_transport(options, shipment_ids):
         names = {((o.get('carrier') or {}).get('alphaCode') or (o.get('carrier') or {}).get('name')) for o in by_ship.get(sid, [])}
         carriers = names if carriers is None else carriers & names
     if not carriers:
-        raise InboundError('UPS quotes', 'Amazon offered no partnered small-parcel carrier for every shipment')
+        raise RuleError('UPS quotes', 'Amazon offered no partnered UPS quote for every warehouse')
     carrier = sorted(carriers)[0]
     picks = {}
     for sid in shipment_ids:

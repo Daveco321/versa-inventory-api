@@ -16,8 +16,8 @@ import amazon_proposal as M  # noqa: E402
 from tests.test_amazon_planner import BASE, SLIM, listings  # noqa: E402
 
 
-def sample_plan():
-    stock = [P.StockRow(BASE, 360, 0), P.StockRow(f'{BASE}-1515.53233', 144, 0)]
+def sample_plan(single_m=216):
+    stock = [P.StockRow(BASE, 360, 0), P.StockRow(f'{BASE}-1515.53233', single_m, 0)]
     return P.plan_shipment(listings(), stock, lambda b: SLIM)
 
 
@@ -44,10 +44,10 @@ class SkuListTests(unittest.TestCase):
         self.assertTrue(all(r[col['# of box']] is None and r[col['Warehouse SKU']] is None for r in body[1:6]))
         self.assertTrue(body[0][col['Why']].startswith('Sold 320'))      # the reason sits on the style's first row
         self.assertTrue(all(r[col['Why']] in (None, '') for r in body[1:]))
-        self.assertEqual(['Total', 504, 14], [total[0], total[col['Qty Selected']], total[col['# of box']]])
+        self.assertEqual(['Total', 576, 16], [total[0], total[col['Qty Selected']], total[col['# of box']]])
         single = [r for r in body if r[col['Warehouse SKU']] == f'{BASE}-1515.53233'][0]
         self.assertEqual('36 of size M', single[col['Packed as']])
-        self.assertEqual([144, 4, 10, 100, 3], single[col['Qty Selected']:col['Days left'] + 1])
+        self.assertEqual([216, 6, 10, 100, 3], single[col['Qty Selected']:col['Days left'] + 1])
         self.assertTrue(any(str(m) == 'A3:A7' or str(m).startswith('A2:') for m in ws.merged_cells.ranges))
 
     def test_filename(self):
@@ -57,27 +57,27 @@ class SkuListTests(unittest.TestCase):
 class EmailTests(unittest.TestCase):
 
     def email(self, **kw):
-        args = dict(fcs=[{'fc': 'TST1', 'city': 'TESTVILLE', 'state': 'ca', 'cartons': 14, 'units': 504}],
-                    costs={'placement_fee': 10, 'shipping': 40.5, 'choices': [
-                        {'shipments': 1, 'fee': 100.0, 'ups': 30.0, 'total': 130.0, 'chosen': False},
-                        {'shipments': 2, 'fee': 10.0, 'ups': 40.5, 'total': 50.5, 'chosen': True}]},
+        args = dict(fcs=[{'fc': 'TST1', 'city': 'TESTVILLE', 'state': 'ca', 'cartons': 16, 'units': 576}],
+                    costs={'placement_fee': 0, 'shipping': 57.6, 'warehouses': 1},
                     meta_for=META.get, cartons_line='24x18x9 in, 22 lb.',
                     expires=datetime(2026, 11, 26, 13, 0))
+        plan = sample_plan(kw.pop('single_m', 216))
         args.update(kw)
-        return M.proposal_email(sample_plan(), date(2026, 11, 23), **args)
+        return M.proposal_email(plan, date(2026, 11, 23), **args)
 
     def test_subject_summary_table_and_how_to_answer(self):
         subject, body, text = self.email()
-        self.assertEqual('Amazon shipment for your OK: 14 cartons, 504 units (11/23)', subject)
+        self.assertEqual('Amazon shipment for your OK: 16 cartons, 576 units (11/23)', subject)
         self.assertIn('Nothing has been sent yet.', text)
-        self.assertIn('Amazon warehouse: TST1 in Testville, CA: 14 cartons, 504 units', text)
-        self.assertIn('Cost: placement fee $10.00 + UPS $40.50 = $50.50 ($0.10 a unit)', text)
-        self.assertIn('Other choices: 1 warehouse: $100.00 + UPS $30.00 = $130.00. The agent picks the cheapest total.', text)
-        self.assertIn(f'{BASE} (Testbrand, White Solid): 10 prepacks (S4 M8 MT4 L4 LT8 XL8) + by size: M 4. '
-                      '14 cartons, 504 units.', text)
+        self.assertIn('Amazon warehouse: TST1 in Testville, CA: 16 cartons, 576 units', text)
+        self.assertIn('Cost: UPS $57.60, $0.10 a unit. Placement fee $0.00.', text)
+        self.assertNotIn('Other choices', text)                     # $0 placement only: there is no choice to show
+        self.assertIn(f'{BASE} (Testbrand, White Solid): 10 prepacks (S4 M8 MT4 L4 LT8 XL8) + by size: M 6. '
+                      '16 cartons, 576 units.', text)
         self.assertIn('YES to send it.', text)
         self.assertIn(f'"drop {BASE}"', text)                       # examples come from this shipment
-        self.assertIn(f'"only 13 cartons of {BASE}"', text)
+        self.assertIn(f'"only 11 cartons of {BASE}"', text)         # a cut that keeps 5+ of each carton type
+        self.assertNotIn('Waiting for a later shipment', text)
         self.assertIn('If there is no answer by Thursday, November 26, the draft is cancelled', text)
         self.assertNotIn('PENDING', text)
         for part in (subject, body, text):
@@ -87,9 +87,20 @@ class EmailTests(unittest.TestCase):
     def test_heads_up_when_every_free_carton_is_already_going(self):
         _s, _b, text = self.email()
         self.assertIn(f'{BASE} sells about 320 a month and has about 6 days left at Amazon. '
-                      'This sends every free carton at Transcal (14). The next 720 arrive May 19, 2027.', text)
+                      'This sends every free carton at Transcal (16). The next 720 arrive May 19, 2027.', text)
         _s, _b, text = self.email(meta_for=lambda b: {})
         self.assertIn('Nothing more is on order.', text)
+
+    def test_carton_types_under_five_are_listed_as_waiting(self):
+        _s, body, text = self.email(single_m=144)                    # only 4 single M cartons free
+        self.assertIn('Waiting for a later shipment:\nEvery carton type ships as 5 or more identical cartons, so the '
+                      'placement fee is $0. These could not make that this time:\n'
+                      f'- {BASE} size M: only 4 free at Transcal.', text)
+        self.assertIn('<b>Waiting for a later shipment</b>', body)
+        held = [{'base': 'AMZZ1', 'what': 'S', 'why': 'x'}, {'base': 'AMZZ1', 'what': 'XL', 'why': 'x'},
+                {'base': 'AMZZ1', 'what': 'prepacks', 'why': 'y'}, {'base': 'AMZZ2', 'what': 'M', 'why': 'x'}]
+        self.assertEqual(['AMZZ1 sizes S and XL: x.', 'AMZZ1 prepacks: y.', 'AMZZ2 size M: x.'],
+                         M.waiting_lines({'held': held}))
 
     def test_html_is_escaped(self):
         _s, body, _t = self.email(meta_for=lambda b: {'brand': 'A&B <x>'})
@@ -133,6 +144,15 @@ class FailureEmailTests(unittest.TestCase):
         self.assertIn('nothing was created at Amazon and nothing was sent', text)
         self.assertNotIn('try again on the next run', text)
         self.assertIn('<b>What Amazon said:</b>', body)
+
+    def test_a_rule_refusal_says_so(self):
+        import amazon_inbound as I
+        err = I.RuleError('placement options', 'Amazon offered no placement without a fee. The cheapest was $61.20 '
+                                               'for 1 warehouse')
+        _subject, body, text = M.failure_email(sample_plan(), date(2026, 12, 1), err, 'A1201a')
+        self.assertIn('keeps your rules (UPS only and a $0 placement fee), so nothing was set up', text)
+        self.assertIn('Why: Amazon offered no placement without a fee. The cheapest was $61.20 for 1 warehouse', text)
+        self.assertNotIn('placement options:', text)
 
 
 if __name__ == '__main__':

@@ -30,6 +30,14 @@ How a style is judged (David's team model, the Sep 2026 Q4 replens):
     cap          a style never gets more cartons than it takes to reach its target
                  (ceil(gap / 36)). Without it, a fast size that has only 4 pieces in each
                  prepack pulled in years of stock of every other size (David, Nov 30 2026).
+    5 cartons    every carton type (a style's prepack, or one size of a style) goes as at least
+                 5 identical cartons, so Amazon splits the shipment over about 5 warehouses with
+                 NO placement fee (David, Dec 1 2026: "the agent MUST make sure that we use UPS
+                 only, and that there are $0 in placement fees"; Amazon's rule for its free
+                 "Amazon-optimized" split; every 5-warehouse shipment Jul-Sep 2026 had it). A type
+                 that needs fewer is raised to 5 when Transcal has 5 free, the style's cap has
+                 room, and (one size) 5 cartons are not more than a year of that size's sales.
+                 Otherwise it waits for a later shipment and plan['held'] says why.
     never sent   -V partial cartons, store accounts' stock (non-AM), AMNASU201WH1/WH2/WH3,
                  sizes without an active Amazon listing
 """
@@ -50,11 +58,75 @@ DEFAULTS = {
     'velocity_weight': 0.7,
     'excluded_bases': ('AMNASU201WH1', 'AMNASU201WH2', 'AMNASU201WH3'),
     'cap_at_target': True,
+    'min_identical_cartons': 5,     # Amazon's free split needs 5+ identical cartons of each carton type
+    'round_up_max_days': 365,       # a size is raised to 5 cartons only if that is at most this many days of its sales
 }
+
 
 def _ceil(x):
     """Whole cartons for x, without float dust: 443.99999/4 must not become 112 cartons."""
     return int(math.ceil(round(x, 6)))
+
+
+def min_cartons(settings=None):
+    """The fewest identical cartons a carton type may ship as (planner settings, default 5)."""
+    cfg = dict(DEFAULTS)
+    cfg.update(settings or {})
+    try:
+        return max(1, int(cfg.get('min_identical_cartons') or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def carton_types(cartons):
+    """Identical cartons (same Amazon SKUs and quantities) grouped, first seen first:
+    [(contents dict, number of cartons, first warehouse SKU)]."""
+    out, where = [], {}
+    for c in cartons:
+        key = tuple(sorted(c.contents.items()))
+        if key in where:
+            out[where[key]][1] += 1
+        else:
+            where[key] = len(out)
+            out.append([dict(c.contents), 1, c.warehouse_sku])
+    return [tuple(x) for x in out]
+
+
+def fit_cartons(counts, n, minimum):
+    """How many cartons of each carton type to keep when a style is cut to n cartons. Every kept
+    type keeps at least `minimum` (Amazon's free split); types are given most needed first.
+    counts: [cartons per type]. Returns a list of the same length."""
+    out = [0] * len(counts)
+    usable = [i for i, c in enumerate(counts) if c >= minimum]
+    chosen = usable[:max(0, min(len(usable), n // minimum))]
+    left = n - minimum * len(chosen)
+    for i in chosen:
+        out[i] = minimum
+    for i in chosen:
+        more = min(counts[i] - minimum, left)
+        out[i] += more
+        left -= more
+    return out
+
+
+def _round_up(want, minimum, free, room, at, sold, max_days, size_level):
+    """(cartons, why) for a carton type that wants fewer than `minimum` cartons. It goes as
+    `minimum` when Transcal has that many free and the style's cap has room for them; one size
+    also needs the extra to be at most max_days of its own sales. Otherwise (0, the reason)."""
+    if free < minimum:
+        return 0, f'only {free} free at Transcal'
+    if room is not None and room < minimum:
+        if size_level:
+            return 0, f'the rest of this shipment brings the style within {minimum} cartons of its target'
+        return 0, f'Amazon is less than {minimum} cartons short of its target'
+    if size_level and max_days:
+        days = _days(at + minimum * K.CARTON_UNITS, sold)
+        if days is None:
+            return 0, 'no sales in the last 30 days'
+        if days > max_days:
+            span = 'a year' if int(max_days) == 365 else f'{int(max_days)} days'
+            return 0, f'{minimum} cartons would be more than {span} of its sales'
+    return minimum, ''
 
 
 _WORD_SIZE = {'SMALL': 'S', 'MEDIUM': 'M', 'LARGE': 'L', 'X-LARGE': 'XL', 'XLARGE': 'XL',
@@ -138,6 +210,8 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
     cfg.update(settings or {})
     excluded = {K.norm_sku(b) for b in cfg['excluded_bases']}
     w = float(cfg['velocity_weight'])
+    minimum = min_cartons(settings)
+    max_days = cfg.get('round_up_max_days')
 
     # Amazon side, by style and letter size
     by_base = {}
@@ -167,7 +241,7 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
             continue
         singles.setdefault(parts.base, {}).setdefault(size, []).append([sku, free])
 
-    styles, cartons, skipped = [], [], []
+    styles, cartons, skipped, held_list = [], [], [], []
     bases = sorted(set(pool) | set(singles))
     for base in bases:
         free_total = pool.get(base, 0) + sum(f for rows in singles.get(base, {}).values() for _s, f in rows)
@@ -211,7 +285,7 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
         total_share = sum(share.values()) or 1.0
         need = {s: max(0.0, target * share[s] / total_share - at_amz.get(s, 0)) for s in all_sizes}
         target_size = {s: listing for s, listing in ((s, _pick_listing(sizes.get(s, []))) for s in all_sizes) if listing}
-        notes = []
+        notes, held = [], []
 
         # 1) prepack cartons from the style's pool
         k = 0
@@ -222,10 +296,18 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
                 notes.append('prepack not sent: no active Amazon listing for size ' + ', '.join(missing))
             else:
                 wants = [_ceil(need[s] / ratio[s]) for s in ratio if need.get(s, 0) > 0 and ratio[s] > 0]
-                k = min(pool_cartons, max(wants) if wants else 0)
-                if cap is not None and k > cap:
-                    k = cap
-                    notes.append(f'held to {cap} cartons so Amazon reaches about its {target:,} target')
+                want = min(pool_cartons, max(wants) if wants else 0)
+                capped = cap is not None and want > cap
+                if capped:
+                    want = cap
+                if 0 < want < minimum:
+                    k, why = _round_up(want, minimum, pool_cartons, cap, at_amazon, velocity, max_days, False)
+                    if not k:
+                        held.append({'what': 'prepacks', 'cartons': want, 'why': why})
+                else:
+                    k = want
+                    if capped:
+                        notes.append(f'held to {cap} cartons so Amazon reaches about its {target:,} target')
         elif pool_cartons and not ratio:
             notes.append('prepack not sent: no prepack rule matches this style')
         sent = {s: k * ratio.get(s, 0) for s in all_sizes} if (k and ratio) else {s: 0 for s in all_sizes}
@@ -238,11 +320,10 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
                 lines.append({'warehouse_sku': base, 'amazon_sku': target_size[s].sku, 'size': s,
                               'kind': 'prepack', 'units': k * ratio[s], 'cartons': k})
 
-        # 2) single-size cartons for sizes still short, the neediest first (it matters once the cap bites)
+        # 2) single-size cartons for sizes still short, the neediest first (it matters once the cap
+        #    bites); each size goes as at least `minimum` identical cartons or waits
         room = None if cap is None else cap - k
         for s in sorted(all_sizes, key=lambda z: (-(need.get(z, 0) - sent.get(z, 0)), K.size_rank(z))):
-            if room is not None and room <= 0:
-                break
             short = need.get(s, 0) - sent.get(s, 0)
             if short <= 0:
                 continue
@@ -254,9 +335,17 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
             if listing is None:
                 notes.append(f'size {s} not sent: no active Amazon listing')
                 continue
-            want = min(_ceil(short / K.CARTON_UNITS), available)
-            if room is not None:
-                want = min(want, room)
+            wanted = min(_ceil(short / K.CARTON_UNITS), available)
+            want = wanted if room is None else min(wanted, room)
+            if want <= 0:
+                continue                               # the style's cap is used up
+            if want < minimum:
+                if short < K.CARTON_UNITS:
+                    continue                           # short less than one carton: never worth 5
+                want, why = _round_up(want, minimum, available, room, at_amz.get(s, 0), sold.get(s, 0), max_days, True)
+                if not want:
+                    held.append({'what': s, 'cartons': wanted, 'why': why})
+                    continue
             for row in rows:
                 if want <= 0:
                     break
@@ -272,8 +361,10 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
                 lines.append({'warehouse_sku': row[0], 'amazon_sku': listing.sku, 'size': s,
                               'kind': 'single', 'units': n * K.CARTON_UNITS, 'cartons': n})
 
+        held_list += [dict(h, base=base) for h in held]
         if not style_cartons:
-            skipped.append({'base': base, 'reason': '; '.join(notes) or 'the sizes Amazon needs are not free at Transcal'})
+            reason = '; '.join(notes + [f"{h['what']} wait ({h['why']})" for h in held])
+            skipped.append({'base': base, 'reason': reason or 'the sizes Amazon needs are not free at Transcal'})
             continue
         lines.sort(key=lambda ln: (ln['kind'] != 'prepack', K.size_rank(ln['size'])))
         for ln in lines:
@@ -287,11 +378,12 @@ def plan_shipment(listings, stock, prepack_for, settings=None):
                        'free_cartons': free_total // K.CARTON_UNITS,
                        'prepack_cartons': k, 'single_cartons': len(style_cartons) - k,
                        'cartons': len(style_cartons), 'units': units, 'lines': lines, 'notes': notes,
-                       'why': why_text(velocity, at_amazon, days, tier, target)})
+                       'held': held, 'why': why_text(velocity, at_amazon, days, tier, target)})
         cartons += style_cartons
 
     styles.sort(key=lambda st: (st['days_left'] if st['days_left'] is not None else 10 ** 6, st['base']))
     return {'styles': styles, 'cartons': cartons, 'skipped': skipped, 'unreadable_sizes': unreadable,
+            'held': held_list, 'min_cartons': minimum,
             'totals': {'styles': len(styles), 'cartons': len(cartons), 'units': sum(c.units for c in cartons)}}
 
 

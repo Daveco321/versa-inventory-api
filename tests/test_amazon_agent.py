@@ -46,17 +46,20 @@ class FakeInbound:
     ready_window_start = staticmethod(I.ready_window_start)
     ticket_shipments = staticmethod(I.ticket_shipments)
 
-    def __init__(self, fail_create=False, box_list=True):
-        self.created, self.cancelled, self.confirmed = [], [], []
+    def __init__(self, fail_create=False, box_list=True, fee=0.0):
+        self.created, self.cancelled, self.confirmed, self.minimums = [], [], [], []
         self.fail_create = fail_create
         self.box_list = box_list
+        self.fee = fee
 
-    def create_draft(self, client, name, source, cartons, box_spec, ready):
+    def create_draft(self, client, name, source, cartons, box_spec, ready, min_identical=1):
+        self.minimums.append(min_identical)
         if self.fail_create:
-            raise I.InboundError('placement options', 'Amazon refused')
+            raise self.fail_create if isinstance(self.fail_create, Exception) else I.InboundError(
+                'placement options', 'Amazon refused')
         self.created.append([c.warehouse_sku for c in cartons])
         n = len(self.created)
-        return {'inbound_plan_id': f'wf{n}', 'placement_option_id': f'pl{n}', 'placement_fee': 0.0,
+        return {'inbound_plan_id': f'wf{n}', 'placement_option_id': f'pl{n}', 'placement_fee': self.fee,
                 'shipping_cost': 42.5, 'warnings': [], 'shipments': [
                     {'shipment_id': f'sh{n}', 'fc': 'SWF2', 'address': {'line1': '557 Tuckahoe Road', 'line2': '',
                                                                        'city': 'Yonkers', 'state': 'NY', 'zip': '10710'},
@@ -78,10 +81,10 @@ class FakeInbound:
 
 
 class Harness:
-    def __init__(self, connected=True, configured=True, fail_create=False, box_list=True, stock=None):
+    def __init__(self, connected=True, configured=True, fail_create=False, box_list=True, stock=None, fee=0.0):
         self.store = {}
         self.sent = []
-        self.inbound = FakeInbound(fail_create, box_list)
+        self.inbound = FakeInbound(fail_create, box_list, fee)
         rows = stock or [P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU902SLS', 360, 0)]
         self.agent = A.Agent({
             'client': (lambda: object()) if connected else (lambda: None),
@@ -123,7 +126,8 @@ class RunTests(unittest.TestCase):
         self.assertEqual(DAVID, mail['to'])
         self.assertIn('[ref A1123a]', mail['subject'])
         self.assertEqual(['Amazon SKU List 11.23.xlsx', 'Transcal Pick Ticket 11.23 - Amazon draft A1123a.xlsx'], mail['files'])
-        self.assertIn('placement fee $0.00 + UPS $42.50 = $42.50', mail['html'])
+        self.assertIn('UPS $42.50, $0.06 a unit. Placement fee $0.00.', mail['html'])
+        self.assertEqual([5], h.inbound.minimums)                      # Amazon's free split: 5 of each carton
         self.assertIn('SWF2 in Yonkers, NY: 20 cartons', mail['html'])
         self.assertIn('From your last shipments', mail['html'])
         self.assertIn('the draft is cancelled', mail['html'])
@@ -149,8 +153,16 @@ class RunTests(unittest.TestCase):
         out = h.agent.run(NOW)
         self.assertEqual('draft_failed', out['status'])
         self.assertIn('could not be set up', h.sent[0]['subject'])
+        self.assertIn('What Amazon said:', h.sent[0]['html'])
         self.assertEqual(['Amazon SKU List 11.23.xlsx'], h.sent[0]['files'])
         self.assertIsNone(h.store['state']['current'])
+
+    def test_no_free_placement_is_reported_as_the_rule(self):
+        h = Harness(fail_create=I.RuleError('placement options', 'Amazon offered no placement without a fee. '
+                                                                  'The cheapest was $61.20 for 1 warehouse'))
+        self.assertEqual('draft_failed', h.agent.run(NOW)['status'])
+        self.assertIn('keeps your rules (UPS only and a $0 placement fee)', h.sent[0]['html'])
+        self.assertIn('<b>Why:</b> Amazon offered no placement without a fee. The cheapest was $61.20', h.sent[0]['html'])
 
 
 class ReplyTests(unittest.TestCase):
@@ -207,11 +219,18 @@ class ReplyTests(unittest.TestCase):
         self.assertEqual('replaced', self.h.store['state']['proposals']['A1123a']['status'])
 
     def test_cap_a_style(self):
-        out = self.h.agent.handle_reply(DAVID, self.subject, 'only 2 cartons of AMZZSU902SLS')
+        out = self.h.agent.handle_reply(DAVID, self.subject, 'only 6 cartons of AMZZSU902SLS')
         self.assertEqual('proposed', out['status'])
         new = self.h.inbound.created[-1]
-        self.assertEqual(2, sum(1 for w in new if w.startswith('AMZZSU902SLS')))
+        self.assertEqual(6, sum(1 for w in new if w.startswith('AMZZSU902SLS')))
         self.assertTrue(any(w.startswith('AMZZSU901SLS') for w in new))
+        self.assertIn('AMZZSU902SLS cut to 6 cartons', self.h.sent[0]['html'])
+
+    def test_a_cut_under_five_cartons_leaves_the_style_out_and_says_why(self):
+        out = self.h.agent.handle_reply(DAVID, self.subject, 'only 2 cartons of AMZZSU902SLS')
+        self.assertEqual('proposed', out['status'])
+        self.assertFalse(any(w.startswith('AMZZSU902SLS') for w in self.h.inbound.created[-1]))
+        self.assertIn('AMZZSU902SLS left out, because 2 cartons is under the 5 identical cartons', self.h.sent[0]['html'])
 
     def test_a_style_not_on_the_shipment_changes_nothing(self):
         out = self.h.agent.handle_reply(DAVID, self.subject, 'drop AMZZSU999SLS')
@@ -286,6 +305,21 @@ class SwitchAndPreviewTests(unittest.TestCase):
         h.agent.run(NOW)
         self.assertIn('AMZZSU902SLS: 28x18x12 in, 22 lb', h.sent[0]['html'])
 
+    def test_a_yes_on_a_draft_with_a_placement_fee_is_refused(self):
+        h = Harness(fee=250.0)                      # e.g. a draft made before the $0 rule (Dec 1 2026)
+        h.agent.run(NOW)
+        subject = 'Re: ' + h.sent[0]['subject']
+        h.sent.clear()
+        out = h.agent.handle_reply(DAVID, subject, 'YES')
+        self.assertEqual('refused', out['status'])
+        self.assertEqual([], h.inbound.confirmed)
+        self.assertEqual(['wf1'], h.inbound.cancelled)
+        self.assertEqual(1, len(h.sent))                                # David hears why; Transcal hears nothing
+        self.assertIn('has a $250.00 placement fee', h.sent[0]['html'])
+        self.assertIn('UPS only with a $0 placement fee', h.sent[0]['html'])
+        self.assertEqual('', A._breaks_rules({'placement_fee': 0, 'shipments': [{'carrier': 'United Parcel Service Inc.'}]}))
+        self.assertIn('instead of UPS', A._breaks_rules({'placement_fee': 0, 'shipments': [{'carrier': 'FedEx'}]}))
+
     def test_cancel_the_waiting_draft(self):
         h = Harness()
         self.assertEqual('nothing_to_cancel', h.agent.cancel_current(NOW)['status'])
@@ -328,10 +362,10 @@ class AssistantAndTranscalTests(unittest.TestCase):
         self.assertIn('did not return the box list for FBATESTZZZZ', to_david['html'])
 
     def test_a_shipment_with_single_sizes_does_not_say_prepacks_only(self):
-        h = Harness(stock=[P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU901SLS-1515.53233', 144, 0),
+        h = Harness(stock=[P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU901SLS-1515.53233', 180, 0),
                            P.StockRow('AMZZSU902SLS', 360, 0)])
         h.agent.run(NOW)
-        self.assertTrue(any('-' in w for w in h.inbound.created[0]))     # a single-size carton is on it
+        self.assertEqual(5, sum(1 for w in h.inbound.created[0] if '-' in w))     # 5 single-size M cartons
         subject = 'Re: ' + h.sent[0]['subject']
         h.sent.clear()
         h.agent.handle_reply(DAVID, subject, 'yes')

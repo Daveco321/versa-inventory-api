@@ -27,14 +27,14 @@ def plan(lst, stock, ratio=SLIM, **settings):
 class PlanTests(unittest.TestCase):
 
     def test_prepacks_first_then_single_sizes(self):
-        stock = [P.StockRow(BASE, 360, 0), P.StockRow(f'{BASE}-1515.53233', 144, 0)]
+        stock = [P.StockRow(BASE, 360, 0), P.StockRow(f'{BASE}-1515.53233', 216, 0)]
         res = plan(listings(), stock)
         self.assertEqual(1, len(res['styles']))
         st = res['styles'][0]
         self.assertEqual(('HOT', 1512, 320, 60), (st['tier'], st['target'], st['velocity'], st['at_amazon']))
         self.assertEqual(10, st['prepack_cartons'])           # the neediest size wants more; the pool has 10
-        self.assertEqual(4, st['single_cartons'])             # M is still short: all 4 single M cartons
-        self.assertEqual(504, st['units'])
+        self.assertEqual(6, st['single_cartons'])             # M is still short: all 6 single M cartons
+        self.assertEqual(576, st['units'])
         self.assertTrue(all(c.units == 36 for c in res['cartons']))
         prepack = [c for c in res['cartons'] if c.is_prepack][0]
         self.assertEqual({f'{BASE}-S-FBA': 4, f'{BASE}-M-FBA': 8, f'{BASE}-MT-FBA': 4, f'{BASE}-L-FBA': 4,
@@ -43,9 +43,10 @@ class PlanTests(unittest.TestCase):
         self.assertEqual({f'{BASE}-1515.53233'}, {c.warehouse_sku for c in single})
         self.assertEqual({f'{BASE}-M-FBA': 36}, single[0].contents)
         m_line = [ln for ln in st['lines'] if ln['kind'] == 'single'][0]
-        self.assertEqual((144, 4, 10, 100, 3), (m_line['units'], m_line['cartons'], m_line['at_amazon'],
+        self.assertEqual((216, 6, 10, 100, 3), (m_line['units'], m_line['cartons'], m_line['at_amazon'],
                                                  m_line['sold30'], m_line['days_left']))
         self.assertIn('Sold 320 in the last 30 days', st['why'])
+        self.assertEqual([], res['held'])
 
     def test_a_style_stops_at_its_target(self):
         # one fast size with only 4 pieces in each prepack used to pull in years of every other size
@@ -72,8 +73,14 @@ class PlanTests(unittest.TestCase):
         res = plan(listings(), stock)
         self.assertEqual([], res['styles'])
         self.assertEqual([], res['cartons'])
-        stock = [P.StockRow(BASE, 360, 300)]                   # 60 free: one prepack carton
-        self.assertEqual(1, plan(listings(), stock)['totals']['cartons'])
+        stock = [P.StockRow(BASE, 360, 160)]                   # 200 free: 5 prepack cartons
+        self.assertEqual(5, plan(listings(), stock)['totals']['cartons'])
+        stock = [P.StockRow(BASE, 360, 300)]                   # 60 free: 1 carton, under Amazon's 5
+        res = plan(listings(), stock)
+        self.assertEqual(0, res['totals']['cartons'])
+        self.assertEqual([{'base': BASE, 'what': 'prepacks', 'cartons': 1, 'why': 'only 1 free at Transcal'}], res['held'])
+        self.assertIn('prepacks wait (only 1 free at Transcal)', res['skipped'][0]['reason'])
+        self.assertEqual(1, plan(listings(), stock, min_identical_cartons=1)['totals']['cartons'])   # without the rule
 
     def test_store_account_stock_and_partial_cartons_never_ship(self):
         stock = [P.StockRow('ROZZSU901SLS', 3600, 0), P.StockRow(f'{BASE}-V', 30, 0), P.StockRow('AMZZSU901SLS-V', 72, 0)]
@@ -115,6 +122,70 @@ class PlanTests(unittest.TestCase):
         lst = [x._replace(active=False) if x.sku.endswith('-M-FBA') else x for x in lst]
         res = plan(lst, [P.StockRow(f'{BASE}-1515.53233', 144, 0)])
         self.assertEqual(0, res['totals']['cartons'])
+
+
+def by_size(avail, sold=SOLD, base=BASE):
+    """Listings with a different number at Amazon for each size."""
+    return [P.Listing(f'{base}-{s}-FBA', f'B0ZZ{s}', 'B0ZZPARENT', avail.get(s, 0), 0, q) for s, q in sold.items()]
+
+
+M_ROW, L_ROW, XL_ROW, S_ROW = (f'{BASE}-1515.53233', f'{BASE}-1616.53233', f'{BASE}-1717.53435', f'{BASE}-1414.53233')
+
+
+class FiveCartonTests(unittest.TestCase):
+    """Amazon splits a shipment for free only when each carton type has 5+ identical cartons
+    (David, Dec 1 2026: UPS only and $0 placement, every time)."""
+
+    def test_sizes_short_a_few_cartons_go_as_five(self):
+        # M short 72 (2 cartons), L short 49 (2), XL short 73 (3); every size has 6 free at Transcal
+        lst = by_size({'M': 360, 'L': 200, 'XL': 160})
+        stock = [P.StockRow(M_ROW, 216, 0), P.StockRow(L_ROW, 216, 0), P.StockRow(XL_ROW, 216, 0)]
+        res = plan(lst, stock)
+        st = res['styles'][0]
+        sent = {ln['size']: ln['cartons'] for ln in st['lines']}
+        self.assertEqual({'M': 5, 'L': 5, 'XL': 5}, sent)
+        self.assertEqual(22, st['cap'])
+        self.assertTrue(all(n >= 5 for _c, n, _w in P.carton_types(res['cartons'])))
+        self.assertEqual({'M': 2, 'L': 2, 'XL': 3}, {ln['size']: ln['cartons'] for ln in
+                                                     plan(lst, stock, min_identical_cartons=1)['styles'][0]['lines']})
+
+    def test_a_slow_size_waits_instead_of_getting_years_of_stock(self):
+        sold = dict(SOLD, S=2)                                     # S sells 2 a month
+        lst = by_size({'M': 360, 'L': 200, 'XL': 160}, sold=sold)
+        stock = [P.StockRow(S_ROW, 216, 0), P.StockRow(M_ROW, 216, 0)]
+        res = plan(lst, stock)
+        self.assertEqual({'M': 5}, {ln['size']: ln['cartons'] for ln in res['styles'][0]['lines']})
+        self.assertEqual([{'base': BASE, 'what': 'S', 'cartons': 2, 'why': '5 cartons would be more than a year of its sales'}],
+                         res['held'])
+
+    def test_fewer_than_five_free_waits(self):
+        res = plan(listings(), [P.StockRow(BASE, 360, 0), P.StockRow(M_ROW, 144, 0)])
+        st = res['styles'][0]
+        self.assertEqual((10, 0), (st['prepack_cartons'], st['single_cartons']))
+        self.assertEqual([{'base': BASE, 'what': 'M', 'cartons': 4, 'why': 'only 4 free at Transcal'}], res['held'])
+        self.assertEqual(4, plan(listings(), [P.StockRow(BASE, 360, 0), P.StockRow(M_ROW, 144, 0)],
+                                 min_identical_cartons=1)['styles'][0]['single_cartons'])
+
+    def test_a_style_within_five_cartons_of_its_target_waits(self):
+        res = plan(listings(available=235), [P.StockRow(BASE, 360, 0)])    # 1,410 of 1,512: 3 cartons short
+        self.assertEqual(0, res['totals']['cartons'])
+        self.assertEqual('prepacks', res['held'][0]['what'])
+        self.assertIn('less than 5 cartons short of its target', res['skipped'][0]['reason'])
+
+    def test_cutting_a_style_keeps_five_of_each_carton_type(self):
+        self.assertEqual([5, 5, 0, 0], P.fit_cartons([11, 6, 5, 3], 10, 5))
+        self.assertEqual([7, 5, 0, 0], P.fit_cartons([11, 6, 5, 3], 12, 5))
+        self.assertEqual([0, 0, 0, 0], P.fit_cartons([11, 6, 5, 3], 4, 5))
+        self.assertEqual([11, 6, 5, 0], P.fit_cartons([11, 6, 5, 3], 100, 5))
+        self.assertEqual([1, 1, 1, 0], P.fit_cartons([11, 6, 5, 3], 3, 1))
+
+    def test_carton_types_group_identical_cartons(self):
+        a = P.Carton('AMZZ1', {'X-M': 36})
+        b = P.Carton('AMZZ1-1515', {'X-M': 36})                # another warehouse row, same Amazon carton
+        c = P.Carton('AMZZ2', {'X-M': 4, 'X-L': 32})
+        self.assertEqual([({'X-M': 36}, 2, 'AMZZ1'), ({'X-M': 4, 'X-L': 32}, 1, 'AMZZ2')], P.carton_types([a, b, c]))
+        self.assertEqual(5, P.min_cartons())
+        self.assertEqual(1, P.min_cartons({'min_identical_cartons': 0}))
 
 
 class RuleTests(unittest.TestCase):
