@@ -44,6 +44,7 @@ No email address, account id or Amazon number is written in this file: settings 
 encrypted, and this repository is public.
 """
 import base64
+import json
 import re
 import threading
 from datetime import datetime, timedelta, timezone
@@ -463,6 +464,33 @@ class Agent:
                              'cartons': compact['cartons'], 'leftovers': compact['leftovers']}
         return out
 
+    def verify_current(self, ref=None, now=None):
+        """Read-only: what Amazon holds right now for a proposal's drafts (the current one unless
+        ref names another): the placement fee and shipments, each shipment's units against the pick
+        ticket, each UPS quote, and when Amazon's offers run out. Nothing at Amazon changes."""
+        now = _now(now)
+        with self._lock:
+            st = self._state()
+            s = self.settings()
+            if not ref:
+                ref = st.get('current') or (sorted(st['proposals'])[-1] if st['proposals'] else None)
+            prop = st['proposals'].get(ref) if ref else None
+            if not prop:
+                return {'status': 'no_proposal'}
+            drafts = json.loads(json.dumps(_drafts(prop)))
+            status, created = prop['status'], prop['created']
+        client = self.d['client']()
+        if client is None:
+            return {'status': 'error', 'detail': 'not connected to Amazon'}
+        checks = [self.inbound.verify_draft(client, d, now) for d in drafts]
+        stamps = [c['placement']['expiration'] for c in checks if c.get('placement') and c['placement'].get('expiration')]
+        stamps += [t['expiration'] for c in checks for t in c['transport'] if t.get('expiration')]
+        expires = (datetime.strptime(created, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+                   + timedelta(days=int(s.get('expire_days') or 3)))
+        return {'ref': ref, 'status': status, 'checked_at': _iso(now), 'proposal_expires': _iso(expires),
+                'amazon_expires': min(stamps, key=lambda x: str(x)[:19]) if stamps else None, 'drafts': checks,
+                'problems': [p for c in checks for p in c['problems']]}
+
     def cancel_current(self, now=None, why='cancelled by an admin'):
         """Cancel the proposal waiting for an answer, and its draft at Amazon. Never ships anything."""
         now = _now(now)
@@ -567,6 +595,29 @@ class Agent:
                          f'<p>Nothing was confirmed. This draft {_esc(broken)}, and your rule is UPS only with a $0 '
                          'placement fee. I cancelled it at Amazon. The next run sends a new proposal.</p>')
             return {'status': 'refused', 'ref': prop['id'], 'detail': broken}
+        # What Amazon holds right now, read before anything is confirmed: the YES was for the fee,
+        # warehouses and units David saw, and Amazon's offers and UPS quotes run out (David, Dec 1
+        # 2026: "make sure there are actually no placement fees ... make sure the pick ticket is accurate")
+        stale = []
+        for d in drafts:
+            try:
+                stale += self.inbound.verify_draft(client, d, now)['problems']
+            except Exception as e:                  # no answer: confirm nothing, keep it waiting
+                self._log(st, now, 'check_failed', f"{prop['id']}: {e}")
+                self._save(st)
+                self._notify(s, s['david'], f'Re: {subject}',
+                             '<p>Nothing was confirmed yet. Before confirming, I check the draft at Amazon, and Amazon '
+                             f'did not answer ({_esc(M.amazon_reason(e))}). The shipment is still waiting for you: '
+                             'please reply YES again in a few minutes.</p>')
+                return {'status': 'check_failed', 'ref': prop['id'], 'detail': str(e)[:300]}
+        if stale:                                   # Amazon changed it since David saw it: set it up again
+            why = '; '.join(stale)
+            self._cancel_quietly(client, prop, st, now, 'replaced', f'Amazon changed the draft: {why}')
+            out = self._propose(client, st, s, _expand(prop['plan']), now, replaces=prop['id'],
+                                note=('Nothing was confirmed on your YES, because Amazon changed the draft after you '
+                                      f'saw it: {why}. This is the same shipment set up again with what Amazon offers '
+                                      'now. Please check it and reply YES again.'))
+            return dict(out, replaced=prop['id'], detail=why)
         confirmed, failed = [], None                # the $0 shipment first, then the leftovers
         for d in drafts:
             try:

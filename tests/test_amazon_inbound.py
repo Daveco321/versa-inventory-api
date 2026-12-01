@@ -6,8 +6,9 @@ import io
 import os
 import sys
 import unittest
+from datetime import datetime, timezone
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT =os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
@@ -34,6 +35,9 @@ class Config:
 class FakeAmazon:
     def __init__(self, fail_op=None, bad_split=False, prep_details=None, prep_reject=(), split_ups=(40.0, 20.0),
                  one_ups=30.0, split_fee=0.0, carrier=None, refuse=(), high_supply=False, supply_asin=None):
+        self.place_expires = '2026-11-26T18:00:00Z'      # when Amazon's placement offer runs out
+        self.quote_expires = '2026-11-25T18:00:00.000Z'  # when each UPS quote runs out
+        self.place_status = 'OFFERED'
         self.refuse = set(refuse)               # Amazon will not take these SKUs at all
         self.high_supply = high_supply          # FBA_INB_0128 for the plan, naming no SKU (or supply_asin)
         self.supply_asin = supply_asin
@@ -129,9 +133,10 @@ class FakeAmazon:
             fee = lambda amt: [{'type': 'FEE', 'target': 'Placement Services', 'description': 'fee',
                                 'value': {'code': 'USD', 'amount': amt}}]
             return {'placementOptions': [
-                {'placementOptionId': 'plMINIMAL', 'shipmentIds': ['shONE'], 'status': 'OFFERED', 'fees': fee(61.2), 'discounts': []},
-                {'placementOptionId': 'plSPLIT', 'shipmentIds': ['shA', 'shB'], 'status': 'OFFERED', 'fees': fee(self.split_fee),
-                 'discounts': []}]}
+                {'placementOptionId': 'plMINIMAL', 'shipmentIds': ['shONE'], 'status': 'OFFERED', 'fees': fee(61.2), 'discounts': [],
+                 'expiration': self.place_expires},
+                {'placementOptionId': 'plSPLIT', 'shipmentIds': ['shA', 'shB'], 'status': self.place_status,
+                 'fees': fee(self.split_fee), 'discounts': [], 'expiration': self.place_expires}]}
         if op == 'listShipmentItems':
             sid = p.split('/shipments/')[1].split('/')[0]
             if sid == 'shONE':
@@ -161,10 +166,11 @@ class FakeAmazon:
                 opts += [
                     {'transportationOptionId': f'to{sid}cheap', 'shipmentId': sid, 'shippingSolution': 'AMAZON_PARTNERED_CARRIER',
                      'shippingMode': 'GROUND_SMALL_PARCEL', 'carrier': dict(self.carrier),
-                     'quote': {'cost': {'code': 'USD', 'amount': base}}, 'preconditions': []},
+                     'quote': {'cost': {'code': 'USD', 'amount': base}, 'expiration': self.quote_expires}, 'preconditions': []},
                     {'transportationOptionId': f'to{sid}dear', 'shipmentId': sid, 'shippingSolution': 'AMAZON_PARTNERED_CARRIER',
                      'shippingMode': 'GROUND_SMALL_PARCEL', 'carrier': dict(self.carrier),
-                     'quote': {'cost': {'code': 'USD', 'amount': base * 3}}, 'preconditions': []},
+                     'quote': {'cost': {'code': 'USD', 'amount': base * 3}, 'expiration': self.quote_expires},
+                     'preconditions': []},
                     {'transportationOptionId': f'to{sid}own', 'shipmentId': sid, 'shippingSolution': 'USE_YOUR_OWN_CARRIER',
                      'shippingMode': 'GROUND_SMALL_PARCEL', 'carrier': {'name': 'Other'}, 'preconditions': ['CONFIRMED_DELIVERY_WINDOW']}]
             return {'transportationOptions': opts}
@@ -296,6 +302,57 @@ class DraftTests(unittest.TestCase):
             I.create_draft(amz, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
         self.assertEqual('placement', ctx.exception.step)
         self.assertTrue(amz.cancelled)
+
+
+class VerifyTests(unittest.TestCase):
+    """verify_draft: what Amazon holds for a draft right now, before a YES is acted on."""
+
+    WHEN = datetime(2026, 11, 24, 18, 0, tzinfo=timezone.utc)
+
+    def test_a_draft_as_proposed_checks_clean_and_nothing_changes_at_amazon(self):
+        amz = FakeAmazon()
+        d = I.create_draft(amz, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
+        amz.calls.clear()
+        v = I.verify_draft(amz, d, self.WHEN)
+        self.assertEqual([], v['problems'])
+        self.assertEqual({'GET'}, {c[0] for c in amz.calls})                # read-only
+        self.assertEqual(('OFFERED', 0.0, 2, '2026-11-26T18:00:00Z'),
+                         tuple(v['placement'][k] for k in ('status', 'fee', 'shipments', 'expiration')))
+        self.assertEqual([{'fee': 61.2, 'shipments': 1, 'status': 'OFFERED'}], v['placement']['others'])
+        self.assertEqual([('SWF2', 6, 216, 216, True), ('ZZT1', 4, 144, 144, True)],
+                         sorted((x['fc'], x['cartons'], x['units'], x['amazon_units'], x['matches']) for x in v['shipments']))
+        self.assertEqual([('SWF2', 'UPS', 40.0), ('ZZT1', 'UPS', 20.0)],
+                         sorted((x['fc'], x['carrier'], x['cost']) for x in v['transport']))
+
+    def test_every_change_since_the_proposal_is_named(self):
+        amz = FakeAmazon()
+        d = I.create_draft(amz, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
+        amz.split_fee, amz.bad_split = 25.0, True
+        amz.place_expires = '2026-11-24T17:59:59Z'
+        amz.quote_expires = '2026-11-24T12:00:00.123Z'
+        problems = I.verify_draft(amz, d, self.WHEN)['problems']
+        self.assertIn('the placement fee is $25.00, not $0', problems)
+        self.assertIn('the placement offer expired at 2026-11-24T17:59:59Z', problems)
+        self.assertIn('SWF2: Amazon expects different units than the pick ticket for AMZZSU903SLS - M', problems)
+        self.assertIn('ZZT1: the UPS quote expired at 2026-11-24T12:00:00.123Z', problems)
+        amz.place_status = 'EXPIRED'
+        self.assertIn('the placement option is EXPIRED', I.verify_draft(amz, d, self.WHEN)['problems'])
+        # the leftover draft may pay its fee; everything else is still checked
+        left = dict(d, kind='leftovers')
+        amz.split_fee, amz.bad_split, amz.place_status = 25.0, False, 'OFFERED'
+        amz.place_expires = amz.quote_expires = '2026-11-30T00:00:00Z'
+        self.assertEqual([], I.verify_draft(amz, left, self.WHEN)['problems'])
+
+    def test_a_quote_that_is_gone_or_not_ups_is_named(self):
+        amz = FakeAmazon()
+        d = I.create_draft(amz, 'Versa agent test', SOURCE, cartons(), BOX, '2026-11-24T16:00Z')
+        amz.carrier = {'name': 'FedEx Ground', 'alphaCode': 'FDEG'}
+        problems = I.verify_draft(amz, d, self.WHEN)['problems']
+        self.assertIn("SWF2: the quote is not Amazon's partnered UPS", problems)
+        gone = dict(d, shipments=[dict(s, transport_option_id='toGONE') for s in d['shipments']])
+        self.assertIn('ZZT1: Amazon no longer has the UPS quote', I.verify_draft(FakeAmazon(), gone, self.WHEN)['problems'])
+        self.assertFalse(I._expired(None, self.WHEN))
+        self.assertFalse(I._expired('not a time', self.WHEN))
 
 
 class ConfirmTests(unittest.TestCase):

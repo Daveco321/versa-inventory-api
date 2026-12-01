@@ -12190,7 +12190,9 @@ _AUTHZ_MACHINE_EXTRA = {'/export-apo-brandcolor', '/apo-dollar-summary', '/expor
                         # Amazon agent status (Nov 23 2026; counts and settings only)
                         '/admin/amazon/status',
                         # Amazon agent audit view (Dec 1 2026; read-only, same gate as status)
-                        '/admin/amazon/audit'}
+                        '/admin/amazon/audit',
+                        # Amazon agent live draft check (Dec 1 2026; read-only GETs at Amazon)
+                        '/admin/amazon/verify'}
 # POST endpoints a customer catalog page legitimately uses (Excel/PDF exports
 # of the already-scoped data the page holds). Anonymous access still requires
 # a valid catalog_slug, like the reads.
@@ -26063,6 +26065,20 @@ try:
             return jsonify({'error': 'not allowed'}), 403
         try:
             return jsonify(_amazon_agent.audit_view(request.args.get('ref') or None))
+        except Exception as e:
+            return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
+
+    @app.route('/admin/amazon/verify', methods=['GET', 'OPTIONS'])
+    def admin_amazon_verify():
+        """Read-only: what Amazon holds right now for a proposal's drafts (placement fee and
+        shipments, units per shipment against the pick ticket, UPS quotes, when the offers run
+        out). The same check runs on every YES before anything is confirmed (Dec 1 2026)."""
+        if request.method == 'OPTIONS':
+            return '', 204
+        if not _amz_allowed():
+            return jsonify({'error': 'not allowed'}), 403
+        try:
+            return jsonify(_amazon_agent.verify_current(request.args.get('ref') or None))
         except Exception as e:
             return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
 

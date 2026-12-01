@@ -54,6 +54,19 @@ class FakeInbound:
         self.fee = fee                          # placement fee of the main draft (0 under the $0 rule)
         self.leftover_fee = leftover_fee        # the leftover draft pays one
         self.fail_leftovers = fail_leftovers
+        self.verified = []
+        self.stale = {}                         # plan id -> what changed at Amazon; an Exception: no answer
+
+    def verify_draft(self, client, draft, now=None):
+        self.verified.append(draft['inbound_plan_id'])
+        if isinstance(self.stale, Exception):
+            raise self.stale
+        return {'inbound_plan_id': draft['inbound_plan_id'], 'kind': draft.get('kind'),
+                'placement': {'status': 'OFFERED', 'fee': draft.get('placement_fee', 0), 'shipments': len(draft['shipments']),
+                              'expiration': '2026-11-30T00:00:00Z', 'others': []},
+                'shipments': [], 'transport': [{'fc': x['fc'], 'carrier': 'UPS', 'expiration': '2026-11-29T00:00:00Z'}
+                                               for x in draft['shipments']],
+                'problems': list(self.stale.get(draft['inbound_plan_id']) or [])}
 
     def create_draft(self, client, name, source, cartons, box_spec, ready, min_identical=1, free_only=True, asins=None):
         self.minimums.append(min_identical)
@@ -215,6 +228,39 @@ class ReplyTests(unittest.TestCase):
         self.assertEqual('sent', self.h.store['state']['proposals']['A1123a']['status'])
         again = self.h.agent.handle_reply(DAVID, self.subject, 'yes')
         self.assertEqual('not_waiting', again['status'])                 # a second YES does nothing
+
+    def test_a_yes_checks_amazon_first(self):
+        self.h.agent.handle_reply(DAVID, self.subject, 'YES')
+        self.assertEqual(['wf1'], self.h.inbound.verified)
+        self.assertEqual(['wf1'], self.h.inbound.confirmed)
+        v = self.h.agent.verify_current('A1123a')                       # read-only, any time
+        self.assertEqual(('sent', [], '2026-11-29T00:00:00Z', '2026-11-26T13:00:00Z'),
+                         (v['status'], v['problems'], v['amazon_expires'], v['proposal_expires']))
+
+    def test_a_draft_amazon_changed_is_set_up_again_not_confirmed(self):
+        self.h.inbound.stale = {'wf1': ['the placement offer expired at 2026-11-23T13:30:00Z']}
+        out = self.h.agent.handle_reply(DAVID, self.subject, 'YES')
+        self.assertEqual(('proposed', 'A1123a'), (out['status'], out['replaced']))
+        self.assertEqual([], self.h.inbound.confirmed)                  # nothing confirmed, nothing to Transcal
+        self.assertEqual(['wf1'], self.h.inbound.cancelled)
+        self.assertEqual(2, len(self.h.inbound.created))                # the same plan, set up again
+        self.assertEqual(self.h.inbound.created[0], self.h.inbound.created[1])
+        (mail,) = self.h.sent
+        self.assertEqual(DAVID, mail['to'])
+        self.assertIn('[ref A1123b]', mail['subject'])
+        self.assertIn('Nothing was confirmed on your YES, because Amazon changed the draft after you saw it: the '
+                      'placement offer expired at 2026-11-23T13:30:00Z.', mail['html'])
+        self.assertEqual('replaced', self.h.store['state']['proposals']['A1123a']['status'])
+
+    def test_no_answer_from_amazon_confirms_nothing_and_keeps_it_waiting(self):
+        self.h.inbound.stale = I.InboundError('placement options', 'HTTP 503 Service Unavailable')
+        out = self.h.agent.handle_reply(DAVID, self.subject, 'YES')
+        self.assertEqual('check_failed', out['status'])
+        self.assertEqual(([], []), (self.h.inbound.confirmed, self.h.inbound.cancelled))
+        self.assertEqual('awaiting_ok', self.h.store['state']['proposals']['A1123a']['status'])
+        self.assertIn('please reply YES again in a few minutes', self.h.sent[0]['html'])
+        self.h.inbound.stale = {}
+        self.assertEqual('sent', self.h.agent.handle_reply(DAVID, self.subject, 'YES')['status'])
 
     def test_only_an_approver_can_ship(self):
         out = self.h.agent.handle_reply(STRANGER, self.subject, 'YES')

@@ -553,6 +553,84 @@ def _pick_transport(options, shipment_ids):
     return picks
 
 
+# ── checking a draft against Amazon, read-only ──────────────────────────────
+def _expired(stamp, now):
+    """True when an Amazon ISO time ('2026-12-02T18:19:46Z', '...46.123Z') is past."""
+    if not stamp:
+        return False
+    try:
+        t = datetime.strptime(str(stamp)[:19], '%Y-%m-%dT%H:%M:%S').replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    return t <= now
+
+
+def verify_draft(client, draft, now=None):
+    """What Amazon holds for an unconfirmed draft right now, read-only (David, Dec 1 2026: "make
+    sure there are actually no placement fees ... also make sure the pick ticket is accurate").
+    Checks the chosen placement option (still offered, not expired, $0 for the main shipment),
+    each shipment's items against the cartons the pick ticket holds, and each UPS quote (still
+    there, UPS, not expired). Returns {'kind', 'placement', 'shipments', 'transport', 'problems'};
+    an empty problems list means confirming now ships exactly what David approved."""
+    now = now or datetime.now(timezone.utc)
+    plan_id = draft['inbound_plan_id']
+    kind = draft.get('kind') or 'free'
+    out = {'inbound_plan_id': plan_id, 'kind': kind, 'placement': None, 'shipments': [], 'transport': [],
+           'problems': []}
+    problems = out['problems']
+    options = _paged(client, f'{API}/inboundPlans/{plan_id}/placementOptions', 'listPlacementOptions',
+                     'placementOptions', 20)
+    mine = next((o for o in options if o.get('placementOptionId') == draft.get('placement_option_id')), None)
+    if mine is None:
+        problems.append('Amazon no longer lists the placement option this proposal chose')
+    else:
+        fee = _net_fee(mine)
+        out['placement'] = {'status': mine.get('status'), 'fee': fee, 'shipments': len(mine.get('shipmentIds') or []),
+                            'expiration': mine.get('expiration'),
+                            'others': [{'fee': _net_fee(o), 'shipments': len(o.get('shipmentIds') or []),
+                                        'status': o.get('status')} for o in options if o is not mine]}
+        if kind != 'leftovers' and fee > FREE:
+            problems.append(f'the placement fee is ${fee:,.2f}, not $0')
+        if str(mine.get('status') or '') not in ('OFFERED', 'ACCEPTED'):
+            problems.append(f"the placement option is {mine.get('status')}")
+        if _expired(mine.get('expiration'), now):
+            problems.append(f"the placement offer expired at {mine.get('expiration')}")
+        if sorted(mine.get('shipmentIds') or []) != sorted(s['shipment_id'] for s in draft['shipments']):
+            problems.append('the placement option no longer has the same shipments')
+    for s in draft['shipments']:
+        rows = _paged(client, f"{API}/inboundPlans/{plan_id}/shipments/{s['shipment_id']}/items", 'listShipmentItems',
+                      'items', 1000)
+        live, ours = {}, {}
+        for x in rows:
+            m = str(x.get('msku'))
+            live[m] = live.get(m, 0) + int(x.get('quantity') or 0)
+        for _wh, contents in s['cartons']:
+            for m, q in contents.items():
+                ours[m] = ours.get(m, 0) + int(q)
+        out['shipments'].append({'shipment_id': s['shipment_id'], 'fc': s['fc'], 'cartons': len(s['cartons']),
+                                 'units': sum(ours.values()), 'amazon_units': sum(live.values()), 'matches': live == ours})
+        if live != ours:
+            diff = sorted(m for m in set(live) | set(ours) if live.get(m, 0) != ours.get(m, 0))
+            problems.append(f"{s['fc']}: Amazon expects different units than the pick ticket for {', '.join(diff[:5])}")
+    transport = _paged(client, f'{API}/inboundPlans/{plan_id}/transportationOptions', 'listTransportationOptions',
+                       'transportationOptions', 20, params={'placementOptionId': draft.get('placement_option_id')})
+    by_id = {o.get('transportationOptionId'): o for o in transport}
+    for s in draft['shipments']:
+        o = by_id.get(s.get('transport_option_id'))
+        if o is None:
+            problems.append(f"{s['fc']}: Amazon no longer has the UPS quote")
+            continue
+        quote = o.get('quote') or {}
+        out['transport'].append({'fc': s['fc'], 'carrier': (o.get('carrier') or {}).get('name'),
+                                 'solution': o.get('shippingSolution'), 'mode': o.get('shippingMode'),
+                                 'cost': _quote(o), 'expiration': quote.get('expiration')})
+        if not is_ups(o.get('carrier')) or o.get('shippingSolution') != PARTNERED:
+            problems.append(f"{s['fc']}: the quote is not Amazon's partnered UPS")
+        if _expired(quote.get('expiration'), now):
+            problems.append(f"{s['fc']}: the UPS quote expired at {quote.get('expiration')}")
+    return out
+
+
 # ── after David's YES ────────────────────────────────────────────────────────
 def confirm_draft(client, draft, page_type=DEFAULT_PAGE_TYPE):
     """Confirm placement and UPS, then read the FBA shipment ids and download the box labels.
