@@ -2,6 +2,7 @@
 (YES, NO, changes). Everything is faked; synthetic styles and made-up addresses only."""
 import base64
 import io
+import json
 import os
 import sys
 import unittest
@@ -863,6 +864,9 @@ class ProductionCheckTests(unittest.TestCase):
         self.assertEqual(('dry_run', []), (out['status'], self.h.sent))
         self.assertTrue(out['html'] and out['files'])
         self.assertEqual(out['subject'], self.h.agent.production_preview()['subject'])   # kept for any worker
+        kept = self.h.agent.production_preview()['inputs']                               # the plan's inputs too
+        self.assertEqual(({'listings', 'warehouse', 'lots', 'ratios'}, False), (set(kept), 'inputs' in out))
+        json.dumps(kept)
         self.assertEqual(13, len(self.h.store[A.SALES_MONTHS]['months']))               # kept month by month
         self.assertEqual(13, len(self.h.asked[0]))          # Oct 2025 to Oct 2026, the first time
         self.h.agent.production_report(NOW, dry_run=True)

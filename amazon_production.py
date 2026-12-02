@@ -357,6 +357,14 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
                        'less_units': sum(x['cut'] for x in less), 'covered': len(covered)}}
 
 
+def inputs_json(listings, warehouse, lots, ratio_of):
+    """plan()'s inputs as plain JSON (a dry run keeps them, encrypted, to check a rule change on)."""
+    bases = {K.split_sku(x['sku']).base for x in listings} | {K.split_sku(K.norm_sku(r['sku'])).base for r in warehouse}
+    return {'listings': listings, 'warehouse': warehouse,
+            'lots': [{k: (v.isoformat() if isinstance(v, date) else v) for k, v in x.items()} for x in lots],
+            'ratios': {b: ratio_of(b) for b in sorted(bases) if b.startswith(K.AMAZON_PREFIX)}}
+
+
 def months_needed(today):
     """The calendar months the check reads: the year before this month, last Q4 and last year's
     version of the next 12 months (today in Dec 2026: Oct 2025 to Nov 2026)."""

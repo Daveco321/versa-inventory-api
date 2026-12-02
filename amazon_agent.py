@@ -651,8 +651,8 @@ class Agent:
             listings.append({'sku': sku, 'asin': asin, 'parent': parents.get(str(asin).upper()) or '', 'sellable': f[0],
                              'inbound': f[1], 'sold30': sold.get(sku, 0),
                              'months': {m: v[sku] for m, v in months.items() if sku in v}})
-        result = AP.plan(listings, self.d['warehouse_rows'](), self.d['production_lots'](),
-                         self.d['prepack_resolver'](), _ny(now).date(), s.get('production_rules') or None)
+        wh_rows, lots, ratio_of = self.d['warehouse_rows'](), self.d['production_lots'](), self.d['prepack_resolver']()
+        result = AP.plan(listings, wh_rows, lots, ratio_of, _ny(now).date(), s.get('production_rules') or None)
         prev = (self._state().get('production') or {}).get('more') or {}
         for x in result['more']:
             if x['base'] in prev and prev[x['base']].get('first'):
@@ -680,7 +680,9 @@ class Agent:
             out.update(subject=subject, html=html, files=files, skipped=result['skipped'][:80],
                        no_sales_yet=[{k: x[k] for k in ('base', 'why', 'coming')} for x in result['no_sales_yet']],
                        at=_iso(now))
-            self.d['store_put'](PRODUCTION_PREVIEW, out)       # any worker can show it, a restart keeps it
+            # any worker can show it, a restart keeps it; the plan's inputs ride along (encrypted) so
+            # a rule change can be checked on real numbers before it goes live
+            self.d['store_put'](PRODUCTION_PREVIEW, dict(out, inputs=AP.inputs_json(listings, wh_rows, lots, ratio_of)))
             with self._lock:
                 st = self._state()
                 t = result['totals']
