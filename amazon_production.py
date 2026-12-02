@@ -652,8 +652,12 @@ def workbook(result, when, meta_for=None, photos=None, labels_for=None):
         ws.cell(row=row, column=1).alignment = middle
         have = sum(ws.row_dimensions[i].height or 15 for i in range(row, row + nrows))
         if have < block_pt:
-            each = math.ceil(block_pt / nrows)
-            for i in range(row, row + nrows):
+            # a short block (a short-sleeve style has 4 sizes) gets the room the swatch needs; its
+            # style row keeps two lines so 'Packed as' is never cut
+            top = 30 if nrows > 1 else block_pt
+            each = math.ceil(max(0, block_pt - top) / (nrows - 1)) if nrows > 1 else 0
+            ws.row_dimensions[row].height = max(ws.row_dimensions[row].height or 15, top)
+            for i in range(row + 1, row + nrows):
                 ws.row_dimensions[i].height = max(ws.row_dimensions[i].height or 15, each)
         img = None
         if photos.get(base):
