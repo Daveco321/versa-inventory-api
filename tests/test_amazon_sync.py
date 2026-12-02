@@ -93,3 +93,44 @@ class ListingTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class MonthOrderSumsTests(unittest.TestCase):
+    """One month's orders summed per SKU with dollars, for the monthly report (Dec 2 2026)."""
+
+    class Client:
+        def __init__(self, statuses):
+            self.statuses, self.asked = list(statuses), []
+
+        def create_report(self, report_type, start, end):
+            self.asked.append((report_type, start, end))
+            return 'r1'
+
+        def get_report(self, report_id):
+            return {'processingStatus': self.statuses.pop(0), 'reportDocumentId': 'd1'}
+
+        def get_report_document(self, doc_id):
+            return {'url': 'x'}
+
+        def download_document(self, doc):
+            return ('amazon-order-id\torder-status\tsales-channel\tsku\titem-status\tquantity\titem-price\t'
+                    'item-promotion-discount\tship-city\n'
+                    '111-1\tShipped\tAmazon.com\tAMZZSU901SLS-M-FBA\tShipped\t2\t59.98\t-5.00\tTestville\n'
+                    '111-2\tCancelled\tAmazon.com\tAMZZSU901SLS-M-FBA\tCancelled\t1\t29.99\t\tTestville\n').encode()
+
+        def _clock(self):
+            return 0.0
+
+        def _sleep(self, s):
+            pass
+
+    def test_a_month_comes_back_summed_per_sku_with_no_order_data(self):
+        client = self.Client(['IN_PROGRESS', 'DONE'])
+        sums, problems = Y.month_order_sums(client, '2026-11', now=NOW)
+        self.assertEqual(([], {'AMZZSU901SLS-M-FBA': {'units': 2, 'sales': 59.98, 'promo': 5.0, 'asin': ''}}),
+                         (problems, sums))
+        self.assertEqual(datetime(2026, 11, 1, tzinfo=timezone.utc), client.asked[0][1])
+        self.assertNotIn('Testville', repr(sums))
+
+    def test_a_month_not_started_is_not_asked(self):
+        self.assertEqual({}, Y.month_order_sums(self.Client(['DONE']), '2027-01', now=NOW)[0])

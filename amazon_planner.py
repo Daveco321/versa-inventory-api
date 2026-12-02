@@ -46,8 +46,10 @@ How a style is judged (David's team model, the Sep 2026 Q4 replens):
                  Anything else short of 5 (a slow size, a style nearly at its target) waits for
                  a later shipment, and plan['held'] says why.
     8 months     after a shipment, a style never holds more than max_cover_days (240) of its sales
-                 at Amazon, and one size never more than 240 days of that size's sales (David, Dec 1
-                 2026: the tier target alone pushed slow USPA PC styles to 11 to 18 months).
+                 at Amazon, and single-size cartons never take one size past 240 days of that size's
+                 sales (David, Dec 1 2026: the tier target alone pushed slow USPA PC styles to 11 to 18
+                 months). A prepack carries every size in its ratio, so a slow size inside prepacks
+                 can pass 8 months when its style needs them (Dec 2 2026 audit: said plainly here).
     ran out      Amazon marks an FBA listing Inactive once it hits zero, so a size with no Active
                  listing is restocked through an Inactive one that has nothing at Amazon (the style's
                  usual SKU form first); plan['restocks'] names them. Such a size sold nothing because
@@ -371,6 +373,9 @@ def plan_shipment(listings, stock, prepack_for, settings=None, best_month=None):
             if s in dark:
                 by_sales = by_ratio if by_ratio is not None else even
                 est[s] = velocity * by_sales               # what it would sell a month in stock
+                lately = float(sum(int((best_month or {}).get(x.sku) or 0) for x in sizes.get(s, [])))
+                if lately:                                 # it sold in stock lately: that, not the ratio's guess
+                    est[s] = lately                        # (Dec 2 2026 audit: 3 a month got 252 units)
             else:
                 by_sales = sold.get(s, 0) / velocity if velocity else 0.0
                 est[s] = float(sold.get(s, 0))
@@ -511,7 +516,7 @@ def plan_shipment(listings, stock, prepack_for, settings=None, best_month=None):
         #    past 8 months of its own sales. No prepacks: the other sizes are full. 5+ identical
         #    cartons as always (leftovers when Transcal has fewer).
         why = why_text(velocity, at_amazon, days, tier, target)
-        if full:
+        if True:                                       # full or not: a style just under its target can hold one too
             hole_days = float(cfg.get('size_hole_days') or 0)
             style_days = at_amazon / (est_velocity / 30.0) if est_velocity else 0.0
             fill_days = min(style_days, float(max_cover)) if max_cover else style_days
@@ -519,8 +524,8 @@ def plan_shipment(listings, stock, prepack_for, settings=None, best_month=None):
             for s in sorted(all_sizes, key=lambda z: (at_amz.get(z, 0) / est[z] if est.get(z) else 10 ** 9,
                                                       K.size_rank(z))):
                 rate = est.get(s, 0.0) / 30.0                  # a day, at its in-stock pace
-                if rate <= 0 or at_amz.get(s, 0) >= rate * hole_days:
-                    continue
+                if rate <= 0 or at_amz.get(s, 0) >= rate * hole_days or sent.get(s, 0):
+                    continue                                   # not a hole, or the steps above already sent it
                 rows = sorted(singles.get(base, {}).get(s, []), key=lambda r: (-r[1], r[0]))
                 available = sum(f // K.CARTON_UNITS for _sku, f in rows)
                 if not available:
@@ -530,6 +535,8 @@ def plan_shipment(listings, stock, prepack_for, settings=None, best_month=None):
                     notes.append(f'size {s} not sent: no Amazon listing can take it')
                     continue
                 want = min(int(max(0.0, rate * fill_days - at_amz.get(s, 0)) // K.CARTON_UNITS), available)
+                if want <= 0:
+                    continue                                   # not a carton's worth inside its months
                 leftover = False
                 if want < minimum:
                     size_cap = (int(max(0.0, rate * max_cover - at_amz.get(s, 0)) // K.CARTON_UNITS)
@@ -540,7 +547,8 @@ def plan_shipment(listings, stock, prepack_for, settings=None, best_month=None):
                         n, why_not = _round_up(minimum, available, None, size_cap, '',
                                                f'{minimum} cartons would be over {_span(max_cover or 0)} of its sales')
                         if not n:
-                            held.append({'what': s, 'cartons': max(want, 1), 'why': why_not})
+                            if not any(h['what'] == s for h in held):
+                                held.append({'what': s, 'cartons': want, 'why': why_not})
                             continue
                         want = n
                 for row in rows:
@@ -562,10 +570,16 @@ def plan_shipment(listings, stock, prepack_for, settings=None, best_month=None):
                               f"{round(est[s]):,} a month in stock)")
             if filled:
                 months = round(fill_days / 30.0, 1)
-                why = (f"The style has about {round(style_days)} days at Amazon, but size{'s' if len(filled) > 1 else ''} "
-                       + '; '.join(filled) + f" ran low: sent up to about {months:g} months of "
-                       + ('their' if len(filled) > 1 else 'its') + ' sales.')
-                notes.append('size hole: no prepacks, the other sizes are full')
+                sizes_txt = '; '.join(filled)
+                gone = {f.split(' ')[0] for f in filled}
+                held = [h for h in held if h['what'] not in gone]   # sent after all: not "waiting"
+                if full:
+                    why = (f"The style has about {round(style_days)} days at Amazon, but size{'s' if len(filled) > 1 else ''} "
+                           + sizes_txt + f" ran low: sent up to about {months:g} months of "
+                           + ('their' if len(filled) > 1 else 'its') + ' sales.')
+                    notes.append('size hole: no prepacks, the other sizes are full')
+                else:
+                    notes.append(f"size hole: {sizes_txt} ran low; sent up to about {months:g} months of its sales")
 
         held_list += [dict(h, base=base) for h in held]
         if not style_cartons and not style_leftovers:
@@ -606,3 +620,31 @@ def why_text(velocity, at_amazon, days, tier, target):
     left = 'none left' if not at_amazon else (f'about {days} days left' if days is not None else 'no recent sales')
     return (f'Sold {velocity:,} in the last 30 days. Amazon has {at_amazon:,} including inbound ({left}). '
             f'Target for a {tier.lower()} seller is {target:,}.')
+
+
+def free_stock(stock):
+    """{warehouse SKU: units free to ship} exactly as plan_shipment reads Transcal: AM rows only, no
+    -V partial cartons, held units off their own row first, and a hold bigger than its row off the
+    style's prepack pool, then its size rows, largest first (Dec 2 2026 audit: the leftover
+    re-proposal took holds off their own row only)."""
+    free, spill = {}, {}
+    for r in stock:
+        sku = K.norm_sku(r.sku)
+        if not sku.startswith(K.AMAZON_PREFIX):
+            continue
+        have, hold = max(0, int(r.transcal or 0)), max(0, int(r.hold or 0))
+        if hold > have:
+            spill[_style(sku)] = spill.get(_style(sku), 0) + hold - have
+        if not K.is_amazon_stock(sku):
+            continue
+        free[sku] = free.get(sku, 0) + have - min(have, hold)
+    for base, extra in spill.items():
+        rows = [base] + sorted((k for k in free if k != base and _style(k) == base), key=lambda k: (-free[k], k))
+        for k in rows:
+            if extra <= 0:
+                break
+            take = min(extra, free.get(k, 0))
+            if take:
+                free[k] -= take
+                extra -= take
+    return free

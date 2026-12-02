@@ -63,12 +63,19 @@ DEFAULTS = {
     'excluded_prefixes': [],       # AM-prefixed programs that are not Amazon's (settings too)
     'seasonal': True,
 }
-_PANTS_FABRICS = ('PT', 'DP', 'PP')
+# the platform's own bottoms rule (app.py _py_is_bottom): a P##X serial is dress pants for every
+# brand, and these fabric codes are sportswear bottoms. SR is a regular-fit SHORT SLEEVE shirt and
+# DP, PP and PT are shirt fabrics (Dec 2 2026 audit: they were wrongly skipped as pants).
+_BOTTOM_FABRICS = ('BA', 'BC', 'BH', 'BR')
 
 
 def settings_of(overrides=None):
     s = dict(DEFAULTS)
     s.update({k: v for k, v in dict(overrides or {}).items() if k in DEFAULTS})
+    extra = s.get('excluded_brands') or {}
+    if not isinstance(extra, dict):                     # a list of brand codes
+        extra = {str(c).upper(): str(c).upper() for c in extra}
+    s['excluded_brands'] = dict(DEFAULTS['excluded_brands'], **{str(k).upper(): v for k, v in extra.items()})
     return s
 
 
@@ -116,7 +123,10 @@ def split_by_ratio(units, ratio):
 
 
 def is_pants(base):
-    return base[4:6] in _PANTS_FABRICS or K.fit_code(base) == 'SR'
+    b = str(base or '').upper()
+    if len(b) >= 10 and b[6] == 'P' and b[7].isdigit() and b[8].isdigit() and b[9].isalpha():
+        return True
+    return len(b) >= 6 and b[4:6] in _BOTTOM_FABRICS
 
 
 def excluded(base, s):
@@ -184,17 +194,24 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
             c['months'][m] = c['months'].get(m, 0) + int(u or 0)
 
     # every exact AM warehouse row, held units off the warehouse first, then off production
-    wh = {}
+    wh, spill = {}, {}
     for r in warehouse:
         sku = K.norm_sku(r['sku'])
-        if not sku.startswith(K.AMAZON_PREFIX) or K.is_partial_carton(sku):
+        if not sku.startswith(K.AMAZON_PREFIX):
             continue
-        p = K.split_sku(sku)
         on, inc = max(0, int(r.get('on') or 0)), max(0, int(r.get('incoming') or 0))
         others = max(0, abs(int(r.get('allocated') or 0)) - int(r.get('amazon_apo') or 0))
         held = abs(int(r.get('committed') or 0)) + others
+        if K.is_partial_carton(sku):                     # -V: its units never count, a bigger hold still does
+            if held > on + inc:
+                b = K.base_of(sku[:-2])
+                spill[b] = spill.get(b, 0) + held - on - inc
+            continue
+        p = K.split_sku(sku)
         held_wh = min(held, on)
         held_os = min(max(0, held - held_wh), inc)
+        if held > held_wh + held_os:                     # more held than this row has: the style's other rows
+            spill[p.base] = spill.get(p.base, 0) + held - held_wh - held_os
         w = wh.setdefault(p.base, {'pool_on': 0, 'pool_inc': 0, 'size_on': {}, 'size_inc': {}, 'unknown': [],
                                    'held': 0})
         w['held'] += held
@@ -208,6 +225,18 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
             continue
         w['size_on'][size] = w['size_on'].get(size, 0) + on - held_wh
         w['size_inc'][size] = w['size_inc'].get(size, 0) + inc - held_os
+    for b, extra in spill.items():                       # warehouse first, then production, largest first
+        w = wh.get(b)
+        if not w:
+            continue
+        for kind in ('on', 'inc'):
+            take = min(extra, w['pool_' + kind])
+            w['pool_' + kind] -= take
+            extra -= take
+            for sz in sorted(w['size_' + kind], key=lambda z: (-w['size_' + kind][z], K.size_rank(z))):
+                take = min(extra, w['size_' + kind][sz])
+                w['size_' + kind][sz] -= take
+                extra -= take
 
     lots_by = {}
     for lot in lots:
@@ -233,8 +262,12 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
         ratio = dict(ratio_of(base) or {})
         parents = sorted({p for c in mine.values() for p in c['parents']})
         bysize = bool(set(parents) & set(s['bysize_parents']))
-        pool_on = split_by_ratio(w['pool_on'], ratio) if ratio else {}
-        pool_inc = split_by_ratio(w['pool_inc'], ratio) if ratio else {}
+        # with no prepack rule a base row still counts: split by the style's own sales mix (Dec 2 2026 audit:
+        # production placed at the base style of a by-size listing was asked for again)
+        weights = ratio or {sz: sum(c['months'].values()) for sz, c in mine.items()}
+        weights = weights if any(weights.values()) else {sz: 1 for sz in mine}
+        pool_on = split_by_ratio(w['pool_on'], weights)
+        pool_inc = split_by_ratio(w['pool_inc'], weights)
         sizes = sorted(set(mine) | set(w['size_on']) | set(w['size_inc']) | set(ratio), key=K.size_rank)
         # production not shipped yet is the start of the next production cycle: a run adds to it
         unshipped = [x for x in style_lots if not x.get('etd') or x['etd'] > today]
@@ -342,7 +375,7 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
                     mix = {r['size']: r['q4'] for r in listed if r['q4']}
                 else:
                     mix = {r['size']: r['base_rate'] for r in listed if r['base_rate']}
-                mix = mix or dict(ratio)
+                mix = mix or dict(ratio) or {r['size']: 1 for r in listed}
                 sup = {r['size']: r['supply'] for r in rows}
                 want = max(sum(produce.values()), ceil36(run), s['min_style'])
                 total = sum(produce.values())
@@ -378,14 +411,20 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
             needed = max(ceil36(max(need_raw, cycle)) if style_run else 0, sum(size_runs.values()))
             style.update(produce=produce, units=units, cartons=units // CARTON, gap=gap, run=run,
                          months_after=after, run_months=run_months,
-                         your_call=bool(units > needed and (run_months is None or run_months > s['less_months'])))
+                         your_call=bool(units > needed and (run_months is None or run_months > s['less_months']
+                                                            or (open_units and after is not None
+                                                                and after > s['less_months']))))
+            if units > needed and open_units and after is not None and after > s['less_months']:
+                style['notes'].append(f"with the {open_units:,} not shipped yet, the 20-carton minimum makes "
+                                      f"{after} months: adding to that production may suit better")
             more.append(style)
             continue
         # LESS: over 12 months on hand and coming, with production still to ship. A cycle stays whole:
         # what is not shipped is cut only down to the larger of 6 months of sales, what 8 months
         # needs and the 720 minimum; all of it could go when the stock without it covers 8 months.
         ly12 = [sum(mine[r['size']]['months'].get(add_months(m, -12), 0) for r in listed) for m in ahead12]
-        demand12 = sum(max(base_rate, x) if s['seasonal'] else base_rate for x in ly12)
+        pace = max(base_rate, (q4_units / 3.0) if starved else 0.0)
+        demand12 = sum(max(pace, x) if s['seasonal'] else pace for x in ly12)
         if open_units and supply > demand12:
             rest = supply - open_units
             keep_why = ''
@@ -401,9 +440,9 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
                 cut = open_units
             else:
                 need8 = style['target'] - rest
-                keep = max(s['min_style'], need8, cycle_full)
+                keep = max(s['min_style'], need8, round(cycle_m * rate * scale))
                 cut = max(0, open_units - keep) // CARTON * CARTON
-                keep_why = ('6 months of sales' if keep == cycle_full else
+                keep_why = ('6 months of sales' if keep == round(cycle_m * rate * scale) else
                             'what 8 months needs' if keep == need8 else 'the 720 minimum')
             if cut >= CARTON:
                 if K.fit_code(base) == 'SS':
@@ -446,7 +485,7 @@ def months_needed(today):
 BRAND_NAMES = {'NA': 'Nautica', 'US': 'U.S. Polo Assn.', 'DK': 'DKNY', 'EB': 'Eddie Bauer', 'VC': 'Vince Camuto',
                'KL': 'Karl Lagerfeld', 'VD': 'Von Dutch'}
 _NECKS = {'S': '14-14.5', 'M': '15-15.5', 'L': '16-16.5', 'XL': '17-17.5', 'XXL': '18-18.5', 'XXXL': '19-19.5'}
-_SHORT_SLEEVE_FITS = ('SS',)
+_SHORT_SLEEVE_FITS = ('SS', 'SR', 'SB', 'ST', 'TB')    # the platform's short-sleeve fit codes
 RULES_TEXT = ("Each style sells at its average of the last 3 full months (a size nearly sold out at Amazon takes "
               "its best of those months, and a month ahead takes last year's same month when that was higher). "
               "A style gets a run when it has under 6 months on hand and coming. Each production cycle (production "
@@ -549,8 +588,8 @@ def email(result, when, meta_for=None, notes=None):
             f'<p style="{p}"><b>More production:</b> {t["more_styles"]} styles, {t["more_units"]:,} units '
             f'({t["more_cartons"]} cartons). <b>Your call:</b> {t["your_call_styles"]} slow sellers where 20 cartons '
             f'would be over a year of sales ({t["your_call_units"]:,} units). <b>Less production:</b> '
-            f'{t["less_styles"]} styles, {t["less_units"]:,} units could come off. {t["covered"]} more styles have '
-            '6 months or more.</p>',
+            f'{t["less_styles"]} styles, {t["less_units"]:,} units could come off. {t["covered"]} more styles need nothing '
+            'this week.</p>',
             f'<p style="{p}">{e(RULES_TEXT)}</p>']
     body += [f'<p style="{p}">{e(n)}</p>' for n in (notes or []) if n]
     cols = ['Style', 'Color', 'Packed as', 'Produce', 'Cartons', 'Sold 30 days', 'Avg month (last 3)',
@@ -573,7 +612,7 @@ def email(result, when, meta_for=None, notes=None):
                                                              + ('; ' + '; '.join(x['notes']) if x['notes'] else ''),
                                                              _lot_text(x['unshipped'])])))
     body.append(f'<p style="margin:16px 0 0">Attached: the production summary by brand, with a swatch for every '
-                'style and its sizes under it. This goes to you and Mark only.</p>')
+                'style and its sizes under it. This goes only to you and the people copied on it.</p>')
     return subject, ('<div style="font-family:Calibri,Arial,sans-serif;font-size:14px;color:#111827;max-width:1100px">'
                      + ''.join(body) + '</div>')
 

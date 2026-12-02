@@ -227,6 +227,79 @@ class RunTests(unittest.TestCase):
         self.assertIn('<b>Why:</b> Amazon offered no placement without a fee. The cheapest was $61.20', h.sent[0]['html'])
 
 
+class AuditFixTests(unittest.TestCase):
+    """Dec 2 2026 audit of the agent: replies, refs, expiry, saving after Amazon confirms, the
+    leftover draft, settings and the cross-worker lease."""
+
+    def setUp(self):
+        fixed_clock(self)
+        self.h = Harness()
+        self.h.agent.run(NOW)
+        self.subject = 'Re: ' + self.h.sent[0]['subject']
+        self.h.sent.clear()
+
+    def test_only_a_reply_that_really_says_yes_ships(self):
+        for text in ('Ok let me check with the team first', 'Send me the SKU list again', 'OK, cancel it',
+                     'Sure, but hold until Monday', 'Confirm the fee first?', 'No problem, go ahead'):
+            out = self.h.agent.handle_reply(DAVID, self.subject, text)
+            self.assertEqual('not_understood', out['status'], text)
+        self.assertEqual([], self.h.inbound.confirmed)
+        self.assertEqual('sent', self.h.agent.handle_reply(DAVID, self.subject, 'yes your good to proceed')['status'])
+
+    def test_a_plain_no_still_cancels(self):
+        self.assertEqual('cancelled', self.h.agent.handle_reply(DAVID, self.subject, 'No thanks')['status'])
+
+    def test_a_reply_that_names_no_shipment_never_acts(self):
+        # the weekly production email has no [ref]: "Looks good" to it must not confirm the shipment
+        out = self.h.agent.handle_reply(DAVID, 'Re: Amazon production check: 2 styles need more (12/7)', 'Looks good, thanks')
+        self.assertEqual('no_ref', out['status'])
+        self.assertEqual(([], []), (self.h.inbound.confirmed, self.h.sent))
+        self.h.agent.handle_reply(DAVID, 'Amazon shipment', 'Yes')                 # a bare YES gets a pointer
+        self.assertIn('[ref A1123a]', self.h.sent[-1]['html'])
+        self.assertEqual([], self.h.inbound.confirmed)
+
+    def test_a_yes_after_the_email_expired_confirms_nothing(self):
+        out = self.h.agent.handle_reply(DAVID, self.subject, 'YES', now=NOW + timedelta(days=4))
+        self.assertEqual('expired', out['status'])
+        self.assertEqual([], self.h.inbound.confirmed)
+        self.assertEqual(['wf1'], self.h.inbound.cancelled)
+
+    def test_amazon_confirming_is_saved_even_when_the_transcal_step_fails(self):
+        real = self.h.agent._after_confirm
+        self.h.agent._after_confirm = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('snapshot unreadable'))
+        out = self.h.agent.handle_reply(DAVID, self.subject, 'YES')
+        self.assertEqual('needs_files', out['status'])
+        prop = self.h.store['state']['proposals']['A1123a']
+        self.assertEqual(('needs_files', None), (prop['status'], self.h.store['state']['current']))
+        self.assertTrue(prop['confirmed']['shipments'])                   # what Amazon holds is on record
+        self.h.agent._after_confirm = real
+        again = self.h.agent.handle_reply(DAVID, self.subject, 'YES')
+        self.assertEqual('not_waiting', again['status'])                  # never confirmed twice
+
+    def test_refs_never_repeat(self):
+        st = {'proposals': {f'A1123{c}': {} for c in 'abcdefghijklmnopqrstuvwxyz'}}
+        self.assertEqual('A1123aa', self.h.agent._ref(st, NOW))
+
+    def test_settings_keep_their_types(self):
+        s = self.h.agent.update_settings({'paused': 'false', 'watchers': 'a@x.test, b@y.test', 'expire_days': '5',
+                                          'approvers': ['OWNER@example.test', 'not an email']})
+        self.assertEqual((False, ['a@x.test', 'b@y.test'], 5, ['owner@example.test']),
+                         (s['paused'], s['watchers'], s['expire_days'], s['approvers']))
+
+    def test_a_worker_that_cannot_get_the_lease_changes_nothing(self):
+        class Busy:
+            def acquire(self, wait):
+                return False
+
+            def release(self):
+                pass
+        self.h.agent.d['lease'] = Busy()
+        with self.assertRaises(A.AgentBusy):
+            self.h.agent.handle_reply(DAVID, self.subject, 'YES')
+        self.assertEqual([], self.h.inbound.confirmed)
+        self.assertEqual('busy', self.h.agent.follow_up_transcal(NOW + timedelta(days=3, hours=2))['status'])
+
+
 class ReplyTests(unittest.TestCase):
 
     def setUp(self):
@@ -739,6 +812,7 @@ class TranscalFollowUpTests(unittest.TestCase):
         self.assertEqual(('A1123a', '2026-11-26T14:00:00Z'), (st['ref'], st['next_step_due']))
 
     def test_a_yes_on_the_transcal_thread_never_ships_anything(self):
+        self.h.rows = [P.StockRow('AMZZSU901SLS', 1080, 0), P.StockRow('AMZZSU902SLS', 1080, 0)]   # new stock came in
         self.h.agent.run(LATER + timedelta(hours=1))                  # a new proposal waits for David
         self.h.sent.clear()
         out = self.h.agent.handle_reply(DAVID, self.THREAD, 'Yes, ship it Friday.\n\nFrom: Transcal')
@@ -746,6 +820,17 @@ class TranscalFollowUpTests(unittest.TestCase):
         self.assertEqual(['wf1'], self.h.inbound.confirmed)            # only the first shipment, never the new one
         self.assertEqual('awaiting_ok', self.h.store['state']['proposals']['A1123b']['status'])
         self.assertEqual([], self.h.sent)                              # and the agent answers nobody
+
+    def test_stock_on_a_sent_pick_ticket_is_not_planned_again_until_transcal_picks_it(self):
+        # Dec 2 2026 audit: Transcal's count has not dropped yet, so the same cartons must not go twice
+        out = self.h.agent.run(LATER + timedelta(hours=1), dry_run=True)
+        self.assertEqual('nothing_to_ship', out['status'])
+        picked = self.h.agent.run(LATER + timedelta(hours=2), dry_run=True)
+        self.assertEqual('nothing_to_ship', picked['status'])
+        self.h.rows = [P.StockRow('AMZZSU901SLS', 0, 0), P.StockRow('AMZZSU902SLS', 0, 0)]    # picked: count is down
+        rows = self.h.agent._less_on_tickets(self.h.store['state'], [P.StockRow('AMZZSU901SLS', 360, 0)],
+                                             LATER + timedelta(hours=3))
+        self.assertEqual([0], [r.transcal for r in rows])        # a later count of 360 is new stock less what's owed
 
     def test_transcals_answer_stops_the_follow_up(self):
         out = self.h.agent.handle_reply(WAREHOUSE_PERSON, self.THREAD,
@@ -888,6 +973,29 @@ class ProductionCheckTests(unittest.TestCase):
         out = self.h.agent.production_report(NOW, dry_run=True)
         self.assertEqual(['AMZZSU901SLS', 'AMZZSU902SLS'], asked)
         self.assertEqual('0 of 2', out['photos'])
+
+    def test_a_check_that_could_not_read_everything_is_not_sent_and_tried_again(self):
+        # Dec 2 2026 audit: a month Amazon did not return read as zero sales; an empty platform made
+        # every style look short. Nothing goes out on part of the data.
+        self.h.agent.d['platform_ready'] = lambda: (False, 'the warehouse stock was not loaded on the server yet')
+        out = self.h.agent.production_report(NOW)
+        self.assertEqual(('incomplete', []), (out['status'], self.h.sent))
+        self.assertTrue(self.h.agent.production_due(NOW + timedelta(hours=2)))          # tried again later
+        self.h.agent.production_report(NOW + timedelta(hours=2))
+        self.h.agent.production_report(NOW + timedelta(hours=4))                        # the third try: one note
+        self.assertEqual(['Amazon production check: not sent yet'], [m['subject'] for m in self.h.sent])
+        self.h.agent.d['platform_ready'] = lambda: (True, '')
+        self.assertEqual('sent', self.h.agent.production_report(NOW + timedelta(hours=6))['status'])
+
+    def test_a_failed_send_is_tried_again_and_a_sent_week_is_not_sent_twice(self):
+        self.h._send = lambda *a, **k: (False, 'mail server down')
+        self.h.agent.d['send_email'] = self.h._send
+        self.assertEqual('email_failed', self.h.agent.production_report(NOW)['status'])
+        self.assertTrue(self.h.agent.production_due(NOW + timedelta(hours=2)))
+        self.assertNotIn('more', self.h.store['state'].get('production') or {})      # never cited as sent
+        self.h.agent.d['send_email'] = Harness._send.__get__(self.h)
+        self.assertEqual('sent', self.h.agent.production_report(NOW + timedelta(hours=2))['status'])
+        self.assertEqual('already_sent', self.h.agent.production_report(NOW + timedelta(hours=3))['status'])
 
     def test_it_is_due_once_a_week_on_monday_morning_new_york(self):
         monday_8am = NOW                                      # Nov 23 2026, 13:00 UTC = 8am EST

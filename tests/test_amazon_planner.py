@@ -288,6 +288,30 @@ class SizeHoleTests(unittest.TestCase):
         self.assertEqual(([], 3), (res['cartons'], len(res['leftovers'])))
 
 
+class SizeHoleAuditTests(unittest.TestCase):
+    """Dec 2 2026 audit: a sold-out size is filled when its style is just under target too, and a size
+    out all month is judged on its best month when there is one."""
+
+    def test_a_style_just_under_its_target_still_fills_its_sold_out_size(self):
+        near = {'S': 0, 'M': 450, 'MT': 180, 'L': 300, 'LT': 300, 'XL': 180}      # 1,410 of the 1,512 target
+        res = P.plan_shipment(by_size(near), [P.StockRow(S_ROW, 720, 0)], lambda b: SLIM, None,
+                              best_month={f'{BASE}-S-FBA': 60})
+        (st,) = res['styles']
+        self.assertEqual({'S': 6}, {ln['size']: ln['cartons'] for ln in st['lines']})
+        self.assertEqual([], res['held'])
+        self.assertTrue(any(n.startswith('size hole: S') for n in st['notes']))
+
+    def test_a_size_out_all_month_uses_its_best_month_not_the_prepack_share(self):
+        full = {'S': 0, 'M': 900, 'MT': 400, 'L': 600, 'LT': 600, 'XL': 400}
+        sold = dict(SOLD, S=0)                                             # out all month: no sales either
+        slow = P.plan_shipment(by_size(full, sold=sold), [P.StockRow(S_ROW, 720, 0)], lambda b: SLIM, None,
+                               best_month={f'{BASE}-S-FBA': 3})
+        self.assertEqual([], slow['styles'])                               # 3 a month: not a carton's worth
+        fast = P.plan_shipment(by_size(full, sold=sold), [P.StockRow(S_ROW, 720, 0)], lambda b: SLIM, None,
+                               best_month={f'{BASE}-S-FBA': 60})
+        self.assertEqual({'S'}, {ln['size'] for st in fast['styles'] for ln in st['lines']})
+
+
 class RuleTests(unittest.TestCase):
 
     def test_neck_sleeve_rules_by_fit(self):

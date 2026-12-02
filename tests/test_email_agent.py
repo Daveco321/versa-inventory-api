@@ -751,7 +751,7 @@ class SenderAuthenticityTests(unittest.TestCase):
             ok, why = EA._sender_is_authentic('david@versamens.com', self.ar(forged))
             self.assertFalse(ok, f'{forged!r} must not authenticate: {why}')
         ok, _ = EA._sender_is_authentic('david@versamens.com',
-                                        self.ar('mx.amazonses.com; dmarc=pass'))
+                                        self.ar('mx.amazonses.com; dmarc=pass header.from=versamens.com'))
         self.assertTrue(ok, 'a subdomain of the trusted receiver still vouches')
 
     def test_that_same_header_does_not_vouch_for_anyone_else(self):
@@ -777,10 +777,21 @@ class SenderAuthenticityTests(unittest.TestCase):
             'dkim=pass header.i=@z-attacker.test; dkim=fail header.i=@example.test'))
         self.assertFalse(ok, why)
 
-    def test_dmarc_pass_is_enough(self):
+    def test_dmarc_pass_for_the_senders_own_domain_is_enough(self):
         ok, why = EA._sender_is_authentic(
-            'boss@example.test', self.ar('mx.amazonses.com; dmarc=pass'))
+            'boss@example.test', self.ar('mx.amazonses.com; dmarc=pass header.from=example.test'))
         self.assertTrue(ok, why)
+
+    def test_a_bare_or_foreign_dmarc_pass_vouches_for_nobody(self):
+        # Dec 2 2026 audit: "dmarc=pass header.from=evil.example" used to verify the owner's address
+        for verdict in ('mx.amazonses.com; dmarc=pass', 'mx.amazonses.com; dmarc=pass header.from=z-attacker.test'):
+            ok, why = EA._sender_is_authentic('boss@example.test', self.ar(verdict))
+            self.assertFalse(ok, f'{verdict!r}: {why}')
+
+    def test_a_from_line_with_two_addresses_is_nobody(self):
+        self.assertEqual('', EA._addr('<boss@example.test> <attacker@z-attacker.test>'))
+        self.assertEqual('boss@example.test', EA._addr('"boss@example.test" <Boss@Example.test>'))
+        self.assertEqual('boss@example.test', EA._addr('Boss <boss@example.test>'))
 
     def test_aligned_dkim_is_enough(self):
         ok, why = EA._sender_is_authentic(

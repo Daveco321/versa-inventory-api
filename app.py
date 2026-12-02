@@ -12204,7 +12204,9 @@ _AUTHZ_MACHINE_EXTRA = {'/export-apo-brandcolor', '/apo-dollar-summary', '/expor
                         # Amazon agent live draft check (Dec 1 2026; read-only GETs at Amazon)
                         '/admin/amazon/verify',
                         # the last production-check dry run (Dec 1 2026; read-only)
-                        '/admin/amazon/production/last'}
+                        '/admin/amazon/production/last',
+                        # the last monthly Amazon report built (Dec 2 2026; read-only)
+                        '/admin/amazon/month-report/last'}
 # POST endpoints a customer catalog page legitimately uses (Excel/PDF exports
 # of the already-scoped data the page holds). Anonymous access still requires
 # a valid catalog_slug, like the reads.
@@ -26268,6 +26270,7 @@ try:
     import amazon_skus as _amz_skus
     import amazon_spapi as _amz_spapi
     from pnl_store import EncryptedStore as _AmzEncryptedStore, S3Store as _AmzS3Store
+    from pnl_store import VersionConflict as _AmzVersionConflict
 
     _amz_store = _AmzEncryptedStore(
         _AmzS3Store(get_s3, os.environ.get('PNL_S3_BUCKET') or S3_BUCKET, prefix=AMAZON_STORE_PREFIX),
@@ -26296,6 +26299,56 @@ try:
         if not getattr(_amz_store, 'ok', False):
             raise RuntimeError('Amazon store not configured: ' + str(getattr(_amz_store, 'reason', '')))
         _amz_store.put_obj(f'{name}.v1.bin', obj)
+
+    class _AmzLease:
+        """One server worker at a time changes the Amazon agent's state (Dec 2 2026 audit: two
+        approvers' YES on two workers could both confirm). A lease object in the store, taken with
+        S3's conditional writes and given back when the work ends; a worker that dies holding it
+        loses it after 30 minutes."""
+        NAME = 'agent_lease.v1.bin'
+        TTL = 1800
+
+        def __init__(self):
+            self.me = f'{os.getpid()}-{uuid.uuid4().hex[:12]}'
+
+        def acquire(self, wait):
+            if not getattr(_amz_store, 'ok', False):
+                return True                         # no store: one process, the agent's own lock is enough
+            deadline = time.time() + float(wait)
+            while True:
+                try:
+                    obj, etag = _amz_store.get_obj(self.NAME)
+                    now = time.time()
+                    if obj is None or obj.get('holder') == self.me or float(obj.get('until') or 0) < now:
+                        _amz_store.put_obj(self.NAME, {'holder': self.me, 'until': now + self.TTL},
+                                           expected_etag='' if obj is None else etag)
+                        return True
+                except _AmzVersionConflict:
+                    pass                            # another worker took it first
+                except Exception as e:
+                    print(f'[Amazon] lease: {type(e).__name__}: {e}', flush=True)
+                if time.time() >= deadline:
+                    return False
+                time.sleep(2)
+
+        def release(self):
+            try:
+                obj, etag = _amz_store.get_obj(self.NAME)
+                if obj and obj.get('holder') == self.me:
+                    _amz_store.put_obj(self.NAME, {'holder': None, 'until': 0}, expected_etag=etag)
+            except Exception:
+                pass
+
+    def _amz_platform_ready():
+        """(True, '') once this worker holds the inventory and the Versa Docs ledger. Right after a
+        deploy both are empty for a few minutes, and a production check then would ask for placed
+        production again (Dec 2 2026 audit)."""
+        if not (_inventory.get('items') or []):
+            return False, 'the warehouse stock was not loaded on the server yet'
+        with _production_lock:
+            if not (_production_data or []):
+                return False, 'the Versa Docs production was not loaded on the server yet'
+        return True, ''
 
     def _amz_client():
         cfg, _why = _amz_spapi.SpApiConfig.from_env()
@@ -26491,6 +26544,8 @@ try:
                                 'mailbox': AMAZON_MAILBOX,
                                 # the weekly production check (Dec 1 2026)
                                 'warehouse_rows': _amz_warehouse_rows, 'production_lots': _amz_production_lots,
+                                # one worker at a time, and no production check on an unloaded platform
+                                'lease': _AmzLease(), 'platform_ready': _amz_platform_ready,
                                 # the production sheet's swatches (Dec 2 2026)
                                 'photos_for': _amz_photos_for})
     # The Amazon mailbox rides email_agent.add_mailbox (the same hand-off the invoice mailbox
@@ -26554,13 +26609,18 @@ try:
         import email_agent as _amz_ea
         _amz_ea.add_mailbox('amazon', _amz_wants, _amz_accept)
 
-    def _amz_allowed():
+    def _amz_allowed(admin=False):
+        """The machine key, or a staff login of an approver. admin: changing anything (settings, real
+        runs, cancels) needs the machine key or David himself; an approver answers
+        shipments by email but does not run the agent (Dec 2 2026 audit)."""
         ident = _request_identity() or {}
         if ident.get('tier') == 'machine':
             return True
         if ident.get('tier') == 'staff':
             try:
-                return str(ident.get('email') or '').strip().lower() in _amazon_agent.settings()['approvers']
+                s = _amazon_agent.settings()
+                who = str(ident.get('email') or '').strip().lower()
+                return who == str(s.get('david') or '').strip().lower() if admin else who in s['approvers']
             except Exception:
                 return False
         return False
@@ -26583,7 +26643,7 @@ try:
         _amz_job['thread'].start()
         return True
 
-    def _amz_start_production(dry_run):
+    def _amz_start_production(dry_run, force=False):
         """The weekly production check in the background (it reads Amazon for a few minutes).
         A dry run builds the email and the sheet and keeps them in job.last; nothing is sent."""
         if _amz_job['thread'] is not None and _amz_job['thread'].is_alive():
@@ -26592,7 +26652,7 @@ try:
         def work():
             try:
                 _amz_job['last'] = {'production': True, 'dry_run': dry_run,
-                                    'result': _amazon_agent.production_report(dry_run=dry_run),
+                                    'result': _amazon_agent.production_report(dry_run=dry_run, force=force),
                                     'at': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')}
             except Exception as e:
                 _amz_job['last'] = {'production': True, 'dry_run': dry_run, 'error': f'{type(e).__name__}: {e}'[:400]}
@@ -26623,7 +26683,7 @@ try:
         no email. A real run does what the morning job does."""
         if request.method == 'OPTIONS':
             return '', 204
-        if not _amz_allowed():
+        if not _amz_allowed(admin=True):
             return jsonify({'error': 'not allowed'}), 403
         body = request.get_json(silent=True) or {}
         dry = body.get('dry_run', True) is not False
@@ -26667,7 +26727,7 @@ try:
         Amazon already holds are read again, never confirmed twice; then Transcal's emails go out."""
         if request.method == 'OPTIONS':
             return '', 204
-        if not _amz_allowed():
+        if not _amz_allowed(admin=True):
             return jsonify({'error': 'not allowed'}), 403
         ref = str((request.get_json(silent=True) or {}).get('ref') or '').strip()
         if not ref:
@@ -26684,10 +26744,11 @@ try:
         nothing; {"dry_run": false} sends it to David and the watchers like the Monday run."""
         if request.method == 'OPTIONS':
             return '', 204
-        if not _amz_allowed():
+        if not _amz_allowed(admin=True):
             return jsonify({'error': 'not allowed'}), 403
-        dry = (request.get_json(silent=True) or {}).get('dry_run', True) is not False
-        if not _amz_start_production(dry):
+        body = request.get_json(silent=True) or {}
+        dry = body.get('dry_run', True) is not False
+        if not _amz_start_production(dry, force=bool(body.get('force'))):
             return jsonify({'ok': False, 'detail': 'a run is already going'}), 409
         return jsonify({'ok': True, 'started': True, 'dry_run': dry}), 202
 
@@ -26704,6 +26765,45 @@ try:
         except Exception as e:
             return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
 
+    @app.route('/admin/amazon/month-report', methods=['POST', 'OPTIONS'])
+    def admin_amazon_month_report():
+        """Build the monthly Amazon report for {"month": "YYYY-MM"} from Amazon's own orders (Dec 2
+        2026), optionally next to MRP's rows ({"reference": [{asin, sales, units}]}). In the
+        background; GET /admin/amazon/month-report/last shows it. Emails nobody."""
+        if request.method == 'OPTIONS':
+            return '', 204
+        if not _amz_allowed(admin=True):
+            return jsonify({'error': 'not allowed'}), 403
+        body = request.get_json(silent=True) or {}
+        month = str(body.get('month') or '').strip()
+        if not re.match(r'^\d{4}-\d{2}$', month):
+            return jsonify({'ok': False, 'error': 'month must be YYYY-MM'}), 400
+        if _amz_job['thread'] is not None and _amz_job['thread'].is_alive():
+            return jsonify({'ok': False, 'detail': 'a run is already going'}), 409
+        ref = body.get('reference') if isinstance(body.get('reference'), list) else None
+
+        def work():
+            try:
+                _amz_job['last'] = {'month_report': True, 'result': {k: v for k, v in _amazon_agent.month_report(
+                    month, reference=ref).items() if k in ('status', 'month', 'totals', 'problems')},
+                    'at': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')}
+            except Exception as e:
+                _amz_job['last'] = {'month_report': True, 'error': f'{type(e).__name__}: {e}'[:400]}
+        _amz_job['thread'] = threading.Thread(target=work, daemon=True, name='amazon-agent-month-report')
+        _amz_job['thread'].start()
+        return jsonify({'ok': True, 'started': True, 'month': month}), 202
+
+    @app.route('/admin/amazon/month-report/last', methods=['GET', 'OPTIONS'])
+    def admin_amazon_month_report_last():
+        if request.method == 'OPTIONS':
+            return '', 204
+        if not _amz_allowed(admin=True):
+            return jsonify({'error': 'not allowed'}), 403
+        try:
+            return jsonify(_amazon_agent.month_report_last())
+        except Exception as e:
+            return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
+
     @app.route('/admin/amazon/leftovers', methods=['POST', 'OPTIONS'])
     def admin_amazon_leftovers():
         """Set up again, for David's YES, the leftover shipment of a sent proposal whose leftover
@@ -26711,7 +26811,7 @@ try:
         two to price it); the new proposal shows in /admin/amazon/status."""
         if request.method == 'OPTIONS':
             return '', 204
-        if not _amz_allowed():
+        if not _amz_allowed(admin=True):
             return jsonify({'error': 'not allowed'}), 403
         ref = str((request.get_json(silent=True) or {}).get('ref') or '').strip()
         if not ref:
@@ -26735,7 +26835,7 @@ try:
         """Cancel the proposal that is waiting for an answer, and its unconfirmed draft at Amazon."""
         if request.method == 'OPTIONS':
             return '', 204
-        if not _amz_allowed():
+        if not _amz_allowed(admin=True):
             return jsonify({'error': 'not allowed'}), 403
         try:
             return jsonify(_amazon_agent.cancel_current())
@@ -26746,7 +26846,7 @@ try:
     def admin_amazon_settings():
         if request.method == 'OPTIONS':
             return '', 204
-        if not _amz_allowed():
+        if not _amz_allowed(admin=True):
             return jsonify({'error': 'not allowed'}), 403
         try:
             return jsonify({'ok': True, 'settings': _amazon_agent.update_settings(request.get_json(silent=True) or {})})
@@ -26794,7 +26894,7 @@ try:
         {ref, sent_at, replied_at?, reply_from?, replies_visible?} (Dec 1 2026)."""
         if request.method == 'OPTIONS':
             return '', 204
-        if not _amz_allowed():
+        if not _amz_allowed(admin=True):
             return jsonify({'error': 'not allowed'}), 403
         body = request.get_json(silent=True) or {}
         ref, sent_at = str(body.get('ref') or '').strip(), str(body.get('sent_at') or '').strip()

@@ -611,8 +611,17 @@ def _reply_recipients(data, cfg, sender, headers=None):
     return out[:_MAX_CC]
 
 
+_ANY_ADDR = re.compile(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.I)
+
+
 def _addr(value):
-    return (parseaddr(str(value or ''))[1] or '').strip().lower()
+    """The one address in a From line, lower case. A From line holding two different addresses is
+    never trusted ('' comes back): some Python versions read "<owner> <attacker@evil>" as the owner
+    (Dec 2 2026 audit)."""
+    s = str(value or '')
+    if len({m.lower() for m in _ANY_ADDR.findall(s)}) > 1:
+        return ''
+    return (parseaddr(s)[1] or '').strip().lower()
 
 
 def _build_system(ident, cfg, nj_ok=False):
@@ -765,8 +774,12 @@ def _sender_is_authentic(from_addr, headers):
     text = re.sub(r'\([^)]*\)', ' ', raw.lower())
     segments = [seg.strip() for seg in text.split(';')]
 
-    if any(re.search(r'\bdmarc=pass\b', seg) for seg in segments):
-        return True, 'dmarc=pass'
+    # DMARC: only for the sender's own domain (header.from in the same segment). A bare or foreign
+    # "dmarc=pass" vouches for nobody (Dec 2 2026 audit); DKIM and SPF below still decide.
+    for seg in segments:
+        if re.search(r'\bdmarc=pass\b', seg):
+            if _aligned(claimed, _domains(seg, r'header\.from=([a-z0-9.\-]+)')):
+                return True, 'dmarc=pass, aligned'
 
     # DKIM: verdict and signing domain must sit in the SAME segment, so a
     # signature that passed for one domain can never vouch for another.

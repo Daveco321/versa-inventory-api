@@ -47,12 +47,14 @@ import base64
 import json
 import re
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import amazon_inbound as _inbound_module
 import amazon_pick_ticket as T
 import amazon_planner as P
 import amazon_production as AP
+import amazon_reports as R
 import amazon_proposal as M
 import amazon_skus as K
 import amazon_sync as Y
@@ -86,15 +88,49 @@ DEFAULT_SETTINGS = {
 SALES_MONTHS = 'sales_months'    # {'months': {'YYYY-MM': {seller SKU: units}}, 'fetched': {'YYYY-MM': iso}}
 ASIN_PARENTS = 'asin_parents'    # {ASIN: parent ASIN, '' for a standalone listing}
 PRODUCTION_PREVIEW = 'production_preview'   # the last dry run of the production check (email + sheet)
+MONTH_REPORT = 'month_report'    # the last monthly Amazon report built (David's MRP tab, from Amazon's own data)
 
-_YES = re.compile(r'^\s*(yes|yep|yeah|y|ok|okay|approved?|go ahead|good to go|go|send it|send|confirm(ed)?|'
-                  r'do it|ship it|sure|looks good|sounds good|perfect|great)\b', re.I)
-_NO = re.compile(r'^\s*(no|nope|cancel|stop|hold|don\'?t|do not|kill it)\b', re.I)
+# A reply's first line is a YES or a NO only when every word on it says so (Dec 2 2026 audit: "Ok
+# let me check first", "Send me the SKU list" and "OK, cancel it" each confirmed a
+# shipment). Anything else gets the "I did not catch that" answer and nothing happens.
+_YES_WORDS = {'yes', 'yep', 'yeah', 'yup', 'y', 'ok', 'okay', 'k', 'approved', 'approve', 'go', 'ahead', 'good', 'to',
+              'proceed', 'send', 'it', 'confirm', 'confirmed', 'do', 'ship', 'sure', 'looks', 'sounds', 'perfect',
+              'great', 'please', 'pls', 'thanks', 'thank', 'you', 'your', 'youre', 'are', 'all', 'set', 'fine', 'lets',
+              'absolutely', 'correct', 'agreed', 'for', 'is', 'that', 'this', 'one', 'and'}
+_YES_STRONG = {'yes', 'yep', 'yeah', 'yup', 'y', 'ok', 'okay', 'k', 'approved', 'approve', 'go', 'proceed', 'send',
+               'confirm', 'confirmed', 'do', 'ship', 'sure', 'perfect', 'great', 'good', 'absolutely', 'correct',
+               'agreed'}
+_NO_WORDS = {'no', 'nope', 'nah', 'cancel', 'cancelled', 'canceled', 'stop', 'dont', 'do', 'not', 'send', 'ship', 'it',
+             'kill', 'hold', 'off', 'please', 'pls', 'thanks', 'thank', 'you', 'this', 'one', 'shipment', 'the'}
+_NO_STRONG = {'no', 'nope', 'nah', 'cancel', 'cancelled', 'canceled', 'stop', 'dont', 'not', 'kill', 'hold'}
+
+
+def _words(line):
+    t = str(line or '').lower().replace('\u2019', "'")
+    t = re.sub(r"(\w)'(\w)", r'\1\2', t)                   # don't -> dont, you're -> youre
+    return re.findall(r'[a-z]+', t)
+
+
+def _is_yes(line):
+    """David's own YES ("yes your good to proceed", "Yes", "ok send it"), and nothing with more in it."""
+    w = set(_words(line))
+    return bool(w) and w <= _YES_WORDS and bool(w & _YES_STRONG) and not (w & _NO_STRONG)
+
+
+def _is_no(line):
+    w = set(_words(line))
+    return bool(w) and w <= _NO_WORDS and bool(w & _NO_STRONG)
+
+
+class AgentBusy(RuntimeError):
+    """Another server worker held the agent longer than this call would wait."""
+
+
 # a style token always holds a digit, so "no thanks" can never read as a style
 _STYLE = r'([A-Z]*\d[A-Z0-9]*)'
 _DROP = re.compile(r'\b(?:drop|remove|skip|take\s+out|leave\s+out)\s+' + _STYLE + r'\b', re.I)
 _CAP = re.compile(r'\b(?:only\s+)?(\d{1,4})\s*(?:cartons?|ctns?|boxes|box)\s+(?:of|for)\s+' + _STYLE + r'\b', re.I)
-_NO_LEFTOVERS = re.compile(r'\b(?:no|drop|skip|remove|cancel|without|leave\s+out|take\s+out)\s+(?:the\s+)?'
+_NO_LEFTOVERS = re.compile(r'\b(?:no|not|drop|skip|remove|cancel|without|leave\s+out|take\s+out)\s+(?:the\s+)?'
                            r'left\s*overs?\b', re.I)
 _REF = re.compile(r'\[ref\s+([A-Z0-9-]{4,20})\]', re.I)
 # The Transcal shipment email and every reply on it ("RE: [External] Original Brands - Amazon
@@ -148,8 +184,30 @@ class Agent:
     def __init__(self, deps):
         self.d = dict(deps)
         self._lock = threading.RLock()
+        self._tls = threading.local()
         self.inbound = self.d.get('inbound') or _inbound_module
         self.pull = self.d.get('pull') or Y.pull
+
+    @contextmanager
+    def _exclusive(self, wait=600.0):
+        """Every server worker shares the agent's state (Dec 2 2026 audit: two approvers' YES on
+        two workers could both confirm and email Transcal twice). The in-process lock, plus a lease in
+        the store (dep 'lease') so only one worker at a time changes anything."""
+        with self._lock:
+            depth = getattr(self._tls, 'depth', 0)
+            lease = self.d.get('lease') if depth == 0 else None
+            if lease is not None and not lease.acquire(wait):
+                raise AgentBusy('another server worker is busy with the Amazon agent')
+            self._tls.depth = depth + 1
+            try:
+                yield
+            finally:
+                self._tls.depth = depth
+                if lease is not None:
+                    try:
+                        lease.release()
+                    except Exception:
+                        pass
 
     # ── state ──
     def settings(self):
@@ -159,11 +217,11 @@ class Agent:
         return s
 
     def update_settings(self, changes):
-        with self._lock:
+        with self._exclusive(120):
             cur = dict(self.d['store_get'](SETTINGS) or {})
             for k, v in dict(changes or {}).items():
                 if k in DEFAULT_SETTINGS:
-                    cur[k] = v
+                    cur[k] = _typed_setting(k, v, DEFAULT_SETTINGS[k])
             self.d['store_put'](SETTINGS, cur)
             return self.settings()
 
@@ -260,7 +318,7 @@ class Agent:
         """A run. dry_run: plan only (Amazon is read, nothing is set up or sent). preview (with
         dry_run): also build the email and attachments David would get, without sending them."""
         now = _now(now)
-        with self._lock:
+        with self._exclusive(900):
             st = self._state()
             s = self.settings()
             client = self.d['client']()
@@ -281,7 +339,8 @@ class Agent:
                 return self._finish(st, now, 'amazon_error', f'could not read Amazon: {e}', dry_run)
             if not dry_run:
                 self.d['store_put'](SNAPSHOT, snap)
-            plan = P.plan_shipment(Y.listings_from(snap), self.d['stock_rows'](), self.d['prepack_resolver'](),
+            rows = self._less_on_tickets(st, list(self.d['stock_rows']()), now)
+            plan = P.plan_shipment(Y.listings_from(snap), rows, self.d['prepack_resolver'](),
                                    s.get('planner') or None, best_month=self._best_months(now))
             if snap.get('problems'):
                 self._log(st, now, 'amazon_problems', '; '.join(snap['problems']))
@@ -313,9 +372,37 @@ class Agent:
         return out
 
     def _ref(self, st, now):
+        """A1202a, A1202b ... never one already used (Dec 2 2026 audit: the 27th of a date, or the same
+        date a year later, overwrote an old proposal)."""
         stem = f'A{now.month:02d}{now.day:02d}'
-        n = sum(1 for p in st['proposals'] if p.startswith(stem))
-        return f'{stem}{chr(ord("a") + n % 26)}'
+        letters = 'abcdefghijklmnopqrstuvwxyz'
+        n = 0
+        while True:
+            tail = letters[n % 26] if n < 26 else letters[n // 26 - 1] + letters[n % 26]
+            if f'{stem}{tail}' not in st['proposals']:
+                return f'{stem}{tail}'
+            n += 1
+
+    def _less_on_tickets(self, st, rows, now):
+        """Transcal's stock rows less what pick tickets Transcal already has still have to pick (Dec 2
+        2026 audit: the next run could plan the same cartons again). A ticket's units come off until
+        Transcal's count shows them gone, or 21 days, whichever is first."""
+        stock = {K.norm_sku(r.sku): int(r.transcal or 0) for r in rows}
+        owed = {}
+        for p in st['proposals'].values():
+            units, at = p.get('ticket_units') or {}, p.get('ticket_stock') or {}
+            if not units or p.get('status') not in ('sent', 'confirmed', 'needs_files'):
+                continue
+            when = _parse((p.get('confirmed') or {}).get('at') or p['created'])
+            if now - when > timedelta(days=21):
+                continue
+            for wh, n in units.items():
+                picked = max(0, int(at.get(wh, stock.get(wh, 0))) - stock.get(wh, 0))
+                if int(n) - picked > 0:
+                    owed[wh] = owed.get(wh, 0) + int(n) - picked
+        if not owed:
+            return rows
+        return [P.StockRow(r.sku, max(0, int(r.transcal or 0) - owed.get(K.norm_sku(r.sku), 0)), r.hold) for r in rows]
 
     def _propose(self, client, st, s, plan, now, note=None, replaces=None):
         """Up to two unconfirmed Amazon drafts, then one email to David: the $0 placement shipment
@@ -362,6 +449,7 @@ class Agent:
             self._notify(s, s['david'], subject, html,
                          [_attach(M.sku_list_filename(now), M.sku_list_xlsx(plan, self.d['meta_for']))])
             self._log(st, now, 'draft_failed', str(e))
+            st['last_run'] = {'at': _iso(now), 'status': 'draft_failed', 'detail': str(e)[:200]}
             self._save(st)
             return {'status': 'draft_failed', 'detail': str(e)[:300], 'ref': ref}
         drafts = prop['drafts']
@@ -379,6 +467,7 @@ class Agent:
             self._save(st)
             return {'status': 'email_failed', 'ref': ref, 'detail': str(detail)[:300]}
         self._log(st, now, 'proposed', f"{ref}: {plan['totals']['cartons']} cartons, {plan['totals']['units']} units")
+        st['last_run'] = {'at': _iso(now), 'status': 'proposed', 'detail': ref}
         self._save(st)
         return {'status': 'proposed', 'ref': ref, 'totals': plan['totals'], 'email': ok}
 
@@ -408,7 +497,7 @@ class Agent:
                 else:
                     notes.append(f"Amazon would not take {', '.join(sorted(skus))}, so those cartons were left out. "
                                  f'Amazon said: {why}')
-                plan = _without_skus(plan, skus)
+                plan = _without_skus(plan, skus, only='leftovers' if which == 'leftovers' else None)
         raise last
 
     def _proposal_email(self, s, plan, now, ref, drafts, note=None):
@@ -528,7 +617,7 @@ class Agent:
     def cancel_current(self, now=None, why='cancelled by an admin'):
         """Cancel the proposal waiting for an answer, and its draft at Amazon. Never ships anything."""
         now = _now(now)
-        with self._lock:
+        with self._exclusive(120):
             st = self._state()
             cur = st['proposals'].get(st['current']) if st['current'] else None
             if not cur or cur['status'] != 'awaiting_ok':
@@ -579,7 +668,7 @@ class Agent:
     def _transcal_mail(self, sender, subject, text, now, verified=True):
         """Mail on a Transcal shipment thread. From Transcal: that shipment email is answered, so it
         is not chased. From anyone else (David answering them, the team): only logged. Never a YES."""
-        with self._lock:
+        with self._exclusive(1500):
             st = self._state()
             s = self.settings()
             who = str(sender or '').strip().lower()
@@ -618,7 +707,7 @@ class Agent:
             return False
         return not (last.get('tried') and now - _parse(last['tried']) < timedelta(hours=2))
 
-    def production_report(self, now=None, dry_run=False):
+    def production_report(self, now=None, dry_run=False, force=False):
         """The weekly production check: what needs MORE production and what could use LESS, for
         David with the watchers copied (Mark) and nobody else (David, Dec 1 2026: "production
         requests should only go to me and mark for now"). Reads Amazon (listings, stock, 30-day
@@ -629,8 +718,12 @@ class Agent:
         if client is None:
             return {'status': 'waiting', 'detail': 'Amazon has not approved the connection yet'}
         s = self.settings()
-        with self._lock:
+        with self._exclusive(600):
             st = self._state()
+            last = st.get('production') or {}
+            if (not dry_run and not force and last.get('at') and last.get('email')
+                    and _ny(_parse(last['at'])).isocalendar()[:2] == _ny(now).isocalendar()[:2]):
+                return {'status': 'already_sent', 'detail': f"this week's check went on {last['at']}"}
             if not dry_run:
                 st.setdefault('production', {})['tried'] = _iso(now)
             self._log(st, now, 'production_started', 'dry run' if dry_run else 'for David and the watchers')
@@ -653,6 +746,25 @@ class Agent:
                              'inbound': f[1], 'sold30': sold.get(sku, 0),
                              'months': {m: v[sku] for m, v in months.items() if sku in v}})
         wh_rows, lots, ratio_of = self.d['warehouse_rows'](), self.d['production_lots'](), self.d['prepack_resolver']()
+        # Amazon or the platform not fully read: never a "full" check (Dec 2 2026 audit: a month Amazon
+        # did not return read as zero sales, and an empty platform made every style look short)
+        if not wh_rows:
+            problems.append('the warehouse stock was not loaded on the server yet')
+        ready = self.d.get('platform_ready')        # the server's inventory and Versa Docs ledger loaded
+        if ready is not None:
+            ok_ready, why_not = ready()
+            if not ok_ready:
+                problems.append(why_not or 'the platform was not loaded on the server yet')
+        incomplete = bool(problems)
+        # units on pick tickets Transcal has not picked yet are not warehouse stock any more (the
+        # owed units are worked out on Transcal's own count, then taken off the warehouse total)
+        try:
+            tr = list(self.d['stock_rows']())
+        except Exception:
+            tr = []
+        left = {K.norm_sku(r.sku): int(r.transcal or 0) for r in self._less_on_tickets(self._state(), tr, now)}
+        owed = {K.norm_sku(r.sku): int(r.transcal or 0) - left.get(K.norm_sku(r.sku), 0) for r in tr}
+        wh_rows = [dict(x, on=max(0, int(x.get('on') or 0) - owed.get(K.norm_sku(x['sku']), 0))) for x in wh_rows]
         result = AP.plan(listings, wh_rows, lots, ratio_of, _ny(now).date(), s.get('production_rules') or None)
         prev = (self._state().get('production') or {}).get('more') or {}
         for x in result['more']:
@@ -670,7 +782,7 @@ class Agent:
             return meta[base]
         notes = []
         if problems:
-            notes.append('Amazon did not answer every report, so some numbers may be low: ' + '; '.join(problems[:3]))
+            notes.append('Not everything could be read, so some numbers may be wrong: ' + '; '.join(problems[:3]))
         subject, html = AP.email(result, _ny(now), meta_for, notes)
         # a swatch for every style in the sheet (the platform's own photo) and each size in letter
         # and dress-shirt sizing from its prepack rule (David, Dec 2 2026)
@@ -693,16 +805,39 @@ class Agent:
             # any worker can show it, a restart keeps it; the plan's inputs ride along (encrypted) so
             # a rule change can be checked on real numbers before it goes live
             self.d['store_put'](PRODUCTION_PREVIEW, dict(out, inputs=AP.inputs_json(listings, wh_rows, lots, ratio_of)))
-            with self._lock:
+            with self._exclusive(600):
                 st = self._state()
                 t = result['totals']
                 self._log(st, now, 'production_preview', f"more {t['more_styles']} styles / {t['more_units']} u, "
                                                          f"less {t['less_styles']} / {t['less_units']} u")
                 self._save(st)
             return out
+        if incomplete and not force:
+            # nothing goes out on part of the data: the next try is in 2 hours (production_due), and
+            # after the third failed try of the week David gets one short note instead
+            with self._exclusive(600):
+                st = self._state()
+                pr = st.setdefault('production', {})
+                week = '%d-%02d' % _ny(now).isocalendar()[:2]
+                if pr.get('incomplete_week') != week:
+                    pr['incomplete_week'], pr['incomplete'] = week, 0
+                pr['incomplete'] = int(pr.get('incomplete') or 0) + 1
+                self._log(st, now, 'production_incomplete', '; '.join(problems[:3]) or 'months missing')
+                if pr['incomplete'] == 3:
+                    self._notify(s, s['david'], 'Amazon production check: not sent yet',
+                                 '<p>This week\'s production check could not read everything it needs, so I did not '
+                                 f"send it: {_esc('; '.join(problems[:3]))}. I keep trying every 2 hours today.</p>")
+                self._save(st)
+            return dict(out, status='incomplete', detail='; '.join(problems[:3]))
         ok, detail = self._notify(s, s['david'], subject, html, files)
-        with self._lock:
+        with self._exclusive(600):
             st = self._state()
+            if not ok:                              # never marked done: the next try is in 2 hours
+                st.setdefault('production', {})['tried'] = _iso(now)
+                self._log(st, now, 'production_email_failed', str(detail)[:200])
+                self._save(st)
+                out['status'] = 'email_failed'
+                return out
             first = {b: v.get('first') for b, v in ((st.get('production') or {}).get('more') or {}).items()}
             st['production'] = {'at': _iso(now), 'tried': _iso(now), 'email': bool(ok), 'totals': result['totals'],
                                 'more': {x['base']: {'units': x['units'], 'first': first.get(x['base']) or _iso(now)}
@@ -714,6 +849,34 @@ class Agent:
             self._save(st)
         out['status'] = 'sent' if ok else 'email_failed'
         return out
+
+    def month_report(self, month, now=None, reference=None):
+        """The monthly Amazon report for `month` ('YYYY-MM') from Amazon's own orders: sales and units
+        per parent listing, in David's MRP tab layout (Dec 2 2026: "start working on new tasks ... like
+        my monthly amazon reports that i use MRP for"). Built and kept in the store for a look; it
+        emails nobody yet. Expenses come once the finance and ads data are connected. reference:
+        MRP's rows for the same month ([{asin, sales, units}]), to check the numbers against."""
+        now = _now(now)
+        client = self.d['client']()
+        if client is None:
+            return {'status': 'waiting', 'detail': 'Amazon has not approved the connection yet'}
+        sums, problems = self.d.get('month_order_sums', Y.month_order_sums)(client, month, now)
+        snap = self.d['store_get'](SNAPSHOT) or {}
+        asin_of = {str(r[0]): str(r[1]).upper() for r in snap.get('listings') or [] if len(r) > 1 and r[1]}
+        asins = set(asin_of.values()) | {str(v.get('asin') or '').upper() for v in sums.values()}
+        parents = self._asin_parents(client, sorted(a for a in asins if a), problems)
+        rows = R.by_parent(sums, lambda a: parents.get(str(a).upper(), ''), asin_of.get)
+        out = {'status': 'built', 'month': month, 'at': _iso(now), 'problems': problems[:10],
+               'totals': {'sales': round(sum(r['sales'] for r in rows), 2), 'units': sum(r['units'] for r in rows),
+                          'parents': len(rows)},
+               'rows': rows, 'files': [_attach(f'Amazon Report {month}.xlsx', R.month_tab(rows, month))]}
+        if reference:
+            out['compare'] = R.compare(rows, reference)
+        self.d['store_put'](MONTH_REPORT, out)
+        return out
+
+    def month_report_last(self):
+        return self.d['store_get'](MONTH_REPORT) or {'status': 'none'}
 
     def production_preview(self):
         """The last dry run of the production check, from the store (any worker, any restart)."""
@@ -768,6 +931,30 @@ class Agent:
                 problems.append(f'catalog: {e}')
         return {str(k).upper(): v for k, v in cache.items()}
 
+    def _shipped_at_amazon(self, prop, e):
+        """True when every FBA shipment on this Transcal email is on its way or there (Amazon's status
+        past "ready to ship"). Unknown or unreadable: False, so the follow-up still goes."""
+        client = self.d['client']()
+        if client is None:
+            return False
+        ids = set(e.get('fba_ids') or [])
+        found, moving = 0, 0
+        for d in _drafts(prop):
+            for x in d.get('shipments') or []:
+                conf = next((y for y in (prop.get('confirmed') or {}).get('shipments') or []
+                             if y.get('shipment_id') == x.get('shipment_id')), None)
+                if not conf or conf.get('confirmation_id') not in ids:
+                    continue
+                found += 1
+                try:
+                    status = str((self.inbound._shipment(client, d['inbound_plan_id'], x['shipment_id']) or {})
+                                 .get('status') or '').upper()
+                except Exception:
+                    return False
+                if status in ('SHIPPED', 'IN_TRANSIT', 'DELIVERED', 'CHECKED_IN', 'RECEIVING', 'CLOSED'):
+                    moving += 1
+        return bool(found) and found == len(ids) and moving == found
+
     def follow_up_transcal(self, now=None):
         """Weekdays 9am to 5pm New York. FOLLOW_UP_DAYS business days after a shipment email with
         no answer from Transcal: one follow-up on the same thread, in David's words. FOLLOW_UP_DAYS
@@ -777,7 +964,14 @@ class Agent:
         now = _now(now)
         if not _business_hours(now):
             return {'status': 'outside_hours'}
-        with self._lock:
+        try:
+            with self._exclusive(30):
+                return self._follow_up_locked(now)
+        except AgentBusy:
+            return {'status': 'busy'}
+
+    def _follow_up_locked(self, now):
+        if True:
             s = self.settings()
             if s.get('paused') or not s.get('transcal_follow_up', True):
                 return {'status': 'off'}
@@ -789,14 +983,25 @@ class Agent:
                         continue
                     sent = _parse(e['sent_at'])
                     ships = _ship_text(e)
+                    due = (_add_business_days(sent, FOLLOW_UP_DAYS) if not e.get('followups')
+                           else _add_business_days(_parse(e['followups'][-1]), FOLLOW_UP_DAYS))
+                    if now >= due and self._shipped_at_amazon(prop, e):
+                        # Amazon shows the boxes on the move: Transcal shipped them, so no chasing (Dec 2
+                        # 2026: a shipment was in transit while a check-in was still due)
+                        e.update(shipped_seen=_iso(now), closed=True)
+                        done.append(('shipped', prop['id'], e['subject']))
+                        self._log(st, now, 'transcal_shipped', f"{prop['id']}: {e['subject']}")
+                        continue
                     if not e.get('replies_visible', True):
                         if now >= _add_business_days(sent, FOLLOW_UP_DAYS):
-                            self._notify(s, s['david'], f"Transcal follow-up: {e['subject']}",
-                                         f"<p>Transcal's answers to \"{_esc(e['subject'])}\" ({_esc(ships)}), sent "
-                                         f"{_esc(_day(sent))}, go to you and the team, not to me, so I can't see whether "
-                                         'they confirmed it. If they haven\'t, please check with them.</p>')
-                            e.update(david_told_at=_iso(now), closed=True)
-                            done.append(('asked_david', prop['id'], e['subject']))
+                            told, _d = self._notify(s, s['david'], f"Transcal follow-up: {e['subject']}",
+                                                    f"<p>Transcal's answers to \"{_esc(e['subject'])}\" ({_esc(ships)}), "
+                                                    f"sent {_esc(_day(sent))}, go to you and the team, not to me, so I "
+                                                    "can't see whether they confirmed it. If they haven't, please "
+                                                    'check with them.</p>')
+                            if told:
+                                e.update(david_told_at=_iso(now), closed=True)
+                                done.append(('asked_david', prop['id'], e['subject']))
                         continue
                     if not e.get('followups'):
                         if now < _add_business_days(sent, FOLLOW_UP_DAYS):
@@ -811,23 +1016,26 @@ class Agent:
                         else:
                             e['follow_up_failures'] = int(e.get('follow_up_failures') or 0) + 1
                             self._log(st, now, 'transcal_follow_up_failed', f"{prop['id']}: {detail}")
+                            done.append(('follow_up_send_failed', prop['id'], e['subject']))
                             if e['follow_up_failures'] >= 3:
-                                self._notify(s, s['david'], f"Transcal follow-up: {e['subject']}",
-                                             f"<p>Transcal has not answered \"{_esc(e['subject'])}\" ({_esc(ships)}), sent "
-                                             f"{_esc(_day(sent))}, and my follow-up email to them failed: "
-                                             f'{_esc(str(detail))}. Please check with them.</p>')
-                                e.update(david_told_at=_iso(now), closed=True)
+                                told, _d = self._notify(s, s['david'], f"Transcal follow-up: {e['subject']}",
+                                                        f"<p>Transcal has not answered \"{_esc(e['subject'])}\" ({_esc(ships)}), "
+                                                        f"sent {_esc(_day(sent))}, and my follow-up email to them failed: "
+                                                        f'{_esc(str(detail))}. Please check with them.</p>')
+                                if told:
+                                    e.update(david_told_at=_iso(now), closed=True)
                                 done.append(('follow_up_failed', prop['id'], e['subject']))
                         continue
                     last = _parse(e['followups'][-1])
                     if now >= _add_business_days(last, FOLLOW_UP_DAYS):
-                        self._notify(s, s['david'], f"Transcal follow-up: {e['subject']}",
-                                     f"<p>Transcal has not answered \"{_esc(e['subject'])}\" ({_esc(ships)}), sent "
-                                     f"{_esc(_day(sent))}, or my follow-up of {_esc(_day(last))}. I won't email them "
-                                     'again about it. You may want to call them.</p>')
-                        e.update(david_told_at=_iso(now), closed=True)
-                        done.append(('told_david', prop['id'], e['subject']))
-                        self._log(st, now, 'transcal_no_answer', f"{prop['id']}: {e['subject']}")
+                        told, _d = self._notify(s, s['david'], f"Transcal follow-up: {e['subject']}",
+                                                f"<p>Transcal has not answered \"{_esc(e['subject'])}\" ({_esc(ships)}), "
+                                                f"sent {_esc(_day(sent))}, or my follow-up of {_esc(_day(last))}. I won't "
+                                                'email them again about it. You may want to call them.</p>')
+                        if told:
+                            e.update(david_told_at=_iso(now), closed=True)
+                            done.append(('told_david', prop['id'], e['subject']))
+                            self._log(st, now, 'transcal_no_answer', f"{prop['id']}: {e['subject']}")
             if done:
                 self._save(st)
             return {'status': 'checked', 'done': done}
@@ -841,7 +1049,7 @@ class Agent:
         _parse(sent_at)                             # a bad time stops here, before anything is saved
         if replied_at:
             _parse(replied_at)
-        with self._lock:
+        with self._exclusive(120):
             st = self._state()
             prop = st['proposals'].get(ref) if ref else None
             if not prop:
@@ -876,7 +1084,7 @@ class Agent:
             return self._transcal_mail(sender, subject, text, now, verified)
         if not verified:
             return {'status': 'ignored', 'detail': 'sender not verified'}
-        with self._lock:
+        with self._exclusive(1500):
             st = self._state()
             s = self.settings()
             who = str(sender or '').strip().lower()
@@ -896,7 +1104,20 @@ class Agent:
                                                     'Nothing goes to Amazon or Transcal until it is switched back on.</p>')
                 return {'status': 'paused'}
             m = _REF.search(subject or '')
-            ref = m.group(1) if m else st.get('current')
+            if not m:
+                # No [ref ...]: the weekly production email, a new email. It never acts on a shipment
+                # (Dec 2 2026 audit: "Looks good, thanks" to the production check confirmed the
+                # waiting shipment). A plain YES or NO gets a pointer to the right email.
+                first = (reply.splitlines() or [''])[0]
+                self._log(st, now, 'reply_without_ref', f'{who}: {str(subject)[:90]}')
+                self._save(st)
+                if st.get('current') and 'shipment' in str(subject or '').lower() and (_is_yes(first) or _is_no(first)):
+                    self._notify(s, who, f'Re: {subject}',
+                                 '<p>I did not act on this, because it does not say which shipment it is for. Please '
+                                 'answer on the shipment\'s own email: its subject ends with '
+                                 f"[ref {_esc(st['current'])}].</p>")
+                return {'status': 'no_ref'}
+            ref = m.group(1)
             prop = st['proposals'].get(ref) if ref else None
             if not prop:
                 self._notify(s, who, f'Re: {subject}', '<p>There is no Amazon shipment waiting for an answer right now.</p>')
@@ -908,15 +1129,24 @@ class Agent:
                                                     'Nothing else was done.</p>')
                 return {'status': 'not_waiting', 'ref': prop['id']}
             client = self.d['client']()
+            expires = _parse(prop['created']) + timedelta(days=int(s.get('expire_days') or 3))
+            if now >= expires:                      # what the email said: no answer by then, nothing ships
+                self._cancel_quietly(client, prop, st, now, 'expired', f'{who} answered after it expired')
+                self._save(st)
+                self._notify(s, who, f'Re: {subject}',
+                             f"<p>Shipment {prop['id']} expired on {_esc(_day(expires))}, as its email said, so nothing "
+                             'was confirmed and its Amazon draft is cancelled. The next run proposes it again with '
+                             "today's numbers.</p>")
+                return {'status': 'expired', 'ref': prop['id']}
             first = reply.splitlines()[0] if reply else ''
             drops = {K.norm_sku(x) for x in _DROP.findall(reply)}
             caps = {K.norm_sku(b): int(n) for n, b in _CAP.findall(reply)}
             no_leftovers = bool(_NO_LEFTOVERS.search(reply))       # checked before NO: "no leftovers" is not a no
             if drops or caps or no_leftovers:
                 return self._change(client, st, s, prop, drops, caps, now, subject, no_leftovers)
-            if _YES.match(first):
+            if _is_yes(first):
                 return self._confirm(client, st, s, prop, now, subject)
-            if _NO.match(first):
+            if _is_no(first):
                 self._cancel_quietly(client, prop, st, now, 'cancelled', f'{who} said no')
                 self._save(st)
                 self._notify(s, who, f'Re: {subject}', '<p>Cancelled. Nothing was sent to Amazon or Transcal.</p>')
@@ -936,7 +1166,7 @@ class Agent:
         cancelled or changed is left out and named. Then Transcal's emails and his note go out as
         after any YES."""
         now = _now(now)
-        with self._lock:
+        with self._exclusive(900):
             st = self._state()
             s = self.settings()
             prop = st['proposals'].get(ref) if ref else None
@@ -945,7 +1175,7 @@ class Agent:
             if prop['status'] not in ('needs_files', 'failed'):
                 return {'status': 'not_finishable', 'ref': ref, 'detail': prop['status']}
             yes = [r for r in prop.get('replies') or [] if str(r.get('from') or '').lower() in s['approvers']
-                   and _YES.match(((r.get('text') or '').splitlines() or [''])[0])]
+                   and _is_yes(((r.get('text') or '').splitlines() or [''])[0])]
             if not yes:
                 return {'status': 'not_approved', 'ref': ref}
             client = self.d['client']()
@@ -959,7 +1189,7 @@ class Agent:
         what the shipment that went still has to pick (so it can only err on the safe side), then a
         new Amazon draft at today's price and a new email. Nothing is confirmed without a YES."""
         now = _now(now)
-        with self._lock:
+        with self._exclusive(900):
             st = self._state()
             s = self.settings()
             prop = st['proposals'].get(ref) if ref else None
@@ -978,14 +1208,14 @@ class Agent:
             if any(p.get('replaces') == ref and p['status'] in ('awaiting_ok', 'sent', 'confirmed', 'needs_files')
                    for p in st['proposals'].values()):
                 return {'status': 'already_proposed', 'ref': ref}
-            picking, free, need = {}, {}, {}
-            for c in plan['cartons']:
-                picking[c.warehouse_sku] = picking.get(c.warehouse_sku, 0) + c.units
-            for r in self.d['stock_rows']():
-                k = K.norm_sku(r.sku)
-                free[k] = free.get(k, 0) + int(r.transcal or 0) - int(r.hold or 0)
+            picking, need = {}, {}
+            rows = list(self.d['stock_rows']())
+            if not prop.get('ticket_units'):        # older proposals: their $0 cartons may not be picked yet
+                for c in plan['cartons']:
+                    picking[K.norm_sku(c.warehouse_sku)] = picking.get(K.norm_sku(c.warehouse_sku), 0) + c.units
+            free = P.free_stock(self._less_on_tickets(st, rows, now))   # holds spill over as in the planner
             for c in plan['leftovers']:
-                need[c.warehouse_sku] = need.get(c.warehouse_sku, 0) + c.units
+                need[K.norm_sku(c.warehouse_sku)] = need.get(K.norm_sku(c.warehouse_sku), 0) + c.units
             short = sorted(f'{w} ({n} needed, {free.get(w, 0) - picking.get(w, 0)} free)' for w, n in need.items()
                            if n > free.get(w, 0) - picking.get(w, 0))
             if short:
@@ -1091,9 +1321,42 @@ class Agent:
             return {'status': 'confirm_failed', 'detail': str(e)[:300]}
         done_ships = [x for _d, done in confirmed for x in done['shipments']]
         prop['status'] = 'confirmed'
-        prop['confirmed'] = {'shipments': [{k: x[k] for k in ('shipment_id', 'confirmation_id', 'fc', 'boxes', 'address_source')}
-                                           for x in done_ships], 'at': _iso(now)}
+        if not (resume and prop.get('confirmed')):
+            prop['confirmed'] = {'shipments': [{k: x.get(k) for k in ('shipment_id', 'confirmation_id', 'fc', 'boxes',
+                                                                    'address_source')} for x in done_ships],
+                                 'at': _iso(now)}
         ids = ', '.join(f"{x['confirmation_id']} ({x['fc']})" for x in done_ships)
+        # what Transcal will pick, and its count of those rows now, so the next run does not plan the
+        # same cartons again before the count shows them gone (Dec 2 2026 audit)
+        units = {}
+        for d, _done in confirmed:
+            for x in d['shipments']:
+                for wh, c in x['cartons']:
+                    units[K.norm_sku(wh)] = units.get(K.norm_sku(wh), 0) + sum(int(q) for q in c.values())
+        if not prop.get('ticket_units'):
+            prop['ticket_units'] = units
+            try:
+                prop['ticket_stock'] = {K.norm_sku(r.sku): int(r.transcal or 0) for r in self.d['stock_rows']()
+                                        if K.norm_sku(r.sku) in units}
+            except Exception:
+                prop['ticket_stock'] = {}
+        st['current'] = None
+        self._save(st)                              # Amazon holds it now: kept before anything below can fail
+        try:
+            return self._after_confirm(st, s, prop, now, subject, confirmed, failed, left_out, ids, done_ships, resume)
+        except Exception as e:
+            prop.update(status='needs_files', error=f'after Amazon confirmed: {e}'[:500])
+            self._log(st, now, 'transcal_step_failed', f"{prop['id']}: {e}")
+            self._save(st)
+            self._notify(s, s['david'], f'Re: {subject}',
+                         '<p>Amazon confirmed the shipment, but the email to Transcal could not be finished '
+                         f'({_esc(str(e)[:200])}). Nothing more needs doing in Seller Central; Transcal gets its email '
+                         'with the labels and pick ticket once this is fixed.</p>')
+            return {'status': 'needs_files', 'ref': prop['id'], 'detail': str(e)[:300]}
+
+    def _after_confirm(self, st, s, prop, now, subject, confirmed, failed, left_out, ids, done_ships, resume):
+        """Transcal's emails and David's note, once Amazon holds the shipment. A plan whose Transcal
+        email already went (an earlier try) is never emailed again."""
         # One Transcal email per Amazon plan, each with its own pick ticket, and for every FBA
         # shipment in it the label file (FBA box labels AND UPS labels) and the packing list CSV, in
         # David's own Amazon email (David, Dec 1 2026: "it will need to send 2 different emails to
@@ -1107,6 +1370,8 @@ class Agent:
         no_list, ups_missing, mails, tickets, all_ok = [], [], [], [], True
         for d, done in confirmed:
             ships = done['shipments']
+            if d.get('inbound_plan_id') in (prop.get('transcal_sent') or []):
+                continue                            # this plan's Transcal email went on an earlier try
             t_ships = self.inbound.ticket_shipments(d, done)
             units = sum(sum(c.units for c in sh.cartons) for sh in t_ships)
             label = ships[0]['fc'] if len(ships) == 1 else f'{len(ships)} FBA Shipments'
@@ -1133,6 +1398,8 @@ class Agent:
             mails.append((subject_t, these, ok, detail, files))
             if ok:                                  # tracked until Transcal answers (follow_up_transcal)
                 prop.setdefault('transcal_mails', []).append(_mail_entry(subject_t, units, ships, _iso(now)))
+                prop.setdefault('transcal_sent', []).append(d.get('inbound_plan_id'))
+                self._save(st)                      # a later failure must not send this one twice
             self._log(st, now, 'sent_to_transcal' if ok else 'transcal_email_failed', f"{prop['id']}: {these} {detail}")
         prop['status'] = 'sent' if all_ok else 'confirmed'
         st['current'] = None
@@ -1145,6 +1412,11 @@ class Agent:
                 '<p>Amazon confirmed the shipment, but an email to Transcal failed. Its files are attached so you can '
                 'forward them.</p>') + f'<ul>{lines}</ul>'
         files = tickets if all_ok else [f for _s, _t, ok, _d, fs in mails if not ok for f in fs]
+        unread = [x['confirmation_id'] for x in done_ships if x.get('address_source') not in (None, 'label')]
+        if unread:
+            note += (f"<p>I could not read the ship-to address on the box labels for {_esc(', '.join(unread))}, so its "
+                     "pick ticket uses Amazon's warehouse address. The address printed on the labels is the one that "
+                     'counts.</p>')
         if no_list:
             note += (f"<p>Amazon did not return the box list for {_esc(', '.join(no_list))}, so no packing list went with "
                      'it. It can be downloaded from Send to Amazon in Seller Central.</p>')
@@ -1297,10 +1569,37 @@ def _domain(addr):
 
 
 def _transcal_domains(s, mailbox=None):
-    """The warehouse's own email domains: those of transcal_to, less ours (David's, the
-    approvers', the watchers' and the agent's)."""
+    """The warehouse's own email domains: those of transcal_to and transcal_cc, less ours (David's,
+    the approvers', the watchers' and the agent's)."""
     ours = {_domain(a) for a in [s.get('david'), mailbox] + list(s.get('approvers') or []) + list(s.get('watchers') or [])}
-    return {_domain(a) for a in s.get('transcal_to') or []} - ours - {''}
+    theirs = list(s.get('transcal_to') or []) + list(s.get('transcal_cc') or [])
+    return {_domain(a) for a in theirs} - ours - {''}
+
+
+_EMAIL = re.compile(r'^[^@\s,;<>]+@[^@\s,;<>]+\.[a-z]{2,}$', re.I)
+
+
+def _typed_setting(key, value, default):
+    """A setting as its default's type (Dec 2 2026 audit: "paused": "false" paused the agent and a
+    watchers string became one-letter addresses). Lists of addresses: lower case, valid ones only."""
+    if isinstance(default, bool):
+        if isinstance(value, str):
+            return value.strip().lower() in ('1', 'true', 'yes', 'on')
+        return bool(value)
+    if isinstance(default, int) and not isinstance(default, bool):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+    if isinstance(default, list):
+        items = re.split(r'[\s,;]+', value) if isinstance(value, str) else list(value or [])
+        if key in ('approvers', 'watchers', 'transcal_to', 'transcal_cc'):
+            return [str(x).strip().lower() for x in items if _EMAIL.match(str(x).strip())]
+        return items
+    if key == 'david':
+        v = str(value or '').strip().lower()
+        return v if _EMAIL.match(v) else default
+    return value
 
 
 def _mail_entry(subject, units, ships, sent_at):
@@ -1409,11 +1708,13 @@ def _most_supplied(plan, which):
     return skus, style, size, (days if days < 10 ** 6 else 'many')
 
 
-def _without_skus(plan, skus):
+def _without_skus(plan, skus, only=None):
     """The plan without every carton that holds one of these seller SKUs (whole carton types go,
-    so the $0 shipment keeps 5+ identical cartons of every type that stays)."""
+    so the $0 shipment keeps 5+ identical cartons of every type that stays). only='leftovers': the
+    $0 shipment's draft already exists at Amazon, so only the leftovers change (Dec 2 2026 audit)."""
     keep = lambda cs: [c for c in cs if not (set(c.contents) & skus)]
-    new, _kept, _moved = _trim(dict(plan, cartons=keep(plan['cartons']), leftovers=keep(plan.get('leftovers') or [])),
+    cartons = plan['cartons'] if only == 'leftovers' else keep(plan['cartons'])
+    new, _kept, _moved = _trim(dict(plan, cartons=cartons, leftovers=keep(plan.get('leftovers') or [])),
                                set(), {})
     return new
 
@@ -1485,7 +1786,7 @@ def _trim(plan, drops, caps, minimum=1, no_leftovers=False):
             counts = P.fit_cartons([len(types[key]) for key in order], n, minimum)
             new_free = [c for key, m in zip(order, counts) for c in types[key][:m]]
             go_left = []
-            if not new_free and n:                    # under 5: these few pay the fee in the leftover shipment
+            if not new_free and n and not no_leftovers:   # under 5: these few pay the fee in the leftover shipment
                 go_left = [c for key in order for c in types[key]][:n]
                 if go_left:
                     moved[base] = len(go_left)

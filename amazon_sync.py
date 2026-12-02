@@ -167,3 +167,35 @@ def listings_from(snapshot):
             seen.add(sku)
             out.append(Listing(sku, '', None, f[0], f[1], sold.get(sku, 0), False))
     return out
+
+
+def month_order_sums(client, month, now=None, poll_every=20.0, timeout=2400.0):
+    """({seller SKU: {'units', 'sales', 'promo'}}, problems) for one calendar month ('YYYY-MM',
+    the current one up to now): Amazon's orders report summed per SKU in memory, for the monthly
+    report (Dec 2 2026). No order number, buyer or address is kept."""
+    import amazon_reports as R
+    now = now or datetime.now(timezone.utc)
+    start, end = _month_range(month, now)
+    if start >= now:
+        return {}, [f'orders report {month}: the month has not started']
+    try:
+        report_id = client.create_report(S.REPORT_ORDERS_BY_DATE, start, end)
+    except S.SpApiError as e:
+        return {}, [f'orders report {month}: {e}']
+    deadline = client._clock() + float(timeout)
+    while True:
+        try:
+            rep = client.get_report(report_id)
+        except S.SpApiError as e:
+            return {}, [f'orders report {month}: {e}']
+        status = str(rep.get('processingStatus') or '')
+        if status == 'DONE':
+            data = client.download_document(client.get_report_document(rep.get('reportDocumentId')))
+            return R.order_sums(S.parse_tsv(data)), []
+        if status == 'CANCELLED':
+            return {}, []
+        if status == 'FATAL':
+            return {}, [f'orders report {month}: Amazon could not build it']
+        if client._clock() >= deadline:
+            return {}, [f'orders report {month}: too slow']
+        client._sleep(float(poll_every))

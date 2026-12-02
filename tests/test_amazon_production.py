@@ -193,14 +193,54 @@ class LessAndSkippedTests(unittest.TestCase):
 
     def test_excluded_brands_styles_and_pants_are_never_planned(self):
         lst = (listings('AMBEZZ901SLS', months=steady(30)) + listings('AMCHZZ902SLS', months=steady(30))
-               + listings('AMZZSU907WH1', months=steady(30)) + listings('AMZZPT903SRS', months=steady(30)))
+               + listings('AMZZSU907WH1', months=steady(30)) + listings('AMZZAWP03SLS', months=steady(30)))
         out = run(lst, overrides={'excluded_styles': ['AMZZSU907WH1']})      # the real list is in settings
         self.assertEqual([], out['more'])
         self.assertEqual({'AMBEZZ901SLS': 'Ben Sherman is never produced for Amazon',
                           'AMCHZZ902SLS': 'Chaps is never produced for Amazon',
                           'AMZZSU907WH1': 'kept out of Amazon production',
-                          'AMZZPT903SRS': 'pants: sized by waist and inseam, not planned here'},
+                          'AMZZAWP03SLS': 'pants: sized by waist and inseam, not planned here'},
                          {x['base']: x['why'] for x in out['skipped']})
+
+    def test_short_sleeve_and_pt_fabric_shirts_are_planned_like_any_shirt(self):
+        # the platform's rule (Dec 2 2026 audit): SR is a regular-fit short-sleeve SHIRT and PT a shirt fabric
+        out = run(listings('AMZZPT904SRS', months=steady(30)))
+        self.assertEqual(['AMZZPT904SRS'], [x['base'] for x in out['more']])
+        self.assertTrue(AP.is_pants('AMZZBA905SLS') and AP.is_pants('AMZZAWP06SLS'))
+        self.assertEqual('M 15-15.5', AP.size_label('M', 'AMZZPT904SRS'))       # short sleeve: neck only
+
+    def test_more_held_than_a_row_has_comes_off_the_styles_other_rows(self):
+        wh = [{'sku': 'AMZZSU906SLS', 'on': 0, 'incoming': 0, 'committed': 1440, 'allocated': 0, 'amazon_apo': 0},
+              {'sku': 'AMZZSU906SLS-1515.53233', 'on': 720, 'incoming': 0, 'committed': 0, 'allocated': 0, 'amazon_apo': 0},
+              {'sku': 'AMZZSU906SLS-1616.53233', 'on': 720, 'incoming': 0, 'committed': 0, 'allocated': 0, 'amazon_apo': 0}]
+        x = run(listings('AMZZSU906SLS', months=steady(30)), wh)['more'][0]
+        self.assertEqual(60, x['supply'])                   # the 1,440 promised elsewhere is not supply
+
+    def test_a_style_with_no_prepack_rule_still_counts_its_base_row_production(self):
+        wh = stock('AMZZSU907SLS', incoming=1440)
+        out = run(listings('AMZZSU907SLS', months=steady(30)), wh, ratio={})
+        self.assertEqual(([], ['AMZZSU907SLS']), (out['more'], out['covered']))
+
+    def test_the_minimum_on_top_of_production_not_shipped_is_his_call_not_more_then_less(self):
+        # 102 a month, 240 at Amazon, an old 288 lot not shipped: the 720 minimum would make 12+ months,
+        # and next week's LESS would cut the old lot. It is his call, with the reason (Dec 2 2026 audit)
+        lot = {'style': 'AMZZSU908SLS', 'units': 288, 'etd': date(2027, 3, 1), 'arrival': None, 'ref': 'ZZ26004',
+               'factory': 'Test Factory'}
+        x = run(listings('AMZZSU908SLS', sold30=17, sellable=40, months=steady(17)),
+                stock('AMZZSU908SLS', incoming=288), [lot])['more'][0]
+        self.assertEqual((720, True), (x['units'], x['your_call']))
+        self.assertTrue(any('adding to that production may suit better' in n for n in x['notes']))
+
+    def test_a_style_sold_out_at_amazon_is_never_less_on_its_held_down_sales(self):
+        q4 = {'2025-10': 167, '2025-11': 167, '2025-12': 167}             # about 1,000 a month last Q4
+        lot = {'style': 'AMZZSU909SLS', 'units': 2016, 'etd': date(2027, 3, 1), 'arrival': None, 'ref': 'ZZ26005',
+               'factory': 'Test Factory'}
+        out = run(listings('AMZZSU909SLS', sold30=0, sellable=0, months=q4), stock('AMZZSU909SLS', incoming=2016), [lot])
+        self.assertEqual([], out['less'])
+
+    def test_brands_can_be_added_to_the_never_list_but_never_taken_off(self):
+        s = AP.settings_of({'excluded_brands': ['ZZ']})
+        self.assertEqual({'BE', 'GB', 'RB', 'CH', 'ZZ'}, set(s['excluded_brands']))
 
     def test_production_for_a_style_not_on_amazon_yet_is_left_alone(self):
         out = run([], stock('AMZZSU906SLS', incoming=720))
