@@ -12997,7 +12997,9 @@ def authz_gate():
                                              '/admin/amazon/production',
                                              # track a Transcal email sent before the agent
                                              # tracked them (Dec 1 2026)
-                                             '/admin/amazon/track-transcal'):
+                                             '/admin/amazon/track-transcal',
+                                             # build the monthly Amazon report (Dec 2 2026)
+                                             '/admin/amazon/month-report'):
                 return None
         if tier == 'oo' and ((method == 'GET' and path in _AUTHZ_CATALOG_READS)
                              or (method == 'POST' and path == '/suppression-overrides')):
