@@ -671,9 +671,18 @@ class Agent:
         if problems:
             notes.append('Amazon did not answer every report, so some numbers may be low: ' + '; '.join(problems[:3]))
         subject, html = AP.email(result, _ny(now), meta_for, notes)
+        # a swatch for every style in the sheet (the platform's own photo) and each size in letter
+        # and dress-shirt sizing from its prepack rule (David, Dec 2 2026)
+        bases = list(dict.fromkeys(x['base'] for x in result['more'] + result['less'] + result['no_sales_yet']))
+        try:
+            photos = (self.d.get('photos_for') or (lambda _b: {}))(bases) or {}
+        except Exception:
+            photos = {}
         files = [_attach(f'Amazon Production Check {_ny(now).month}.{_ny(now).day}.xlsx',
-                         AP.workbook(result, _ny(now), meta_for))]
+                         AP.workbook(result, _ny(now), meta_for, photos=photos,
+                                     labels_for=getattr(ratio_of, 'labels', None)))]
         out = {'status': 'dry_run', 'totals': result['totals'], 'problems': problems[:10],
+               'photos': f'{len(photos)} of {len(bases)}',
                'more': [[x['base'], x['units'], x['cartons']] for x in result['more']],
                'less': [[x['base'], x['cut']] for x in result['less']]}
         if dry_run:

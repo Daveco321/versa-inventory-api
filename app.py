@@ -26338,16 +26338,75 @@ try:
             sku = str(r.get('sku') or '').upper()
             if sku.startswith(_amz_skus.AMAZON_PREFIX):
                 abbr.setdefault(_amz_skus.base_of(sku), r.get('brand_abbr') or r.get('brand') or '')
-        cache = {}
+        cache, labels = {}, {}
 
         def resolve(base):
             if base not in cache:
                 ab = abbr.get(base, '')
                 item = _annotate_items_for_prepack([{'sku': base, 'brand_abbr': ab, 'brand': ab}])[0]
                 rule = item.get('_override_size_pack') or _prepack_rule_match(item, rules)
-                cache[base] = _amz_planner.ratio_from_rule(rule, _amz_skus.fit_code(base))[0]
+                fit = _amz_skus.fit_code(base)
+                cache[base] = _amz_planner.ratio_from_rule(rule, fit)[0]
+                named = {}
+                for entry in (rule or {}).get('sizes') or []:
+                    try:
+                        size = _amz_planner.rule_size(entry[0], fit)
+                    except Exception:
+                        size = None
+                    if size:
+                        named.setdefault(size, str(entry[0]))
+                labels[base] = named
             return cache[base]
+
+        def size_labels(base):
+            """{letter size: the rule's own size label ('15-15.5 / 34-35')}: the production sheet
+            shows each size in letter and dress-shirt sizing (Dec 2 2026)."""
+            resolve(base)
+            return labels.get(base) or {}
+        resolve.labels = size_labels
         return resolve
+
+    def _amz_photos_for(bases):
+        """{base: small JPEG} for the production sheet's swatch column (David, Dec 2 2026: "i need to
+        see swatches for each SKU"): the fabric swatch the design team scanned (S3 SWATCH FALLBACK,
+        <brand>_<serial>.jpg), else the photo /image/<base> serves; fetched in parallel and shrunk
+        for a spreadsheet cell."""
+        abbr = {}
+        for r in (_inventory.get('items') or []):
+            sku = str(r.get('sku') or '').upper()
+            if sku.startswith(_amz_skus.AMAZON_PREFIX):
+                abbr.setdefault(_amz_skus.base_of(sku), r.get('brand_abbr') or r.get('brand') or '')
+        bases = [b for b in dict.fromkeys(bases or []) if b]
+        by_code = {v: k for k, v in BRAND_IMAGE_PREFIX.items()}     # 'NA' -> 'NAUTICA' when no stock row
+
+        def one(base):
+            try:
+                brand = abbr.get(base) or by_code.get(base[2:4], '')
+                raw = None
+                if not _photo_no_serial_fallback(base, brand):      # shirts: the brand+serial swatch
+                    try:
+                        resp = http_requests.get(f'{CLOUDFRONT_SWATCH_FALLBACK_URL}/{extract_image_code(base, brand)}.jpg',
+                                                 headers={'User-Agent': 'Mozilla/5.0'}, timeout=10)
+                        if resp.status_code == 200 and 'image' in (resp.headers.get('Content-Type') or '').lower():
+                            raw = resp.content
+                    except Exception:
+                        raw = None
+                # no swatch: the style's photo; a photo the chain missed once is asked for again
+                # straight away (Dropbox and S3 time out now and then; the decks' cache keeps a miss
+                # for 2 minutes)
+                raw = raw or _pres_photo_jpeg(base, brand) or _pres_photo_fetch(base, brand)
+                if not raw:
+                    return None
+                with PilImage.open(BytesIO(raw)) as im0:
+                    im = im0.convert('RGB')
+                    im.thumbnail((240, 240))
+                    out = BytesIO()
+                    im.save(out, 'JPEG', quality=85, optimize=True)
+                    return out.getvalue()
+            except Exception:
+                return None
+        got = _pres_parallel(one, bases)
+        return {b: g for b, g in zip(bases, got) if g}
 
     def _amz_meta_for(base):
         rows = [r for r in (_inventory.get('items') or []) if _amz_skus.base_of(r.get('sku')) == base]
@@ -26431,7 +26490,9 @@ try:
                                 # answer reaches it and it knows not to chase them (Dec 1 2026)
                                 'mailbox': AMAZON_MAILBOX,
                                 # the weekly production check (Dec 1 2026)
-                                'warehouse_rows': _amz_warehouse_rows, 'production_lots': _amz_production_lots})
+                                'warehouse_rows': _amz_warehouse_rows, 'production_lots': _amz_production_lots,
+                                # the production sheet's swatches (Dec 2 2026)
+                                'photos_for': _amz_photos_for})
     # The Amazon mailbox rides email_agent.add_mailbox (the same hand-off the invoice mailbox
     # uses): the webhook checks Resend's signature, the claim stops a second delivery, and the
     # reply is read on a background thread so Resend gets its 200 at once.

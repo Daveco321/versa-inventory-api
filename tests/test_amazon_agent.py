@@ -157,7 +157,8 @@ class Harness:
 
     def _months(self, client, months, now, on_month=None):
         self.asked.append(list(months))
-        got = {m: {} for m in months}
+        sold = snapshot()['sold']                      # steady: every month sells what the 30 days did
+        got = {m: dict(sold) for m in months}
         for m, v in got.items():
             if on_month:
                 on_month(m, v)
@@ -849,14 +850,15 @@ class ProductionCheckTests(unittest.TestCase):
         self.assertTrue(mail['subject'].startswith('Amazon production check: 2 styles need more, 0 could use less'))
         self.assertEqual(['Amazon Production Check 11.23.xlsx'], mail['files'])
         self.assertIn('Nothing has been ordered.', mail['html'])
-        # 240 a month for 901SLS: 8 months (x 243/240) = 1,944 against 30 at Amazon + 360 at Transcal
-        self.assertEqual([['AMZZSU901SLS', 1584, 44], ['AMZZSU902SLS', 1080, 30]], out['more'])
+        # 240 a month for 901SLS: 8 months (x 243/240) = 1,944 against 30 at Amazon + 360 at Transcal;
+        # 902SLS's run is a whole 6-month cycle (1,094 of its 180 a month), more than 8 months needs
+        self.assertEqual([['AMZZSU901SLS', 1584, 44], ['AMZZSU902SLS', 1116, 31]], out['more'])
 
     def test_production_placed_in_versa_docs_is_not_asked_for_again_and_a_repeat_says_so(self):
         self.h.agent.production_report(NOW)
         self.h.incoming = {'AMZZSU901SLS': 1584}            # placed: Versa Docs now has it coming
         out = self.h.agent.production_report(NOW + timedelta(days=7))
-        self.assertEqual([['AMZZSU902SLS', 1080, 30]], out['more'])
+        self.assertEqual([['AMZZSU902SLS', 1116, 31]], out['more'])
         self.assertIn('also on the Nov 23 list, not in Versa Docs yet', self.h.sent[-1]['html'])
 
     def test_a_dry_run_sends_nothing_and_sales_months_are_kept(self):
@@ -871,6 +873,13 @@ class ProductionCheckTests(unittest.TestCase):
         self.assertEqual(13, len(self.h.asked[0]))          # Oct 2025 to Oct 2026, the first time
         self.h.agent.production_report(NOW, dry_run=True)
         self.assertEqual(['2026-09', '2026-10'], self.h.asked[1])   # then only the last two are asked again
+
+    def test_the_sheet_asks_for_a_swatch_for_every_style_in_it(self):
+        asked = []
+        self.h.agent.d['photos_for'] = lambda bases: (asked.extend(bases), {})[1]
+        out = self.h.agent.production_report(NOW, dry_run=True)
+        self.assertEqual(['AMZZSU901SLS', 'AMZZSU902SLS'], asked)
+        self.assertEqual('0 of 2', out['photos'])
 
     def test_it_is_due_once_a_week_on_monday_morning_new_york(self):
         monday_8am = NOW                                      # Nov 23 2026, 13:00 UTC = 8am EST

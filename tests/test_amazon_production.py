@@ -26,9 +26,20 @@ def steady(units):
     return {f'2026-{m:02d}': units for m in range(1, 12)}
 
 
+def stock(base, on=0, incoming=0):
+    return [{'sku': base, 'on': on, 'incoming': incoming, 'committed': 0, 'allocated': 0, 'amazon_apo': 0}]
+
+
 def run(lst, wh=(), lots=(), ratio=None, overrides=None):
     return AP.plan(lst, list(wh), list(lots), lambda base: dict(ratio if ratio is not None else SLIM), TODAY,
                    overrides)
+
+
+def tiny_jpeg():
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new('RGB', (40, 50), (20, 40, 120)).save(buf, 'JPEG')
+    return buf.getvalue()
 
 
 class MoreTests(unittest.TestCase):
@@ -42,8 +53,7 @@ class MoreTests(unittest.TestCase):
         self.assertEqual((0.3, 8.1), (x['months_now'], x['months_after']))
 
     def test_production_already_in_versa_docs_is_never_asked_for_again(self):
-        wh = [{'sku': 'AMZZSU901SLS', 'on': 0, 'incoming': 1440, 'committed': 0, 'allocated': 0, 'amazon_apo': 0}]
-        out = run(listings('AMZZSU901SLS', months=steady(30)), wh)
+        out = run(listings('AMZZSU901SLS', months=steady(30)), stock('AMZZSU901SLS', incoming=1440))
         self.assertEqual([], out['more'])
         self.assertEqual(['AMZZSU901SLS'], out['covered'])
 
@@ -54,13 +64,14 @@ class MoreTests(unittest.TestCase):
         amazons = [{'sku': 'AMZZSU901SLS', 'on': 720, 'incoming': 0, 'committed': 0, 'allocated': 360,
                     'amazon_apo': 360}]
         x = run(listings('AMZZSU901SLS', months=steady(30)), amazons)['more'][0]
-        self.assertEqual((780, 720, 20), (x['supply'], x['units'], x['cartons']))      # 678 short: the 720 minimum
+        # 780 is 4.3 months: the run is a whole 6-month cycle (1,094), more than 8 months needs (678)
+        self.assertEqual((780, 1116, 31), (x['supply'], x['units'], x['cartons']))
 
     def test_the_main_nautica_listing_is_made_by_size(self):
         lst = [{'sku': 'AMZZSU902SLS-M-FBA', 'asin': 'B0ZZM', 'parent': 'B0DV8CLJ9F', 'sellable': 0, 'inbound': 0,
-                'sold30': 100, 'months': {}},
+                'sold30': 100, 'months': steady(100)},
                {'sku': 'AMZZSU902SLS-L-FBA', 'asin': 'B0ZZL', 'parent': 'B0DV8CLJ9F', 'sellable': 0, 'inbound': 0,
-                'sold30': 50, 'months': {}}]
+                'sold30': 50, 'months': steady(50)}]
         (x,) = run(lst)['more']
         self.assertEqual(('by size', {'M': 828, 'L': 432}), (x['packed_as'], x['produce']))
         self.assertFalse(x['your_call'])                # sizes really short: never "your call"
@@ -69,7 +80,7 @@ class MoreTests(unittest.TestCase):
     def test_a_style_sold_out_at_amazon_is_planned_on_last_q4(self):
         q4 = {'2025-10': 20, '2025-11': 20, '2025-12': 10}                  # 50 a size, 300 for the style
         (x,) = run(listings('AMZZSU903SLS', sold30=0, sellable=0, months=q4))['more']
-        self.assertTrue(x['starved'])
+        self.assertTrue(x['starved'] and x['q4_drives'])
         self.assertEqual((300, 792, 792, 22), (x['q4'], x['floor'], x['units'], x['cartons']))
         self.assertEqual((7.9, False), (x['months_after'], x['your_call']))      # at last Q4's 100 a month
         # sold out after a small Q4: the 720 minimum is about 17 months at that pace: his call
@@ -80,14 +91,25 @@ class MoreTests(unittest.TestCase):
     def test_last_years_same_months_count_when_they_were_bigger(self):
         months = dict(steady(10), **{'2025-12': 100})                        # a size: 100 last December
         x = run(listings('AMZZSU904SLS', sold30=10, sellable=20, months=months))['more'][0]
-        # December at last year's 600, then seven months at the 30-day 60, x 243/240
+        # December at last year's 600, then seven months at the 3-month 60, x 243/240
         self.assertEqual(round((600 + 7 * 60) * 243 / 240), x['target'])
         # under 12 at Amazon, a size's best month of the last 3 is its rate; last December's
         # holiday peak is not
         y = run(listings('AMZZSU904SLS', sold30=10, sellable=5, months=dict(months, **{'2026-10': 100})))['more'][0]
-        self.assertEqual(600, y['demand30'])
+        self.assertEqual(600, y['base_rate'])
         z = run(listings('AMZZSU904SLS', sold30=10, sellable=5, months=months))['more'][0]
-        self.assertEqual(60, z['demand30'])
+        self.assertEqual(60, z['base_rate'])
+
+    def test_the_rate_is_the_last_3_months_average_not_a_holiday_30_days(self):
+        months = dict(steady(10), **{'2026-11': 40})                         # November runs 4x
+        x = run(listings('AMZZSU910SLS', sold30=40, sellable=20, months=months))['more'][0]
+        self.assertEqual((120.0, 120), (x['base_rate'], x['avg3']))      # (10 + 10 + 40) / 3 = 20 a size
+        self.assertEqual(240, x['sold30'])                              # the 30 days still show
+
+    def test_a_listing_that_started_selling_lately_is_averaged_over_the_months_it_sold(self):
+        x = run(listings('AMZZSU911SLS', sold30=30, sellable=20, months={'2026-10': 20, '2026-11': 30}))['more'][0]
+        self.assertEqual(150.0, x['base_rate'])                         # (20 + 30) / 2 a size, not / 3
+        self.assertIn('selling since Oct 2026: averaged over 2 months', x['notes'])
 
     def test_a_listing_that_never_sold_gets_no_production(self):
         out = run(listings('AMZZSU908SLS', sold30=0, sellable=0, months={}, parent='B0DV8CLJ9F'))
@@ -102,22 +124,71 @@ class MoreTests(unittest.TestCase):
                                                                           'your_call_styles', 'your_call_units')))
 
 
+class CycleTests(unittest.TestCase):
+    """David, Dec 2 2026: "i need enough inventory each production cycle to last 6-8 months ideally"."""
+
+    def test_six_months_or_more_on_hand_and_coming_needs_no_run_yet(self):
+        # 180 a month; 1,200 is 6.6 months: short of 8 months, but not yet under 6
+        out = run(listings('AMZZSU912SLS', months=steady(30)), stock('AMZZSU912SLS', on=1140))
+        self.assertEqual(([], ['AMZZSU912SLS']), (out['more'], out['covered']))
+
+    def test_under_six_months_the_run_is_a_whole_cycle(self):
+        # 720 on hand and coming is 4 months: 8 months needs 738 more, a cycle is 6 months (1,094)
+        x = run(listings('AMZZSU913SLS', months=steady(30)), stock('AMZZSU913SLS', on=660))['more'][0]
+        self.assertEqual((4.0, 1116, 6.2, 10.2), (x['months_now'], x['units'], x['run_months'], x['months_after']))
+
+    def test_production_not_shipped_yet_is_part_of_the_cycle(self):
+        lot = {'style': 'AMZZSU914SLS', 'units': 720, 'etd': date(2027, 3, 1), 'arrival': None, 'ref': 'ZZ26001',
+               'factory': 'Test Factory'}
+        x = run(listings('AMZZSU914SLS', months=steady(30)), stock('AMZZSU914SLS', incoming=720), [lot])['more'][0]
+        # the cycle is 720 not shipped + the run: 6 months (1,094) would need only 374 more, so
+        # 8 months decides it (1,458 - 780 = 678): 19 cartons, the 720 minimum
+        self.assertEqual((720, 720), (x['open_units'], x['units']))
+        self.assertEqual(['Test Factory'], x['factories'])
+
+    def test_less_keeps_a_whole_cycle_of_production_not_shipped(self):
+        # 300 a month; 60 at Amazon, a 5,400 lot not shipped = 18 months: the lot keeps what 8 months
+        # needs (2,370), more than 6 months (1,822) and the 720 minimum; the cut is whole cartons
+        lot = {'style': 'AMZZSU915SLS', 'units': 5400, 'etd': date(2027, 3, 1), 'arrival': None, 'ref': 'ZZ26002',
+               'factory': 'Test Factory'}
+        x = run(listings('AMZZSU915SLS', sold30=50, months=steady(50)), stock('AMZZSU915SLS', incoming=5400),
+                [lot])['less'][0]
+        self.assertEqual((3024, 'what 8 months needs', 2376), (x['cut'], x['keep_why'], x['keeps']))
+        # with a full warehouse beside it, a cycle (6 months) is what the lot keeps
+        y = run(listings('AMZZSU915SLS', sold30=50, months=steady(50)), stock('AMZZSU915SLS', on=1300, incoming=5400),
+                [lot])['less'][0]
+        self.assertEqual('6 months of sales', y['keep_why'])
+
+    def test_a_run_made_by_size_is_not_called_too_much_the_week_after(self):
+        lst = [{'sku': f'AMZZSU916SLS-{s}-FBA', 'asin': f'B0ZZ{s}', 'parent': 'B0DV8CLJ9F',
+                'sellable': 0 if s == 'M' else 400, 'inbound': 0, 'sold30': 60 if s == 'M' else 30,
+                'months': steady(60 if s == 'M' else 30)} for s in SIZES]
+        (x,) = run(lst)['more']                     # only M is out (the style has 11 months): M alone is made
+        self.assertEqual({'M': 720}, x['produce'])
+        placed = {'style': 'AMZZSU916SLS-M', 'units': x['produce']['M'], 'etd': date(2027, 3, 1), 'arrival': None,
+                  'ref': 'ZZ26003', 'factory': 'Test Factory'}
+        wh = [{'sku': 'AMZZSU916SLS-M', 'on': 0, 'incoming': x['produce']['M'], 'committed': 0, 'allocated': 0,
+               'amazon_apo': 0}]
+        out = run(lst, wh, [placed])
+        self.assertEqual(([], []), (out['more'], out['less']))
+
+
 class LessAndSkippedTests(unittest.TestCase):
 
     def test_too_much_coming_with_production_not_shipped_shows_what_could_come_off(self):
-        wh = [{'sku': 'AMZZSU905SLS', 'on': 0, 'incoming': 2000, 'committed': 0, 'allocated': 0, 'amazon_apo': 0}]
         lot = {'style': 'AMZZSU905SLS', 'units': 2000, 'etd': date(2027, 2, 1), 'arrival': None, 'ref': 'ZZ26999',
                'factory': 'Test Factory'}
-        out = run(listings('AMZZSU905SLS', sold30=5, months=steady(5)), wh, [lot])
+        out = run(listings('AMZZSU905SLS', sold30=5, months=steady(5)), stock('AMZZSU905SLS', incoming=2000), [lot])
         (x,) = out['less']
         # 2,060 on hand and coming against 360 a year: the lot keeps the 720 minimum, 1,260 could go
         self.assertEqual((1260, 35, 360, False), (x['cut'], x['cut_cartons'], x['months_12'], x['all_of_it']))
         self.assertEqual(['Test Factory'], x['factories'])
         shipped = dict(lot, etd=date(2026, 11, 1))                                         # on the water: no cut
-        self.assertEqual([], run(listings('AMZZSU905SLS', sold30=5, months=steady(5)), wh, [shipped])['less'])
+        self.assertEqual([], run(listings('AMZZSU905SLS', sold30=5, months=steady(5)),
+                                 stock('AMZZSU905SLS', incoming=2000), [shipped])['less'])
         # stock without the lot already covers 8 months: all of it could go
-        covered = [dict(wh[0], on=300, incoming=720)]
-        y = run(listings('AMZZSU905SLS', sold30=5, months=steady(5)), covered, [dict(lot, units=720)])['less'][0]
+        y = run(listings('AMZZSU905SLS', sold30=5, months=steady(5)), stock('AMZZSU905SLS', on=300, incoming=720),
+                [dict(lot, units=720)])['less'][0]
         self.assertEqual((720, True), (y['cut'], y['all_of_it']))
 
     def test_excluded_brands_styles_and_pants_are_never_planned(self):
@@ -132,18 +203,47 @@ class LessAndSkippedTests(unittest.TestCase):
                          {x['base']: x['why'] for x in out['skipped']})
 
     def test_production_for_a_style_not_on_amazon_yet_is_left_alone(self):
-        wh = [{'sku': 'AMZZSU906SLS', 'on': 0, 'incoming': 720, 'committed': 0, 'allocated': 0, 'amazon_apo': 0}]
-        out = run([], wh)
+        out = run([], stock('AMZZSU906SLS', incoming=720))
         self.assertEqual(([], []), (out['more'], out['less']))
         self.assertEqual('production coming but no Amazon listing yet', out['no_sales_yet'][0]['why'])
 
-    def test_the_workbook_has_the_summary_a_tab_per_parent_and_less(self):
+
+class SheetTests(unittest.TestCase):
+    """David, Dec 2 2026: the summary by brand, a swatch for each style, its sizes lined up under it."""
+
+    def test_sizes_read_in_letter_and_dress_shirt_sizing(self):
+        self.assertEqual(['S 14-14.5 32/33', 'MT 15-15.5 34/35', 'XL 17-17.5 34/35'],
+                         [AP.size_label(s, 'AMZZSU901SLS') for s in ('S', 'MT', 'XL')])          # slim
+        self.assertEqual(['XL 17-17.5 32/33', 'XLT 17-17.5 34/35', 'XXL 18-18.5 34/35'],
+                         [AP.size_label(s, 'AMZZCD901RFB') for s in ('XL', 'XLT', 'XXL')])       # regular
+        self.assertEqual('M 15-15.5', AP.size_label('M', 'AMZZSU901SSS'))                         # short sleeve
+        self.assertEqual('XL 17-17.5 32/33', AP.size_label('XL', 'AMZZSU901SLS', '17-17.5 / 32-33'))  # the rule wins
+        self.assertEqual('S 14-14.5', AP.size_label('S', 'AMZZLC901SLS', '14-14.5 (S)'))
+        self.assertEqual('2XL', AP.size_label('2XL', 'AMZZSU901SLS'))
+
+    def test_the_summary_is_by_brand_with_a_swatch_and_the_sizes_under_each_style(self):
         import openpyxl
-        out = run(listings('AMZZSU901SLS', months=steady(30)))
-        wb = openpyxl.load_workbook(io.BytesIO(AP.workbook(out, TODAY)))
-        self.assertEqual(['Production Summary', 'B0ZZPARENT1', 'Less Production', 'Coming, not on Amazon'],
-                         wb.sheetnames)
-        self.assertEqual(('AMZZSU901SLS', 1404, 39), tuple(wb['Production Summary'].cell(5, c).value for c in (2, 6, 7)))
+        out = run(listings('AMZZSU901SLS', months=steady(30)) + listings('AMUSZZ902RFB', months=steady(30),
+                                                                         parent='B0ZZPARENT2'))
+        meta = {'AMZZSU901SLS': {'brand': 'Zeta Brand', 'color': 'White Solid'},
+                'AMUSZZ902RFB': {'brand': '', 'color': 'Navy Solid'}}
+        data = AP.workbook(out, TODAY, lambda b: meta.get(b, {}), photos={'AMZZSU901SLS': tiny_jpeg()})
+        wb = openpyxl.load_workbook(io.BytesIO(data))
+        self.assertEqual(['Production Summary', 'Less Production', 'Coming, not on Amazon'], wb.sheetnames)
+        ws = wb['Production Summary']
+        col = [ws.cell(r, 1).value for r in range(6, ws.max_row + 1)]
+        # brands A to Z (a missing name comes from the style's brand code), each with its styles
+        self.assertEqual(['NEEDS MORE PRODUCTION', 'U.S. POLO ASSN.', 'ZETA BRAND'], [v for v in col if v and v.isupper()])
+        rows = {ws.cell(r, 2).value: r for r in range(6, ws.max_row + 1) if ws.cell(r, 6).value == 'All sizes'}
+        top = rows['AMZZSU901SLS']
+        self.assertEqual(('White Solid', 'B0ZZPARENT1', 1404, 39),
+                         tuple(ws.cell(top, c).value for c in (3, 4, 8, 9)))
+        self.assertEqual([('S 14-14.5 32/33', 'AMZZSU901SLS-S-FBA', 156), ('M 15-15.5 32/33', 'AMZZSU901SLS-M-FBA', 312)],
+                         [tuple(ws.cell(top + i, c).value for c in (6, 7, 8)) for i in (1, 2)])
+        self.assertEqual(1, len(ws._images))                       # the one style with a photo
+        self.assertEqual(top - 1, ws._images[0].anchor._from.row)  # beside its own style
+        self.assertEqual('no photo', ws.cell(rows['AMUSZZ902RFB'], 1).value)
+        self.assertIn(f'A{top}:A{top + len(SIZES)}', [str(m) for m in ws.merged_cells.ranges])
 
 
 if __name__ == '__main__':
