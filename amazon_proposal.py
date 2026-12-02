@@ -274,6 +274,8 @@ def _heads_up(plan, meta_for):
     """Styles about to run out at Amazon that this shipment cannot fill: every free carton at
     Transcal is already on it. The sizes it brings back come first."""
     out = [x for x in (restock_line(plan),) if x]
+    # a style that is full at Amazon but sends a size that ran out says why (Dec 2 2026)
+    out += [f"{st['base']}: {st['why']}" for st in plan.get('styles') or [] if st.get('size_hole') and st.get('why')]
     for st in plan.get('styles') or []:
         days = st.get('days_left')
         if days is None or days >= 30:
@@ -421,8 +423,15 @@ def proposal_email(plan, when=None, parts=None, ref=None, extra=None, notes=None
             look = ', '.join(x for x in (meta.get('brand'), meta.get('color')) if x)
             days = st.get('days_left')
             days_txt = '' if days is None else ('out' if not days and st.get('velocity') else str(days))
-            rows.append((st['base'], look, packed_as(st), st['cartons'], st['units'], st.get('velocity', 0),
-                         st.get('at_amazon', 0), days_txt))
+            sold, at_amz = st.get('velocity', 0), st.get('at_amazon', 0)
+            if st.get('size_hole'):
+                # a size that ran out on a style that is full: the numbers of the sizes it sends,
+                # not the style's months (Dec 2 2026)
+                one = {ln['size']: ln for ln in st.get('lines') or []}
+                sold = sum(int(ln.get('sold30') or 0) for ln in one.values())
+                at_amz = sum(int(ln.get('at_amazon') or 0) for ln in one.values())
+                days_txt = 'out' if not at_amz else (str(round(at_amz / (sold / 30.0))) if sold else '')
+            rows.append((st['base'], look, packed_as(st), st['cartons'], st['units'], sold, at_amz, days_txt))
         sections.append((title, rows))
     if cartons_line:
         summary.append(('Cartons', cartons_line))

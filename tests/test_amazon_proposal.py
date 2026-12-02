@@ -97,6 +97,16 @@ class EmailTests(unittest.TestCase):
             self.assertNotIn('—', part)                        # David: never em dashes
         self.assertIn('<table', body)
 
+    def test_a_size_that_ran_out_on_a_full_style_shows_its_own_numbers_and_why(self):
+        from tests.test_amazon_planner import S_ROW, by_size
+        full = {'S': 0, 'M': 900, 'MT': 400, 'L': 600, 'LT': 600, 'XL': 400}
+        plan = P.plan_shipment(by_size(full), [P.StockRow(S_ROW, 720, 0)], lambda b: SLIM, None,
+                               best_month={f'{BASE}-S-FBA': 60})
+        _subject, _html, text = M.proposal_email(plan, datetime(2026, 12, 2, 15, 0))
+        self.assertIn('by size: S 13. 13 cartons, 468 units. Sold 20 in 30 days, 0 at Amazon, out of stock.', text)
+        self.assertIn(f'- {BASE}: The style has about 242 days at Amazon, but size S (out at Amazon, about 60 a month '
+                      'in stock) ran low: sent up to about 8 months of its sales.', text)
+
     def test_heads_up_when_every_free_carton_is_already_going(self):
         _s, _b, text = self.email()
         self.assertIn(f'{BASE} sells about 320 a month and has about 6 days left at Amazon. '
