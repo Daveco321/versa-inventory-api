@@ -282,7 +282,7 @@ class Agent:
             if not dry_run:
                 self.d['store_put'](SNAPSHOT, snap)
             plan = P.plan_shipment(Y.listings_from(snap), self.d['stock_rows'](), self.d['prepack_resolver'](),
-                                   s.get('planner') or None)
+                                   s.get('planner') or None, best_month=self._best_months(now))
             if snap.get('problems'):
                 self._log(st, now, 'amazon_problems', '; '.join(snap['problems']))
             if not _all_cartons(plan):
@@ -482,7 +482,8 @@ class Agent:
         listings = Y.listings_from(snap) if snap else []
         stock = list(self.d['stock_rows']())
         resolver = self.d['prepack_resolver']()
-        replan = P.plan_shipment(listings, stock, resolver, s.get('planner') or None) if snap else None
+        replan = (P.plan_shipment(listings, stock, resolver, s.get('planner') or None,
+                                  best_month=self._best_months(_now(None))) if snap else None)
         bases = sorted({K.split_sku(r.sku).base for r in stock if K.is_amazon_stock(K.norm_sku(r.sku))})
         out = {'ref': ref, 'proposal': prop, 'snapshot_at': snap.get('at'), 'snapshot_problems': snap.get('problems'),
                'amazon': [dict(x._asdict()) for x in listings if K.split_sku(x.sku).base.startswith(K.AMAZON_PREFIX)],
@@ -717,6 +718,19 @@ class Agent:
     def production_preview(self):
         """The last dry run of the production check, from the store (any worker, any restart)."""
         return self.d['store_get'](PRODUCTION_PREVIEW) or {'status': 'none'}
+
+    def _best_months(self, now):
+        """{seller SKU: units in its best month of the last 3 full months}, from the monthly sales the
+        production check keeps (encrypted, in the store), so the shipment planner judges a size nearly
+        out at Amazon on what it sold while in stock (Dec 2 2026). Empty when none are kept yet."""
+        months = (self.d['store_get'](SALES_MONTHS) or {}).get('months') or {}
+        this = AP.ym(_ny(now).date())
+        out = {}
+        for m in (AP.add_months(this, -1), AP.add_months(this, -2), AP.add_months(this, -3)):
+            for sku, units in (months.get(m) or {}).items():
+                if int(units or 0) > out.get(sku, 0):
+                    out[sku] = int(units or 0)
+        return out
 
     def _sales_months(self, client, months, now):
         """Monthly sales per seller SKU for these months, kept (encrypted) in the store: only months

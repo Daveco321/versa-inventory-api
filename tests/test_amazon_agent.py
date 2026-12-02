@@ -874,6 +874,14 @@ class ProductionCheckTests(unittest.TestCase):
         self.h.agent.production_report(NOW, dry_run=True)
         self.assertEqual(['2026-09', '2026-10'], self.h.asked[1])   # then only the last two are asked again
 
+    def test_the_shipment_planner_gets_each_skus_best_month_of_the_last_3(self):
+        # Nov 23 2026: the last 3 full months are Aug, Sep and Oct; July no longer counts
+        self.h.store[A.SALES_MONTHS] = {'months': {'2026-07': {'X-S-FBA': 99}, '2026-08': {'X-S-FBA': 10},
+                                                   '2026-10': {'X-S-FBA': 60, 'X-M-FBA': 5}}}
+        self.assertEqual({'X-S-FBA': 60, 'X-M-FBA': 5}, self.h.agent._best_months(NOW))
+        self.h.store.pop(A.SALES_MONTHS)
+        self.assertEqual({}, self.h.agent._best_months(NOW))
+
     def test_the_sheet_asks_for_a_swatch_for_every_style_in_it(self):
         asked = []
         self.h.agent.d['photos_for'] = lambda bases: (asked.extend(bases), {})[1]

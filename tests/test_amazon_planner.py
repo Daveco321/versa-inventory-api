@@ -253,6 +253,41 @@ class FiveCartonTests(unittest.TestCase):
         self.assertEqual(1, P.min_cartons({'min_identical_cartons': 0}))
 
 
+class SizeHoleTests(unittest.TestCase):
+    """A style full as a whole still restocks a size that ran out (David, Dec 2 2026: the main
+    listing's S sat at 0 at Amazon with single-size S cartons free at Transcal)."""
+
+    FULL = {'S': 0, 'M': 900, 'MT': 400, 'L': 600, 'LT': 600, 'XL': 400}          # 2,900 at Amazon: 272 days
+
+    def test_a_full_style_still_restocks_a_size_that_ran_out(self):
+        stock = [P.StockRow(BASE, 3600, 0), P.StockRow(S_ROW, 720, 0)]
+        res = P.plan_shipment(by_size(self.FULL), stock, lambda b: SLIM, None, best_month={f'{BASE}-S-FBA': 60})
+        (st,) = res['styles']
+        self.assertEqual({'S': 13}, {ln['size']: ln['cartons'] for ln in st['lines']})   # 8 months at 60 a month
+        self.assertEqual((0, 13, 468), (st['prepack_cartons'], st['single_cartons'], st['units']))  # no prepacks
+        self.assertTrue(st['size_hole'])
+        self.assertIn('size S (out at Amazon, about 60 a month in stock)', st['why'])
+        self.assertEqual({S_ROW}, {c.warehouse_sku for c in res['cartons']})
+
+    def test_without_its_months_a_size_is_judged_on_its_30_days(self):
+        # 20 a month: 5 cartons would be over 8 months of S, so it waits and says why
+        res = plan(by_size(self.FULL), [P.StockRow(S_ROW, 720, 0)])
+        self.assertEqual([], res['styles'])
+        self.assertEqual([{'base': BASE, 'what': 'S', 'cartons': 4, 'why': '5 cartons would be over 8 months of its sales'}],
+                         res['held'])
+        self.assertTrue(res['skipped'][0]['reason'].startswith('Amazon has 2900 (about 272 days)'))
+
+    def test_a_full_style_with_every_size_stocked_is_skipped_as_before(self):
+        res = plan(by_size(dict(self.FULL, S=300)), [P.StockRow(S_ROW, 720, 0), P.StockRow(BASE, 3600, 0)])
+        self.assertEqual(([], []), (res['styles'], res['held']))
+        self.assertEqual('Amazon has 3200 (about 300 days)', res['skipped'][0]['reason'])
+
+    def test_a_hole_with_fewer_than_five_free_goes_in_the_leftover_shipment(self):
+        res = P.plan_shipment(by_size(self.FULL), [P.StockRow(S_ROW, 108, 0)], lambda b: SLIM, None,
+                              best_month={f'{BASE}-S-FBA': 60})
+        self.assertEqual(([], 3), (res['cartons'], len(res['leftovers'])))
+
+
 class RuleTests(unittest.TestCase):
 
     def test_neck_sleeve_rules_by_fit(self):
