@@ -793,7 +793,7 @@ class Agent:
         subject, html = AP.email(result, _ny(now), meta_for, notes)
         # a swatch for every style in the sheet (the platform's own photo) and each size in letter
         # and dress-shirt sizing from its prepack rule (David, Dec 2 2026)
-        bases = list(dict.fromkeys(x['base'] for x in result['more'] + result['less'] + result['no_sales_yet']))
+        bases = list(dict.fromkeys(x['base'] for x in result['more']))        # the styles on the sheet
         try:
             photos = (self.d.get('photos_for') or (lambda _b: {}))(bases) or {}
         except Exception:

@@ -261,7 +261,9 @@ class SheetTests(unittest.TestCase):
         self.assertEqual('S 14-14.5', AP.size_label('S', 'AMZZLC901SLS', '14-14.5 (S)'))
         self.assertEqual('2XL', AP.size_label('2XL', 'AMZZSU901SLS'))
 
-    def test_the_summary_is_by_brand_with_a_swatch_and_the_sizes_under_each_style(self):
+    def test_one_tab_per_brand_with_a_swatch_and_the_sizes_under_each_style(self):
+        # David, Dec 3 2026: "i just need a sheet, one tab per brand, and seperate tabs for the nautica listing
+        # thats done by size... the agent should always follow that format"
         import openpyxl
         out = run(listings('AMZZSU901SLS', months=steady(30)) + listings('AMUSZZ902RFB', months=steady(30),
                                                                          parent='B0ZZPARENT2'))
@@ -269,12 +271,10 @@ class SheetTests(unittest.TestCase):
                 'AMUSZZ902RFB': {'brand': '', 'color': 'Navy Solid'}}
         data = AP.workbook(out, TODAY, lambda b: meta.get(b, {}), photos={'AMZZSU901SLS': tiny_jpeg()})
         wb = openpyxl.load_workbook(io.BytesIO(data))
-        self.assertEqual(['Production Summary', 'Less Production', 'Coming, not on Amazon'], wb.sheetnames)
-        ws = wb['Production Summary']
-        col = [ws.cell(r, 1).value for r in range(6, ws.max_row + 1)]
-        # brands A to Z (a missing name comes from the style's brand code), each with its styles
-        self.assertEqual(['NEEDS MORE PRODUCTION', 'U.S. POLO ASSN.', 'ZETA BRAND'], [v for v in col if v and v.isupper()])
-        rows = {ws.cell(r, 2).value: r for r in range(6, ws.max_row + 1) if ws.cell(r, 6).value == 'All sizes'}
+        # David's brand order first, the rest A to Z; no summary, less-production or coming-in tab
+        self.assertEqual(['U.S. Polo Assn.', 'Zeta Brand'], wb.sheetnames)
+        ws = wb['Zeta Brand']
+        rows = {ws.cell(r, 2).value: r for r in range(5, ws.max_row + 1) if ws.cell(r, 6).value == 'All sizes'}
         top = rows['AMZZSU901SLS']
         self.assertEqual(('White Solid', 'B0ZZPARENT1', 1404, 39),
                          tuple(ws.cell(top, c).value for c in (3, 4, 8, 9)))
@@ -282,9 +282,26 @@ class SheetTests(unittest.TestCase):
                          [tuple(ws.cell(top + i, c).value for c in (6, 7, 8)) for i in (1, 2)])
         self.assertEqual(1, len(ws._images))                       # the one style with a photo
         self.assertEqual(top - 1, ws._images[0].anchor._from.row)  # beside its own style
-        self.assertEqual('no photo', ws.cell(rows['AMUSZZ902RFB'], 1).value)
         self.assertIn(f'A{top}:A{top + len(SIZES)}', [str(m) for m in ws.merged_cells.ranges])
+        self.assertEqual(('Zeta Brand total', 1404, 39),
+                         tuple(ws.cell(top + len(SIZES) + 1, c).value for c in (2, 8, 9)))
+        self.assertEqual('no photo', wb['U.S. Polo Assn.'].cell(5, 1).value)
 
+    def test_a_listing_made_by_size_gets_its_own_tab_after_its_brand(self):
+        items = [{'base': 'AMNAZZ901SLS', 'bysize': True, 'parents': ['B0ZZBYSIZE'], 'your_call': False},
+                 {'base': 'AMNAZZ902SLS', 'bysize': False, 'parents': ['B0ZZOTHER'], 'your_call': False},
+                 {'base': 'AMDKZZ903SLS', 'bysize': False, 'parents': ['B0ZZDK'], 'your_call': True}]
+        self.assertEqual([('Nautica', ['AMNAZZ902SLS']), ('Nautica by size B0ZZBYSIZE', ['AMNAZZ901SLS']),
+                          ('DKNY', ['AMDKZZ903SLS'])],
+                         [(t, [x['base'] for x in xs]) for t, xs in AP.sheet_tabs(items)])
+
+    def test_the_email_is_a_short_summary_by_tab_with_nothing_on_less_production(self):
+        out = run(listings('AMZZSU901SLS', months=steady(30)))
+        subject, html = AP.email(out, TODAY, lambda b: {'brand': 'Zeta Brand'})
+        self.assertTrue(subject.startswith('Amazon production check: 1 style needs production'))
+        self.assertIn('Zeta Brand', html)
+        self.assertNotIn('Less production', html)
+        self.assertNotIn('could use less', html)
 
 if __name__ == '__main__':
     unittest.main()

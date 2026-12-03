@@ -932,7 +932,7 @@ class ProductionCheckTests(unittest.TestCase):
         self.assertEqual('sent', out['status'])
         (mail,) = self.h.sent
         self.assertEqual((DAVID, [ASSISTANT]), (mail['to'], mail['cc']))
-        self.assertTrue(mail['subject'].startswith('Amazon production check: 2 styles need more, 0 could use less'))
+        self.assertEqual('Amazon production check: 2 styles need production (11/23)', mail['subject'])
         self.assertEqual(['Amazon Production Check 11.23.xlsx'], mail['files'])
         self.assertIn('Nothing has been ordered.', mail['html'])
         # 240 a month for 901SLS: 8 months (x 243/240) = 1,944 against 30 at Amazon + 360 at Transcal;
@@ -944,7 +944,10 @@ class ProductionCheckTests(unittest.TestCase):
         self.h.incoming = {'AMZZSU901SLS': 1584}            # placed: Versa Docs now has it coming
         out = self.h.agent.production_report(NOW + timedelta(days=7))
         self.assertEqual([['AMZZSU902SLS', 1116, 31]], out['more'])
-        self.assertIn('also on the Nov 23 list, not in Versa Docs yet', self.h.sent[-1]['html'])
+        import openpyxl
+        wb = openpyxl.load_workbook(io.BytesIO(base64.b64decode(self.h.sent[-1]['attachments'][0]['content'])))
+        cells = ' '.join(str(c.value) for ws in wb.worksheets for row in ws.iter_rows() for c in row if c.value)
+        self.assertIn('also on the Nov 23 list, not in Versa Docs yet', cells)
 
     def test_a_dry_run_sends_nothing_and_sales_months_are_kept(self):
         out = self.h.agent.production_report(NOW, dry_run=True)

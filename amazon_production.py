@@ -506,6 +506,38 @@ def by_brand(items, meta_for=None):
                   key=lambda g: g[0].upper())
 
 
+_TAB_ORDER = ['NAUTICA', 'DKNY', 'EDDIE BAUER', 'VINCE CAMUTO', 'BEN SHERMAN', 'GEOFFREY BEENE', 'U.S. POLO ASSN.',
+              'CHAPS', 'REEBOK']
+
+
+def sheet_tabs(items, meta_for=None):
+    """[(tab title, [items])] for the production sheet: one tab per brand, Nautica first in David's brand
+    order (the rest A to Z), and the styles of a listing made by size (item 'bysize') on their own tab
+    right after their brand, named by the listing's parent ASIN."""
+    out, used = [], set()
+
+    def title(text):
+        t = re.sub(r'[\[\]:*?/\\]', ' ', str(text)).strip()[:31] or 'Brand'
+        base, n = t, 2
+        while t.lower() in used:
+            t = base[:31 - len(f' {n}')] + f' {n}'
+            n += 1
+        used.add(t.lower())
+        return t
+    groups = by_brand(items, meta_for)
+    rank = {b: i for i, b in enumerate(_TAB_ORDER)}
+    groups.sort(key=lambda g: (rank.get(g[0].upper(), len(rank)), g[0].upper()))
+    for brand, xs in groups:
+        plain = [x for x in xs if not x.get('bysize')]
+        sized = [x for x in xs if x.get('bysize')]
+        if plain:
+            out.append((title(brand), plain))
+        if sized:
+            parents = sorted({p for x in sized for p in x.get('parents') or []})
+            out.append((title(f"{brand} by size {' '.join(parents[:2])}".strip()), sized))
+    return out
+
+
 def size_label(size, base, rule_label=None):
     """The Amazon letter size with its dress-shirt neck and sleeve: 'S 14-14.5 32/33' (David, Dec 2
     2026). From the style's prepack rule when it names them ('14-14.5 / 32-33', '14-14.5 (S)'), else
@@ -540,80 +572,47 @@ def _keep_text(x):
 
 # ── the email David and Mark get ─────────────────────────────────────────────
 def email(result, when, meta_for=None, notes=None):
-    """(subject, html) for the weekly check. For David and Mark only: nothing is ordered."""
+    """(subject, html) for the weekly check: a short summary, one line per tab of the attached sheet (David,
+    Dec 3 2026: "i just need a sheet, one tab per brand, and seperate tabs for the nautica listing thats done
+    by size"). For David with the watchers copied: nothing is ordered."""
     import html as _html
     e = _html.escape
-    meta_for = meta_for or (lambda base: {})
-    t = result['totals']
-    subject = (f"Amazon production check: {t['more_styles']} style{'' if t['more_styles'] == 1 else 's'} need more, "
-               f"{t['less_styles']} could use less ({when.month}/{when.day})")
+    tabs = sheet_tabs(result['more'], meta_for)
+    main = [x for x in result['more'] if not x['your_call']]
+    call = [x for x in result['more'] if x['your_call']]
+    n = len(main)
+    subject = (f"Amazon production check: {n} style{'' if n == 1 else 's'} need{'s' if n == 1 else ''} production "
+               f"({when.month}/{when.day})")
     cell = 'padding:5px 9px;border-bottom:1px solid #e5e7eb;vertical-align:top'
     num = cell + ';text-align:right;white-space:nowrap'
     head = 'padding:6px 9px;background:#ADD8E6;text-align:left;white-space:nowrap'
-    band = 'padding:6px 9px;background:#1F3864;color:#ffffff;font-weight:bold'
-
-    def table(cols, groups):
-        """A brand band, then that brand's rows."""
-        h = ''.join(f'<th style="{head}">{e(c)}</th>' for c in cols)
-        b = ''
-        for brand, rows in groups:
-            b += f'<tr><td colspan="{len(cols)}" style="{band}">{e(brand)}</td></tr>'
-            b += ''.join('<tr>' + ''.join(f'<td style="{num if isinstance(v, (int, float)) else cell}">'
-                                          f'{e(f"{v:,}" if isinstance(v, int) else str(v))}</td>' for v in r) + '</tr>'
-                         for r in rows)
-        return f'<table style="border-collapse:collapse"><tr>{h}</tr>{b}</table>'
-
-    def color(base):
-        return str((meta_for(base) or {}).get('color') or '')
-
-    def grouped(items, row):
-        return [(brand, [row(x) for x in xs]) for brand, xs in by_brand(items, meta_for)]
-
-    def more_row(x):
-        note = []
-        if x.get('repeat_since'):
-            note.append(f"also on the {x['repeat_since']} list, not in Versa Docs yet")
-        if x.get('q4_drives'):
-            note.append(f"sold out at Amazon, planned on last Q4 ({x['q4']:,} sold)")
-        note += x['notes']
-        months = f"{x['months_now']} to {x['months_after']}" if x['months_now'] is not None else 'no sales yet'
-        return [x['base'], color(x['base']), x['packed_as'], x['units'], x['cartons'], x['sold30'], x['avg3'],
-                x['at_amazon'], x['warehouse'], x['coming'], months, ', '.join(x['factories']) or 'none open',
-                '; '.join(note)]
-    main = [x for x in result['more'] if not x['your_call']]
-    call = [x for x in result['more'] if x['your_call']]
+    headr = head + ';text-align:right'
     p = 'margin:0 0 10px'
-    body = [f'<p style="{p}">Your weekly Amazon production check. <b>Nothing has been ordered.</b> '
-            'Production already in Versa Docs counts as coming in, so a style you placed is not asked for again.</p>',
-            f'<p style="{p}"><b>More production:</b> {t["more_styles"]} styles, {t["more_units"]:,} units '
-            f'({t["more_cartons"]} cartons). <b>Your call:</b> {t["your_call_styles"]} slow sellers where 20 cartons '
-            f'would be over a year of sales ({t["your_call_units"]:,} units). <b>Less production:</b> '
-            f'{t["less_styles"]} styles, {t["less_units"]:,} units could come off. {t["covered"]} more styles need nothing '
-            'this week.</p>',
-            f'<p style="{p}">{e(RULES_TEXT)}</p>']
-    body += [f'<p style="{p}">{e(n)}</p>' for n in (notes or []) if n]
-    cols = ['Style', 'Color', 'Packed as', 'Produce', 'Cartons', 'Sold 30 days', 'Avg month (last 3)',
-            'At Amazon', 'Warehouse', 'Coming in', 'Months of stock', 'Factory', 'Note']
-    if main:
-        body.append('<p style="margin:16px 0 6px;font-size:15px"><b>Needs more production</b> (each production cycle '
-                    '6 to 8 months of sales, whole 36-piece cartons, at least 20 cartons a style)</p>')
-        body.append(table(cols, grouped(main, more_row)))
-    if call:
-        body.append('<p style="margin:16px 0 6px;font-size:15px"><b>Your call: slow sellers</b> (they need some, '
-                    'but 20 cartons would be over a year of sales)</p>')
-        body.append(table(cols, grouped(call, more_row)))
-    if result['less']:
-        body.append('<p style="margin:16px 0 6px;font-size:15px"><b>Could use less production</b> (over 12 months '
-                    'on hand and coming; only production not shipped yet can come off, and a cycle keeps 6 months)</p>')
-        body.append(table(['Style', 'Color', 'Sold 30 days', 'On hand and coming', 'Not shipped yet',
-                           'Could come off', 'Why', 'Lots not shipped'],
-                          grouped(result['less'], lambda x: [x['base'], color(x['base']), x['sold30'], x['supply'],
-                                                             x['open_units'], x['cut'], _keep_text(x)
-                                                             + ('; ' + '; '.join(x['notes']) if x['notes'] else ''),
-                                                             _lot_text(x['unshipped'])])))
-    body.append(f'<p style="margin:16px 0 0">Attached: the production summary by brand, with a swatch for every '
-                'style and its sizes under it. This goes only to you and the people copied on it.</p>')
-    return subject, ('<div style="font-family:Calibri,Arial,sans-serif;font-size:14px;color:#111827;max-width:1100px">'
+    rows = ''
+    for title, xs in tabs:
+        m = [x for x in xs if not x['your_call']]
+        c = [x for x in xs if x['your_call']]
+        rows += (f'<tr><td style="{cell}">{e(title)}</td><td style="{num}">{len(m)}</td>'
+                 f'<td style="{num}">{sum(x["units"] for x in m):,}</td><td style="{num}">{sum(x["cartons"] for x in m)}</td>'
+                 f'<td style="{num}">{(str(len(c)) + " (" + format(sum(x["units"] for x in c), ",") + " u)") if c else ""}</td></tr>')
+    rows += (f'<tr><td style="{cell}"><b>Total</b></td><td style="{num}"><b>{len(main)}</b></td>'
+             f'<td style="{num}"><b>{sum(x["units"] for x in main):,}</b></td>'
+             f'<td style="{num}"><b>{sum(x["cartons"] for x in main)}</b></td>'
+             f'<td style="{num}"><b>{(str(len(call)) + " (" + format(sum(x["units"] for x in call), ",") + " u)") if call else ""}</b></td></tr>')
+    table = (f'<table style="border-collapse:collapse"><tr><th style="{head}">Tab</th><th style="{headr}">Styles</th>'
+             f'<th style="{headr}">Units</th><th style="{headr}">Cartons</th><th style="{headr}">Your call</th></tr>'
+             f'{rows}</table>')
+    body = [f'<p style="{p}">Your weekly Amazon production check. <b>Nothing has been ordered.</b> Orders and '
+            'allocations for other customers count as gone, and production already in Versa Docs counts as coming '
+            'in, so a style you placed is not asked for again.</p>']
+    body.append(table if tabs else f'<p style="{p}">No style needs production this week.</p>')
+    body.append(f'<p style="margin:10px 0">{e(RULES_TEXT)}</p>')
+    body += [f'<p style="{p}">{e(x)}</p>' for x in (notes or []) if x]
+    body.append('<p style="margin:16px 0 0">Attached: the production sheet, one tab per brand and the Nautica listing '
+                'made by size on its own tab, with a swatch for every style and its sizes under it. Your call styles '
+                'are slow sellers where 20 cartons would be over a year of sales, at the bottom of each tab. This goes '
+                'only to you and the people copied on it.</p>')
+    return subject, ('<div style="font-family:Calibri,Arial,sans-serif;font-size:14px;color:#111827;max-width:900px">'
                      + ''.join(body) + '</div>')
 
 
@@ -633,12 +632,14 @@ _SWATCH_COL_PX = 110    # column A (width 15) in pixels
 
 
 def workbook(result, when, meta_for=None, photos=None, labels_for=None):
-    """xlsx bytes. Production Summary first, by brand (David, Dec 2 2026: "the production summary needs
-    to be broken down by brand (not parent ASIN, but this should still be listed in a column
-    somewhere) ... i need to see swatches for each SKU, and in another column the breakdown BY SIZE
-    (should all line up with the parent SKU ... S 14-14.5 32/33 and so on"): every style row has its
-    swatch beside it and its sizes on the rows under it. Then Less Production and Coming, not on Amazon.
-    photos: {base: image bytes}; labels_for: base -> {letter size: the prepack rule's size label}."""
+    """xlsx bytes in David's format, always (Dec 3 2026: "i just need a sheet, one tab per brand, and seperate
+    tabs for the nautica listing thats done by size... the agent should always follow that format please"):
+    one tab per brand with the styles to produce, and a listing made by size (settings bysize_parents, the
+    main Nautica listing) on its own tab after its brand. Nothing else: no summary, no less-production and
+    no coming-in tabs. Every style row has its swatch beside it and its sizes on the rows under it ("S 14-14.5
+    32/33"); the parent ASIN is a column. A slow seller whose 20-carton minimum is over a year of sales sits
+    at the bottom of its tab as your call, out of the tab's total. photos: {base: image bytes}; labels_for:
+    base -> {letter size: the prepack rule's size label}."""
     import openpyxl
     from openpyxl.drawing.image import Image as XLImage
     from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, OneCellAnchor
@@ -733,110 +734,72 @@ def workbook(result, when, meta_for=None, photos=None, labels_for=None):
         return '; '.join(out)
 
     wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = 'Production Summary'
-    t = result['totals']
-    ws['A1'] = f'Amazon production check {when:%m.%d.%y}'
-    ws['A1'].font = Font(bold=True, size=14)
-    ws['A2'] = (f"More production: {t['more_styles']} styles, {t['more_units']:,} units ({t['more_cartons']} cartons). "
-                f"Your call: {t['your_call_styles']} slow sellers, {t['your_call_units']:,} units. "
-                f"Less production: {t['less_styles']} styles, {t['less_units']:,} units could come off.")
-    ws['A3'] = RULES_TEXT
+    wb.remove(wb.active)
     cols = ['Swatch', 'Style', 'Color', 'Parent ASIN', 'Packed as', 'Size', 'Amazon SKU', 'Produce', 'Cartons',
             'Sold 30 days', 'Avg month (last 3)', 'At Amazon', 'Warehouse (free)', 'Coming in',
             'Months of stock now', 'Months after', 'Factory', 'Notes']
     nc = len(cols)
-    header(ws, 5, cols, [15, 15, 24, 13, 22, 18, 24, 9, 8, 8, 9, 9, 11, 9, 9, 8, 13, 44])
-    for row, height in ((2, 18), (3, 32)):
-        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=nc)
-        ws.cell(row=row, column=1).alignment = Alignment(wrap_text=True, vertical='top')
-        ws.row_dimensions[row].height = height
-    r = 6
+    widths = [15, 15, 24, 13, 22, 18, 24, 9, 8, 8, 9, 9, 11, 9, 9, 8, 13, 44]
 
-    def style_block(x):
-        nonlocal r
-        m = meta_for(x['base']) or {}
-        labels = dict((labels_for(x['base']) if labels_for else None) or {})
-        top = r
-        put(ws, r, [None, x['base'], m.get('color') or '', ', '.join(x['parents']), x['packed_as'], 'All sizes', '',
-                    x['units'], x['cartons'], x['sold30'], x['avg3'], x['at_amazon'], x['warehouse'], x['coming'],
-                    x['months_now'], x['months_after'], ', '.join(x['factories']) or 'none open', notes_of(x)],
-            fill=style_fill, font=bold)
-        r += 1
-        for rr in x['rows']:
-            note = ''
-            if rr['listed'] and rr['sellable'] < DEFAULTS['nearly_out'] and rr['base_rate'] - rr['avg3'] >= 5:
-                note = f"nearly out at Amazon, best month {round(rr['base_rate']):,}"
-            fba = [k for k in rr['skus'] if k.upper().endswith('-FBA')]
-            put(ws, r, [None, '', '', '', '', size_label(rr['size'], x['base'], labels.get(rr['size'])),
-                        (fba or rr['skus'] or ['not listed on Amazon'])[0], rr.get('produce', 0), None,
-                        rr['sold30'], int(round(rr['avg3'])), rr['at_amazon'], rr['warehouse'], rr['coming'],
-                        None, None, None, note])
-            r += 1
-        swatch(ws, top, x['base'], r - top)
+    def fill_tab(title, items):
+        ws = wb.create_sheet(title=title)
+        main = [x for x in items if not x['your_call']]
+        call = [x for x in items if x['your_call']]
+        ws['A1'] = f'{title}: Amazon production {when:%m.%d.%y}'
+        ws['A1'].font = Font(bold=True, size=14)
+        line = (f"{len(main)} style{'' if len(main) == 1 else 's'} to produce: {sum(x['units'] for x in main):,} units "
+                f"({sum(x['cartons'] for x in main)} cartons).")
+        if call:
+            line += (f" Your call: {len(call)} slow seller{'' if len(call) == 1 else 's'}, "
+                     f"{sum(x['units'] for x in call):,} units, at the bottom (not in the total).")
+        ws['A2'] = line
+        ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=nc)
+        header(ws, 4, cols, widths)
+        r = 5
 
-    def section(title, items, total_label):
-        nonlocal r
-        band(ws, r, title, nc, section_fill, white)
-        r += 1
-        if not items:
-            put(ws, r, [None, 'Nothing this week'])
-            r += 2
-            return
-        for brand, xs in by_brand(items, meta_for):
-            band(ws, r, brand.upper(), nc, brand_fill, bold)
+        def style_block(x):
+            nonlocal r
+            m = meta_for(x['base']) or {}
+            labels = dict((labels_for(x['base']) if labels_for else None) or {})
+            top = r
+            put(ws, r, [None, x['base'], m.get('color') or '', ', '.join(x['parents']), x['packed_as'], 'All sizes', '',
+                        x['units'], x['cartons'], x['sold30'], x['avg3'], x['at_amazon'], x['warehouse'], x['coming'],
+                        x['months_now'], x['months_after'], ', '.join(x['factories']) or 'none open', notes_of(x)],
+                fill=style_fill, font=bold)
             r += 1
-            for x in xs:
+            for rr in x['rows']:
+                note = ''
+                if rr['listed'] and rr['sellable'] < DEFAULTS['nearly_out'] and rr['base_rate'] - rr['avg3'] >= 5:
+                    note = f"nearly out at Amazon, best month {round(rr['base_rate']):,}"
+                fba = [k for k in rr['skus'] if k.upper().endswith('-FBA')]
+                put(ws, r, [None, '', '', '', '', size_label(rr['size'], x['base'], labels.get(rr['size'])),
+                            (fba or rr['skus'] or ['not listed on Amazon'])[0], rr.get('produce', 0), None,
+                            rr['sold30'], int(round(rr['avg3'])), rr['at_amazon'], rr['warehouse'], rr['coming'],
+                            None, None, None, note])
+                r += 1
+            swatch(ws, top, x['base'], r - top)
+
+        for x in main:
+            style_block(x)
+        put(ws, r, [None, f'{title} total', f"{len(main)} style{'' if len(main) == 1 else 's'}", None, None, None, None,
+                    sum(x['units'] for x in main), sum(x['cartons'] for x in main)], fill=total_fill, font=bold)
+        r += 2
+        if call:
+            band(ws, r, 'YOUR CALL: SLOW SELLERS (not in the total above)', nc, section_fill, white)
+            r += 1
+            for x in call:
                 style_block(x)
-            put(ws, r, [None, f"{brand} total", f"{len(xs)} style{'' if len(xs) == 1 else 's'}", None, None, None, None,
-                        sum(x['units'] for x in xs), sum(x['cartons'] for x in xs)], fill=total_fill, font=bold)
-            r += 2
-        put(ws, r, [None, total_label, f"{len(items)} style{'' if len(items) == 1 else 's'}", None, None, None, None,
-                    sum(x['units'] for x in items), sum(x['cartons'] for x in items)], fill=total_fill, font=bold)
-        r += 3
+            put(ws, r, [None, 'Your call total', f"{len(call)} style{'' if len(call) == 1 else 's'}", None, None, None,
+                        None, sum(x['units'] for x in call), sum(x['cartons'] for x in call)], fill=total_fill, font=bold)
+        ws.freeze_panes = 'A5'
+        printable(ws, '4:4')
 
-    section('NEEDS MORE PRODUCTION', [x for x in result['more'] if not x['your_call']], 'Total needs more production')
-    section('YOUR CALL: SLOW SELLERS (not in the total above)', [x for x in result['more'] if x['your_call']],
-            'Total your call')
-    ws.freeze_panes = 'A6'
-    printable(ws, '5:5')
-
-    ls = wb.create_sheet(title='Less Production')
-    lcols = ['Swatch', 'Style', 'Color', 'Parent ASIN', 'Sold 30 days', 'Avg month (last 3)', 'Next 12 months of sales',
-             'On hand and coming', 'Production not shipped', 'Could come off (units)', 'Cartons', 'Why', 'Lots not shipped']
-    header(ls, 1, lcols, [15, 15, 24, 13, 9, 9, 12, 12, 12, 12, 9, 36, 60])
-    r2 = 2
-    for brand, xs in by_brand(result['less'], meta_for):
-        band(ls, r2, brand.upper(), len(lcols), brand_fill, bold)
-        r2 += 1
-        for x in xs:
-            m = meta_for(x['base']) or {}
-            put(ls, r2, [None, x['base'], m.get('color') or '', ', '.join(x['parents']), x['sold30'], x['avg3'],
-                         x['months_12'], x['supply'], x['open_units'], x['cut'], x['cut_cartons'],
-                         _keep_text(x) + ('; ' + '; '.join(x['notes']) if x['notes'] else ''),
-                         _lot_text(x['unshipped'])])
-            swatch(ls, r2, x['base'], 1)
-            r2 += 1
-        put(ls, r2, [None, f'{brand} total', None, None, None, None, None, None, None, sum(x['cut'] for x in xs),
-                     sum(x['cut_cartons'] for x in xs)], fill=total_fill, font=bold)
-        r2 += 2
-    ls.freeze_panes = 'A2'
-    printable(ls, '1:1')
-
-    ns = wb.create_sheet(title='Coming, not on Amazon')
-    header(ns, 1, ['Swatch', 'Style', 'Color', 'Why', 'Coming in', 'Lots'], [15, 15, 24, 40, 11, 80])
-    r3 = 2
-    for brand, xs in by_brand(result['no_sales_yet'], meta_for):
-        band(ns, r3, brand.upper(), 6, brand_fill, bold)
-        r3 += 1
-        for x in xs:
-            m = meta_for(x['base']) or {}
-            put(ns, r3, [None, x['base'], m.get('color') or '', x['why'], x['coming'], _lot_text(x.get('lots') or [])])
-            swatch(ns, r3, x['base'], 1)
-            r3 += 1
-        r3 += 1
-    ns.freeze_panes = 'A2'
-    printable(ns, '1:1')
+    tabs = sheet_tabs(result['more'], meta_for)
+    for title, items in tabs:
+        fill_tab(title, items)
+    if not tabs:
+        ws = wb.create_sheet(title='Nothing to produce')
+        ws['A1'] = f'Amazon production {when:%m.%d.%y}: no style needs production this week.'
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
