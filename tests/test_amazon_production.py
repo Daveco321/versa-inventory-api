@@ -83,10 +83,11 @@ class MoreTests(unittest.TestCase):
         self.assertTrue(x['starved'] and x['q4_drives'])
         self.assertEqual((300, 792, 792, 22), (x['q4'], x['floor'], x['units'], x['cartons']))
         self.assertEqual((7.9, False), (x['months_after'], x['your_call']))      # at last Q4's 100 a month
-        # sold out after a small Q4: the 720 minimum is about 17 months at that pace: his call
+        # sold out after a small Q4: the 540 minimum is about 13 months at that pace: in, with a note
         small = {'2025-10': 7, '2025-11': 7, '2025-12': 7}                  # 126 for the style
         (y,) = run(listings('AMZZSU903SLS', sold30=0, sellable=0, months=small))['more']
-        self.assertEqual((720, 17.1, True), (y['units'], y['months_after'], y['your_call']))
+        self.assertEqual((540, 12.9, False), (y['units'], y['months_after'], y['your_call']))
+        self.assertEqual('slow seller: the 540 minimum is 12.9 months of sales', y['notes'][0])
 
     def test_last_years_same_months_count_when_they_were_bigger(self):
         months = dict(steady(10), **{'2025-12': 100})                        # a size: 100 last December
@@ -115,12 +116,13 @@ class MoreTests(unittest.TestCase):
         out = run(listings('AMZZSU908SLS', sold30=0, sellable=0, months={}, parent='B0DV8CLJ9F'))
         self.assertEqual([], out['more'])               # the 180 floor is for sizes that sold, not dead listings
 
-    def test_a_slow_seller_is_your_call_and_out_of_the_totals(self):
+    def test_a_slow_seller_is_in_at_the_540_minimum_with_a_note(self):
+        # David, Dec 3 2026: "adjust the slow sellers to 540 total and include them. you can set the min to 540"
         out = run(listings('AMZZSU909SLS', sold30=1, sellable=0, months=steady(1)))
         (x,) = out['more']
-        self.assertTrue(x['your_call'])                 # 720 for 6 a month = 120 months
-        self.assertEqual((720, 120.0), (x['units'], x['months_after']))
-        self.assertEqual((0, 0, 1, 720), tuple(out['totals'][k] for k in ('more_styles', 'more_units',
+        self.assertEqual((540, 15, 90.0, False), (x['units'], x['cartons'], x['months_after'], x['your_call']))
+        self.assertEqual('slow seller: the 540 minimum is 90.0 months of sales', x['notes'][0])
+        self.assertEqual((1, 540, 0, 0), tuple(out['totals'][k] for k in ('more_styles', 'more_units',
                                                                           'your_call_styles', 'your_call_units')))
 
 
@@ -142,8 +144,8 @@ class CycleTests(unittest.TestCase):
                'factory': 'Test Factory'}
         x = run(listings('AMZZSU914SLS', months=steady(30)), stock('AMZZSU914SLS', incoming=720), [lot])['more'][0]
         # the cycle is 720 not shipped + the run: 6 months (1,094) would need only 374 more, so
-        # 8 months decides it (1,458 - 780 = 678): 19 cartons, the 720 minimum
-        self.assertEqual((720, 720), (x['open_units'], x['units']))
+        # 8 months decides it (1,458 - 780 = 678): 19 cartons, over the 540 minimum
+        self.assertEqual((720, 684), (x['open_units'], x['units']))
         self.assertEqual(['Test Factory'], x['factories'])
 
     def test_less_keeps_a_whole_cycle_of_production_not_shipped(self):
@@ -164,7 +166,7 @@ class CycleTests(unittest.TestCase):
                 'sellable': 0 if s == 'M' else 400, 'inbound': 0, 'sold30': 60 if s == 'M' else 30,
                 'months': steady(60 if s == 'M' else 30)} for s in SIZES]
         (x,) = run(lst)['more']                     # only M is out (the style has 11 months): M alone is made
-        self.assertEqual({'M': 720}, x['produce'])
+        self.assertEqual({'M': 540}, x['produce'])                                       # the 540 minimum
         placed = {'style': 'AMZZSU916SLS-M', 'units': x['produce']['M'], 'etd': date(2027, 3, 1), 'arrival': None,
                   'ref': 'ZZ26003', 'factory': 'Test Factory'}
         wh = [{'sku': 'AMZZSU916SLS-M', 'on': 0, 'incoming': x['produce']['M'], 'committed': 0, 'allocated': 0,
@@ -180,8 +182,8 @@ class LessAndSkippedTests(unittest.TestCase):
                'factory': 'Test Factory'}
         out = run(listings('AMZZSU905SLS', sold30=5, months=steady(5)), stock('AMZZSU905SLS', incoming=2000), [lot])
         (x,) = out['less']
-        # 2,060 on hand and coming against 360 a year: the lot keeps the 720 minimum, 1,260 could go
-        self.assertEqual((1260, 35, 360, False), (x['cut'], x['cut_cartons'], x['months_12'], x['all_of_it']))
+        # 2,060 on hand and coming against 360 a year: the lot keeps the 540 minimum, 1,440 could go
+        self.assertEqual((1440, 40, 360, False), (x['cut'], x['cut_cartons'], x['months_12'], x['all_of_it']))
         self.assertEqual(['Test Factory'], x['factories'])
         shipped = dict(lot, etd=date(2026, 11, 1))                                         # on the water: no cut
         self.assertEqual([], run(listings('AMZZSU905SLS', sold30=5, months=steady(5)),
@@ -221,15 +223,15 @@ class LessAndSkippedTests(unittest.TestCase):
         out = run(listings('AMZZSU907SLS', months=steady(30)), wh, ratio={})
         self.assertEqual(([], ['AMZZSU907SLS']), (out['more'], out['covered']))
 
-    def test_the_minimum_on_top_of_production_not_shipped_is_his_call_not_more_then_less(self):
-        # 102 a month, 240 at Amazon, an old 288 lot not shipped: the 720 minimum would make 12+ months,
-        # and next week's LESS would cut the old lot. It is his call, with the reason (Dec 2 2026 audit)
+    def test_the_minimum_on_top_of_production_not_shipped_stays_inside_a_year(self):
+        # 102 a month, 240 at Amazon, an old 288 lot not shipped: the old 720 minimum made 12+ months (and
+        # next week's LESS cut the old lot); the 540 minimum makes 10.5, so it is simply in (Dec 3 2026)
         lot = {'style': 'AMZZSU908SLS', 'units': 288, 'etd': date(2027, 3, 1), 'arrival': None, 'ref': 'ZZ26004',
                'factory': 'Test Factory'}
         x = run(listings('AMZZSU908SLS', sold30=17, sellable=40, months=steady(17)),
                 stock('AMZZSU908SLS', incoming=288), [lot])['more'][0]
-        self.assertEqual((720, True), (x['units'], x['your_call']))
-        self.assertTrue(any('adding to that production may suit better' in n for n in x['notes']))
+        self.assertEqual((540, False, 10.5), (x['units'], x['your_call'], x['months_after']))
+        self.assertFalse(any('may suit better' in n or 'slow seller' in n for n in x['notes']))
 
     def test_a_style_sold_out_at_amazon_is_never_less_on_its_held_down_sales(self):
         q4 = {'2025-10': 167, '2025-11': 167, '2025-12': 167}             # about 1,000 a month last Q4

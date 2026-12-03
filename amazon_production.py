@@ -21,19 +21,21 @@ inventory each production cycle to last 6-8 months ideally"):
       cycle (production not shipped yet plus the run) is at least 6 months of sales, and the run
       brings everything to 8 months (243 days)
     - LESS keeps a cycle whole: production not shipped is cut only down to the larger of 6 months of
-      sales, what 8 months needs and the 720 minimum (all of it when the stock without it covers 8)
+      sales, what 8 months needs and the 540 minimum (all of it when the stock without it covers 8)
 The rest are David's rules from his Sep 9, Oct 2 and Oct 14 2026 production plans:
     - exact AM warehouse SKUs only; -V partial cartons are ignored; a base row is a prepack pool split
       by the style's prepack spec, a sized row (neck/sleeve or letter, -FBA included) is that size
     - held units (committed + other customers' allocations) come off the warehouse first, then off
       production; Amazon's own APO is Amazon's supply, never a hold
     - a listed child at zero at Amazon that sold in the last year gets 180 or more
-    - a style out at Amazon that really sold last Q4 gets a floor of last Q4 x 8/3, from 720 to 1,512
-    - prepack styles: cartons = max(ceil(run / 36), 20) in the platform's prepack spec; the main
+    - a style out at Amazon that really sold last Q4 gets a floor of last Q4 x 8/3, from 540 to 1,512
+    - prepack styles: cartons = max(ceil(run / 36), 15) in the platform's prepack spec; the main
       Nautica listing (parent B0DV8CLJ9F) is made BY SIZE: each size under 6 months gets its own
       cycle in whole cartons, then one carton at a time to the size with the least cover against its
-      sales mix, up to the style's run and never under 720
-    - a style whose 20 cartons would be over a year of sales is "your call" (out of the totals)
+      sales mix, up to the style's run and never under 540
+    - every style that needs production gets at least 540 (15 cartons), slow sellers included, in the
+      totals (David, Dec 3 2026: "adjust the slow sellers to 540 total and include them. you can set
+      the min to 540"); a slow seller's note says how many months the 540 covers
     - never Ben Sherman, Geoffrey Beene, Reebok or Chaps, nor the styles David keeps out (listed in the
       agent's encrypted settings, never in this public file); pants are not planned
 The sheet is by brand with a swatch per style and its sizes under it ("S 14-14.5 32/33").
@@ -53,7 +55,7 @@ DEFAULTS = {
     'cycle_months': 6,             # each production cycle lasts at least this many months of sales
     'rate_months': 3,              # the monthly rate is the average of the last 3 full months
     'zero_floor': 180,             # a listed child at zero at Amazon gets at least this much
-    'min_style': 720,              # whole-style minimum: 20 cartons
+    'min_style': 540,              # whole-style minimum: 15 cartons (David, Dec 3 2026, was 720 / 20)
     'max_floor': 1512,             # the sold-out floor's top
     'nearly_out': 12,              # under this at Amazon, a child's best month counts
     'less_months': 12,             # more than this many months on hand and coming = LESS
@@ -338,7 +340,7 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
                                  'coming': sum(r['coming'] for r in rows), 'lots': style_lots})
             continue
         # the monthly rate the evidence shows (the last 3 months, last year's same months, or for a
-        # style sold out at Amazon last Q4's pace), for the months of stock; the 720 floor is a
+        # style sold out at Amazon last Q4's pace), for the months of stock; the 540 floor is a
         # minimum, not a rate
         ev = style_target / (8 * scale)
         rate = max(ev, (q4_units / 3.0) if starved else 0)
@@ -404,24 +406,25 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
                     f'{k} {v:,}' for k, v in sorted(produce.items(), key=lambda kv: K.size_rank(kv[0]))))
             after = round((supply + units) / rate, 1) if rate else None
             run_months = round(units / rate, 1) if rate else None
-            # the 20-carton minimum can be years of sales for a slow seller: David's call, as in his
-            # Oct 2 sheet ("slow sellers, your call"), kept out of the totals. Only when the minimum
-            # made the run bigger than the need: a by-size style short in one size is not slow.
+            # the 540 minimum can be over a year of sales for a slow seller. David, Dec 3 2026: "adjust the
+            # slow sellers to 540 total and include them": in the totals, with a note saying so. Only when
+            # the minimum made the run bigger than the need: a by-size style short in one size is not slow.
             need_raw = max(0, round(max(style_target, raw_floor) - supply))
             needed = max(ceil36(max(need_raw, cycle)) if style_run else 0, sum(size_runs.values()))
             style.update(produce=produce, units=units, cartons=units // CARTON, gap=gap, run=run,
-                         months_after=after, run_months=run_months,
-                         your_call=bool(units > needed and (run_months is None or run_months > s['less_months']
-                                                            or (open_units and after is not None
-                                                                and after > s['less_months']))))
-            if units > needed and open_units and after is not None and after > s['less_months']:
-                style['notes'].append(f"with the {open_units:,} not shipped yet, the 20-carton minimum makes "
+                         months_after=after, run_months=run_months, your_call=False)
+            slow = units > needed and (run_months is None or run_months > s['less_months'])
+            if slow:
+                style['notes'].insert(0, f"slow seller: the {s['min_style']:,} minimum is "
+                                      + (f"{run_months} months of sales" if run_months else 'more than a year of sales'))
+            elif units > needed and open_units and after is not None and after > s['less_months']:
+                style['notes'].append(f"with the {open_units:,} not shipped yet, the {s['min_style']:,} minimum makes "
                                       f"{after} months: adding to that production may suit better")
             more.append(style)
             continue
         # LESS: over 12 months on hand and coming, with production still to ship. A cycle stays whole:
         # what is not shipped is cut only down to the larger of 6 months of sales, what 8 months
-        # needs and the 720 minimum; all of it could go when the stock without it covers 8 months.
+        # needs and the 540 minimum; all of it could go when the stock without it covers 8 months.
         ly12 = [sum(mine[r['size']]['months'].get(add_months(m, -12), 0) for r in listed) for m in ahead12]
         pace = max(base_rate, (q4_units / 3.0) if starved else 0.0)
         demand12 = sum(max(pace, x) if s['seasonal'] else pace for x in ly12)
@@ -435,7 +438,7 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
                                                                      r['cycle_full']))
                            for r in rows if open_by_size.get(r['size']) and r['supply'] - open_by_size[r['size']] < r['target'])
                 cut = max(0, open_units - max(keep, s['min_style'])) // CARTON * CARTON if keep else open_units
-                keep_why = 'what its sizes need' if keep >= s['min_style'] else 'the 720 minimum'
+                keep_why = 'what its sizes need' if keep >= s['min_style'] else f"the {s['min_style']:,} minimum"
             elif rest >= style['target']:
                 cut = open_units
             else:
@@ -443,7 +446,7 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
                 keep = max(s['min_style'], need8, round(cycle_m * rate * scale))
                 cut = max(0, open_units - keep) // CARTON * CARTON
                 keep_why = ('6 months of sales' if keep == round(cycle_m * rate * scale) else
-                            'what 8 months needs' if keep == need8 else 'the 720 minimum')
+                            'what 8 months needs' if keep == need8 else f"the {s['min_style']:,} minimum")
             if cut >= CARTON:
                 if K.fit_code(base) == 'SS':
                     style['notes'].append('short sleeve: sells mostly in spring and summer')
@@ -567,7 +570,7 @@ def size_label(size, base, rule_label=None):
 def _keep_text(x):
     if x.get('all_of_it'):
         return 'all of it: the stock without it covers 8 months'
-    return f"keeps {x.get('keeps', 0):,} ({x.get('keep_why') or 'the 720 minimum'})"
+    return f"keeps {x.get('keeps', 0):,} ({x.get('keep_why') or 'the minimum'})"
 
 
 # ── the email David and Mark get ─────────────────────────────────────────────
@@ -579,7 +582,6 @@ def email(result, when, meta_for=None, notes=None):
     e = _html.escape
     tabs = sheet_tabs(result['more'], meta_for)
     main = [x for x in result['more'] if not x['your_call']]
-    call = [x for x in result['more'] if x['your_call']]
     n = len(main)
     subject = (f"Amazon production check: {n} style{'' if n == 1 else 's'} need{'s' if n == 1 else ''} production "
                f"({when.month}/{when.day})")
@@ -591,17 +593,13 @@ def email(result, when, meta_for=None, notes=None):
     rows = ''
     for title, xs in tabs:
         m = [x for x in xs if not x['your_call']]
-        c = [x for x in xs if x['your_call']]
         rows += (f'<tr><td style="{cell}">{e(title)}</td><td style="{num}">{len(m)}</td>'
-                 f'<td style="{num}">{sum(x["units"] for x in m):,}</td><td style="{num}">{sum(x["cartons"] for x in m)}</td>'
-                 f'<td style="{num}">{(str(len(c)) + " (" + format(sum(x["units"] for x in c), ",") + " u)") if c else ""}</td></tr>')
+                 f'<td style="{num}">{sum(x["units"] for x in m):,}</td><td style="{num}">{sum(x["cartons"] for x in m)}</td></tr>')
     rows += (f'<tr><td style="{cell}"><b>Total</b></td><td style="{num}"><b>{len(main)}</b></td>'
              f'<td style="{num}"><b>{sum(x["units"] for x in main):,}</b></td>'
-             f'<td style="{num}"><b>{sum(x["cartons"] for x in main)}</b></td>'
-             f'<td style="{num}"><b>{(str(len(call)) + " (" + format(sum(x["units"] for x in call), ",") + " u)") if call else ""}</b></td></tr>')
+             f'<td style="{num}"><b>{sum(x["cartons"] for x in main)}</b></td></tr>')
     table = (f'<table style="border-collapse:collapse"><tr><th style="{head}">Tab</th><th style="{headr}">Styles</th>'
-             f'<th style="{headr}">Units</th><th style="{headr}">Cartons</th><th style="{headr}">Your call</th></tr>'
-             f'{rows}</table>')
+             f'<th style="{headr}">Units</th><th style="{headr}">Cartons</th></tr>{rows}</table>')
     body = [f'<p style="{p}">Your weekly Amazon production check. <b>Nothing has been ordered.</b> Orders and '
             'allocations for other customers count as gone, and production already in Versa Docs counts as coming '
             'in, so a style you placed is not asked for again.</p>']
@@ -609,9 +607,9 @@ def email(result, when, meta_for=None, notes=None):
     body.append(f'<p style="margin:10px 0">{e(RULES_TEXT)}</p>')
     body += [f'<p style="{p}">{e(x)}</p>' for x in (notes or []) if x]
     body.append('<p style="margin:16px 0 0">Attached: the production sheet, one tab per brand and the Nautica listing '
-                'made by size on its own tab, with a swatch for every style and its sizes under it. Your call styles '
-                'are slow sellers where 20 cartons would be over a year of sales, at the bottom of each tab. This goes '
-                'only to you and the people copied on it.</p>')
+                'made by size on its own tab, with a swatch for every style and its sizes under it. Every style gets '
+                'at least 540 (15 cartons); a slow seller is in at that minimum and its note says how many months it '
+                'covers. This goes only to you and the people copied on it.</p>')
     return subject, ('<div style="font-family:Calibri,Arial,sans-serif;font-size:14px;color:#111827;max-width:900px">'
                      + ''.join(body) + '</div>')
 
@@ -637,9 +635,9 @@ def workbook(result, when, meta_for=None, photos=None, labels_for=None):
     one tab per brand with the styles to produce, and a listing made by size (settings bysize_parents, the
     main Nautica listing) on its own tab after its brand. Nothing else: no summary, no less-production and
     no coming-in tabs. Every style row has its swatch beside it and its sizes on the rows under it ("S 14-14.5
-    32/33"); the parent ASIN is a column. A slow seller whose 20-carton minimum is over a year of sales sits
-    at the bottom of its tab as your call, out of the tab's total. photos: {base: image bytes}; labels_for:
-    base -> {letter size: the prepack rule's size label}."""
+    32/33"); the parent ASIN is a column. Slow sellers are in at the 540 minimum, their note saying how many
+    months it covers. photos: {base: image bytes}; labels_for: base -> {letter size: the prepack rule's size
+    label}."""
     import openpyxl
     from openpyxl.drawing.image import Image as XLImage
     from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, OneCellAnchor
@@ -729,8 +727,6 @@ def workbook(result, when, meta_for=None, photos=None, labels_for=None):
             out.insert(0, f"sold out at Amazon: planned on last Q4 ({x['q4']:,} sold)")
         if x.get('repeat_since'):
             out.insert(0, f"also on the {x['repeat_since']} list, not in Versa Docs yet")
-        if x.get('your_call'):
-            out.insert(0, f"YOUR CALL: 20 cartons is {x['run_months']} months of sales")
         return '; '.join(out)
 
     wb = openpyxl.Workbook()
