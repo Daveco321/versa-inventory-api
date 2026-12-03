@@ -86,6 +86,7 @@ DEFAULT_SETTINGS = {
     'production_day': 0,         # Monday (New York)
     'production_hour': 8,        # from 8am New York
     'production_rules': {},      # overrides for amazon_production.DEFAULTS
+    'production_adds': [],       # production David asks for by hand (amazon_production.manual_adds), Dec 3 2026
     'profit_daily': False,       # the daily profit email (Dec 3 2026): on once David has seen a preview
     'profit_to': [],             # who gets it; nobody is copied (the watchers do not see profit)
     'profit_hour': 11,           # from 11am New York, every day, for yesterday only (Pacific, like Seller Central)
@@ -773,6 +774,14 @@ class Agent:
         owed = {K.norm_sku(r.sku): int(r.transcal or 0) - left.get(K.norm_sku(r.sku), 0) for r in tr}
         wh_rows = [dict(x, on=max(0, int(x.get('on') or 0) - owed.get(K.norm_sku(x['sku']), 0))) for x in wh_rows]
         result = AP.plan(listings, wh_rows, lots, ratio_of, _ny(now).date(), s.get('production_rules') or None)
+        # what David asked for by hand (a new listing, a reorder in its original size run), on the sheet
+        # with the rest until Versa Docs has it (Dec 3 2026: the USPA dress pants)
+        adds = AP.manual_adds(s.get('production_adds') or [], wh_rows, lots)
+        if adds:
+            result['more'] += adds
+            main = [x for x in result['more'] if not x['your_call']]
+            result['totals'].update(more_styles=len(main), more_units=sum(x['units'] for x in main),
+                                    more_cartons=sum(x['cartons'] for x in main))
         prev = (self._state().get('production') or {}).get('more') or {}
         for x in result['more']:
             if x['base'] in prev and prev[x['base']].get('first'):

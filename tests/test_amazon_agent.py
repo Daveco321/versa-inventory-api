@@ -949,6 +949,13 @@ class ProductionCheckTests(unittest.TestCase):
         cells = ' '.join(str(c.value) for ws in wb.worksheets for row in ws.iter_rows() for c in row if c.value)
         self.assertIn('also on the Nov 23 list, not in Versa Docs yet', cells)
 
+    def test_production_david_adds_by_hand_is_on_the_sheet_in_its_size_run(self):
+        self.h.agent.update_settings({'production_adds': [{'style': 'AMZZPPP06SRS', 'cartons': 3,
+                                                           'run': {'30/30': 12, '32/32': 12, '34/32': 12}}]})
+        out = self.h.agent.production_report(NOW, dry_run=True)
+        self.assertIn(['AMZZPPP06SRS', 108, 3], out['more'])
+        self.assertEqual((3, 3), (len(out['more']), out['totals']['more_styles']))      # 2 planned + the add
+
     def test_a_dry_run_sends_nothing_and_sales_months_are_kept(self):
         out = self.h.agent.production_report(NOW, dry_run=True)
         self.assertEqual(('dry_run', []), (out['status'], self.h.sent))

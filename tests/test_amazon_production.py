@@ -287,7 +287,36 @@ class SheetTests(unittest.TestCase):
         self.assertIn(f'A{top}:A{top + len(SIZES)}', [str(m) for m in ws.merged_cells.ranges])
         self.assertEqual(('Zeta Brand total', 1404, 39),
                          tuple(ws.cell(top + len(SIZES) + 1, c).value for c in (2, 8, 9)))
-        self.assertEqual('no photo', wb['U.S. Polo Assn.'].cell(5, 1).value)
+        self.assertEqual(('LONG SLEEVE', 'no photo'), (wb['U.S. Polo Assn.'].cell(5, 1).value,      # its section,
+                                                      wb['U.S. Polo Assn.'].cell(6, 1).value))     # then the style
+
+    def test_each_tab_is_split_by_category_and_hand_adds_keep_their_size_run(self):
+        # David, Dec 3 2026: dress pants for a new listing whose last lot went to another customer, in the
+        # original order's size run; and on each tab "seperate ... short sleeve, long sleeve, dress pants"
+        import openpyxl
+        self.assertEqual(['Long sleeve', 'Short sleeve', 'Dress pants'],
+                         [AP.category_of(b) for b in ('AMUSZZ902RFB', 'AMUSZZ903SSS', 'AMUSPPP96SRS')])
+        run_ = {'30/28': 2, '30/30': 3, '30/32': 3, '32/28': 2, '32/30': 3, '32/32': 4, '34/28': 2, '34/30': 3,
+                '34/32': 5, '36/28': 1, '36/30': 2, '36/32': 3, '38/30': 1, '38/32': 2}
+        add = {'style': 'AMUSPPP96SRS', 'run': run_, 'cartons': 42, 'note': 'reorder: the last lot went to another customer',
+               'factory': 'Test Factory'}
+        wh = [{'sku': 'AMUSPPP96SRS', 'on': 1512, 'incoming': 0, 'committed': 0, 'allocated': 1512, 'amazon_apo': 0}]
+        (x,) = AP.manual_adds([add], wh, [])
+        self.assertEqual((1512, 42, 0, ['new listing'], 'full size runs (14 sizes, 36 a carton)'),
+                         (x['units'], x['cartons'], x['warehouse'], x['parents'], x['packed_as']))
+        self.assertEqual(('30/28', ['AMUSPPP96SRS-3028'], 84), (x['rows'][0]['size'], x['rows'][0]['skus'],
+                                                               x['rows'][0]['produce']))
+        self.assertEqual(210, {r['size']: r['produce'] for r in x['rows']}['34/32'])
+        # once Versa Docs has the production, it drops off
+        self.assertEqual([], AP.manual_adds([add], wh, [{'style': 'AMUSPPP96SRS', 'units': 1512}]))
+        out = run(listings('AMUSZZ902RFB', months=steady(30), parent='B0ZZPARENT2'))
+        out['more'] += [x]
+        wb = openpyxl.load_workbook(io.BytesIO(AP.workbook(out, TODAY, lambda b: {})))
+        ws = wb['U.S. Polo Assn.']
+        bands = [ws.cell(r, 1).value for r in range(5, ws.max_row + 1) if ws.cell(r, 1).value in ('LONG SLEEVE', 'DRESS PANTS')]
+        self.assertEqual(['LONG SLEEVE', 'DRESS PANTS'], bands)
+        sizes = [ws.cell(r, 6).value for r in range(5, ws.max_row + 1) if ws.cell(r, 7).value == 'AMUSPPP96SRS-3028']
+        self.assertEqual(['30/28'], sizes)
 
     def test_a_listing_made_by_size_gets_its_own_tab_after_its_brand(self):
         items = [{'base': 'AMNAZZ901SLS', 'bysize': True, 'parents': ['B0ZZBYSIZE'], 'your_call': False},

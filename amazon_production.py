@@ -541,6 +541,66 @@ def sheet_tabs(items, meta_for=None):
     return out
 
 
+CATEGORY_ORDER = ('Long sleeve', 'Short sleeve', 'Dress pants')
+
+
+def category_of(base):
+    """The section a style sits in on its tab (David, Dec 3 2026: "seperate on the same tab, when there are
+    different sleeve lengths or if something is a different catagory in general (short sleeve, long sleeve,
+    dress pants, etc...)"): dress pants by the platform's pants rule, short sleeve by the fit code."""
+    if is_pants(base):
+        return 'Dress pants'
+    if K.fit_code(base) in _SHORT_SLEEVE_FITS:
+        return 'Short sleeve'
+    return 'Long sleeve'
+
+
+def manual_adds(adds, warehouse=(), lots=()):
+    """Production David asks for by hand that the plan cannot work out itself, shown on the sheet like a
+    planned style (David, Dec 3 2026, the USPA dress pants: a new listing whose last lot went to another
+    customer, "put those in production again, make sure they match the size scale of the original
+    production order"). Each add, in the agent's encrypted settings ('production_adds'): {'style', 'run':
+    {size: pieces in one carton, in carton order}, 'cartons', 'note'?, 'factory'?, 'parent'?}. Whole cartons
+    of that run. An add drops off once Versa Docs has open production for the style of at least its units.
+    Free stock and coming in are the style's own (other customers' holds taken off)."""
+    free, coming, placed = {}, {}, {}
+    for r in warehouse or []:
+        b = K.base_of(K.norm_sku(r.get('sku')))
+        on, inc = max(0, int(r.get('on') or 0)), max(0, int(r.get('incoming') or 0))
+        held = abs(int(r.get('committed') or 0)) + max(0, abs(int(r.get('allocated') or 0)) - int(r.get('amazon_apo') or 0))
+        free[b] = free.get(b, 0) + max(0, on - held)
+        coming[b] = coming.get(b, 0) + max(0, inc - max(0, held - on))
+    for lot in lots or []:
+        b = K.base_of(lot.get('style'))
+        placed[b] = placed.get(b, 0) + max(0, int(lot.get('units') or 0))
+    out = []
+    for a in adds or []:
+        if not isinstance(a, dict):
+            continue
+        style = K.base_of(K.norm_sku(a.get('style')))
+        try:
+            run = {str(k).strip(): int(v) for k, v in dict(a.get('run') or {}).items() if int(v or 0) > 0}
+            cartons = int(a.get('cartons') or 0)
+        except (TypeError, ValueError):
+            continue
+        if not style or not run or cartons <= 0:
+            continue
+        units = sum(run.values()) * cartons
+        if placed.get(style, 0) >= units:
+            continue                                     # Versa Docs has it now
+        rows = [{'size': sz, 'skus': [f"{style}-{re.sub(r'[^0-9A-Z]', '', sz.upper())}"], 'produce': q * cartons,
+                 'listed': False, 'sellable': 0, 'base_rate': 0, 'avg3': 0, 'sold30': 0, 'at_amazon': 0,
+                 'warehouse': 0, 'coming': 0} for sz, q in run.items()]
+        out.append({'base': style, 'brand': style[2:4], 'parents': [str(a.get('parent') or 'new listing')],
+                    'bysize': False, 'your_call': False, 'added': True,
+                    'packed_as': f'full size runs ({len(run)} sizes, {sum(run.values())} a carton)', 'rows': rows,
+                    'units': units, 'cartons': cartons, 'sold30': 0, 'avg3': 0, 'at_amazon': 0,
+                    'warehouse': free.get(style, 0), 'coming': coming.get(style, 0), 'months_now': None,
+                    'months_after': None, 'factories': [str(a['factory'])] if a.get('factory') else [],
+                    'notes': [str(a['note'])] if a.get('note') else []})
+    return out
+
+
 def size_label(size, base, rule_label=None):
     """The Amazon letter size with its dress-shirt neck and sleeve: 'S 14-14.5 32/33' (David, Dec 2
     2026). From the style's prepack rule when it names them ('14-14.5 / 32-33', '14-14.5 (S)'), else
@@ -775,8 +835,14 @@ def workbook(result, when, meta_for=None, photos=None, labels_for=None):
                 r += 1
             swatch(ws, top, x['base'], r - top)
 
-        for x in main:
-            style_block(x)
+        for cat in CATEGORY_ORDER:                     # long sleeve, short sleeve, dress pants apart
+            xs = [x for x in main if category_of(x['base']) == cat]
+            if not xs:
+                continue
+            band(ws, r, cat.upper(), nc, brand_fill, bold)
+            r += 1
+            for x in xs:
+                style_block(x)
         put(ws, r, [None, f'{title} total', f"{len(main)} style{'' if len(main) == 1 else 's'}", None, None, None, None,
                     sum(x['units'] for x in main), sum(x['cartons'] for x in main)], fill=total_fill, font=bold)
         r += 2
