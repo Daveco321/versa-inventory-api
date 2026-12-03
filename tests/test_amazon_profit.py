@@ -313,6 +313,9 @@ class ProfitAgentTests(unittest.TestCase):
         kept = self.agent.profit_last()
         self.assertEqual((mail['subject'], True), (kept['subject'], 'html' in kept and 'rows' in kept))
         self.assertNotIn("'O1'", repr(kept))                                         # no order numbers kept
+        # the log (on the status page, which every approver can read) carries no dollar figures
+        self.assertFalse([e for e in self.store['state']['log'] if '$' in e['detail']])
+        self.assertNotIn('profit', {k for k in self.store['state']['profit'] if k not in ('day', 'sent', 'at', 'tried')})
 
     def test_a_dry_run_sends_nothing_and_is_kept_for_a_look(self):
         out = self.agent.profit_report(now=NOW, dry_run=True)

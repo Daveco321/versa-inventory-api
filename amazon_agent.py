@@ -1001,8 +1001,8 @@ class Agent:
         if dry_run:
             with self._exclusive(600):
                 st = self._state()
-                self._log(st, now, 'profit_preview', f"{day}: sales ${yday['totals']['sales']:,.0f}, "
-                                                     f"profit ${yday['totals']['profit']:,.0f}")
+                # no dollar figures in the log: an approver who is not on profit_to can read it (status)
+                self._log(st, now, 'profit_preview', f'{day}: built, not sent')
                 self._save(st)
             return out
         if problems and not force:
@@ -1027,10 +1027,8 @@ class Agent:
                 self._log(st, now, 'profit_email_failed', str(detail)[:200])
                 self._save(st)
                 return dict(out, status='email_failed', detail=str(detail)[:200])
-            st['profit'] = {'day': day.isoformat(), 'sent': True, 'at': _iso(now), 'tried': _iso(now),
-                            'sales': yday['totals']['sales'], 'profit': yday['totals']['profit']}
-            self._log(st, now, 'profit_email', f"{day}: sales ${yday['totals']['sales']:,.0f}, "
-                                               f"profit ${yday['totals']['profit']:,.0f}")
+            st['profit'] = {'day': day.isoformat(), 'sent': True, 'at': _iso(now), 'tried': _iso(now)}
+            self._log(st, now, 'profit_email', f"{day}: sent to {len(s.get('profit_to') or [])}")
             self._save(st)
         return dict(out, status='sent')
 
