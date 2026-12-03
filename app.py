@@ -26559,25 +26559,44 @@ try:
         idx = svc._why_index(key)
         if idx is None:
             try:
-                svc._dataset_for(key, False)    # builds when none is loaded, waits the P&L's own limit
+                svc._dataset_for(key, False)    # starts a build when none is loaded (it waits 2.5 s itself)
             except Exception as e:
                 return {}, f'P&L build: {type(e).__name__}'
+            deadline = time.time() + 300       # a background job: wait for the build, up to 5 minutes
             idx = svc._why_index(key)
+            while idx is None and time.time() < deadline:
+                time.sleep(5)
+                idx = svc._why_index(key)
         if idx is None:
             return {}, 'the P&L costs are still loading'
         col = idx['sf'].get('landedU')
         if col is None:
             return {}, 'the P&L data has no landed cost column'
         eng = svc._module('engine')
+
+        def landed(row):
+            try:
+                v = float(row[col] or 0) if row is not None else 0.0
+            except (TypeError, ValueError, IndexError):
+                v = 0.0
+            return v if v > 0 else 0.0
+        # a listing-only style (AMNASU201WH1, Dec 3 2026) takes the same shirt's cost: the styles with its
+        # 9-character serial and the same sleeve length (short-sleeve fits SS/SR/SB/ST/TB, else long)
+        short = ('SS', 'SR', 'SB', 'ST', 'TB')
+        by_serial = {}
+        for base, row in idx['styles'].items():
+            s = str(base or '').upper()
+            if len(s) >= 12 and landed(row):
+                by_serial.setdefault(s[:9], []).append((s[9:11] in short, landed(row)))
         out = {}
         for b in bases:
             row = idx['styles'].get(b)
             if row is None and eng is not None and hasattr(eng, 'base_of'):
                 row = idx['styles'].get(eng.base_of(b))
-            try:
-                v = float(row[col] or 0) if row is not None else 0.0
-            except (TypeError, ValueError, IndexError):
-                v = 0.0
+            v = landed(row)
+            if not v and len(b) >= 12:
+                same = [c for is_short, c in by_serial.get(b[:9].upper(), []) if is_short == (b[9:11].upper() in short)]
+                v = sum(same) / len(same) if same else 0.0
             if v > 0:
                 out[b] = round(v, 4)
         return out, ''

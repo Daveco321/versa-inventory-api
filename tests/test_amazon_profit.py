@@ -159,6 +159,18 @@ class ProfitMathTests(unittest.TestCase):
         self.assertEqual((at('2026-12-02T08:00:00Z'), at('2026-12-03T08:00:00Z')), PF.day_window(date(2026, 12, 2)))
         self.assertEqual((at('2026-11-01T07:00:00Z'), at('2026-11-02T08:00:00Z')), PF.day_window(date(2026, 11, 1)))
 
+    def test_style_numbers_come_out_of_every_sku_format(self):
+        self.assertEqual(['AMNAZZ901SLS', 'AMBEZZ902SLP', 'KHGBZZ903SLS', 'AMNAZZ901WH1'],
+                         [PF.style_of(s) for s in ('AMNAZZ901SLS-S-FBA', 'AMBEZZ902SLP-16-34', 'KHGBZZ903SLS 15-15.5 34',
+                                                   'AMNAZZ901WH1')])
+
+    def test_a_listings_best_selling_styles_come_first(self):
+        ls = PF.order_lines([report_row('O1', 'AMNAZZ801SLS-M-FBA', 1, 30.0, '2026-12-02T18:00:00+00:00'),
+                             report_row('O2', 'AMNAZZ905SLS-M-FBA', 4, 120.0, '2026-12-02T18:00:00+00:00')])
+        got = PF.build(ls, {}, lambda s, v, u: 0.0, PF.avg_prices(ls), {}, lambda s: 'B0ZZKID', lambda a: 'B0ZZPA',
+                       lambda st: None)
+        self.assertEqual(['AMNAZZ905SLS', 'AMNAZZ801SLS'], got['rows'][0]['styles'])
+
     def test_fees_are_estimated_from_the_listing_then_its_style_then_the_account(self):
         est = PF.fee_estimator({A_M: {'principal': 70.0, 'commission': -10.5, 'other': -10.8, 'qty': 2}})
         self.assertAlmostEqual(-10.5 / 70 * 35 - 5.4, est(A_L, 35.0, 1))          # its style's rates

@@ -27,10 +27,22 @@ Pure functions: plain data in, plain data or html out. Nothing is read or sent h
 ride in memory to match an order to its fees and never leave this module's return values.
 """
 import html as _html
+import re
 from datetime import datetime, timedelta, timezone
 
 import amazon_reports as R
 import amazon_skus as K
+
+
+_STYLE = re.compile(r'^[A-Z]{6}\d{3}[A-Z0-9]{3}')
+
+
+def style_of(sku):
+    """The 12-character style number of an Amazon SKU, whatever the size part looks like:
+    AMNASU201SLS-S-FBA, AMBEAW360SLP-16-34 and KHGBWS001SLS 15-15.5 34 (Dec 3 2026)."""
+    b = str(K.base_of(sku) or '').upper()
+    m = _STYLE.match(b)
+    return m.group(0) if m else b.split(' ')[0]
 
 
 def pacific():
@@ -93,13 +105,13 @@ def avg_prices(lines):
     by_sku, by_base = {}, {}
     for ln in lines:
         if ln['priced'] and ln['units'] > 0 and ln['sales'] > 0:
-            for d, k in ((by_sku, ln['sku']), (by_base, K.base_of(ln['sku']))):
+            for d, k in ((by_sku, ln['sku']), (by_base, style_of(ln['sku']))):
                 p = d.setdefault(k, [0.0, 0])
                 p[0] += ln['sales']
                 p[1] += ln['units']
 
     def price_of(sku):
-        for d, k in ((by_sku, sku), (by_base, K.base_of(sku))):
+        for d, k in ((by_sku, sku), (by_base, style_of(sku))):
             if k in d and d[k][1]:
                 return d[k][0] / d[k][1]
         return None
@@ -113,13 +125,13 @@ def fee_estimator(model):
     zero = {'principal': 0.0, 'commission': 0.0, 'other': 0.0, 'qty': 0}
     by_base, total = {}, dict(zero)
     for sku, m in model.items():
-        b = by_base.setdefault(K.base_of(sku), dict(zero))
+        b = by_base.setdefault(style_of(sku), dict(zero))
         for k in zero:
             b[k] += m[k]
             total[k] += m[k]
 
     def estimate(sku, sales, units):
-        for m in (model.get(sku), by_base.get(K.base_of(sku)), total):
+        for m in (model.get(sku), by_base.get(style_of(sku)), total):
             if m and m['qty'] > 0:
                 rate = m['commission'] / m['principal'] if m['principal'] > 0 else 0.0
                 return rate * sales + m['other'] / m['qty'] * units
@@ -129,7 +141,7 @@ def fee_estimator(model):
 
 def _parent(sku, asin, asin_of, parent_of):
     asin = str(asin_of(sku) or asin or '').upper()
-    return str(parent_of(asin) or '').upper() or asin or K.base_of(sku)
+    return str(parent_of(asin) or '').upper() or asin or style_of(sku)
 
 
 def build(lines, shipped, estimate, price_of, refunds, asin_of, parent_of, cost_of, ads=None):
@@ -145,8 +157,8 @@ def build(lines, shipped, estimate, price_of, refunds, asin_of, parent_of, cost_
         if g is None:
             g = groups[p] = {'asin': p, 'units': 0, 'sales': 0.0, 'sales_est': 0.0, 'promo': 0.0, 'fees': 0.0,
                              'fees_est': 0.0, 'refunds': 0.0, 'refund_units': 0, 'cogs': 0.0, 'no_cost_units': 0,
-                             'no_fee_units': 0, 'styles': set(), 'brands': {}}
-        g['styles'].add(K.base_of(sku))
+                             'no_fee_units': 0, 'styles': {}, 'brands': {}}
+        g['styles'].setdefault(style_of(sku), 0)
         return g
     for ln in lines:
         g = group(ln['sku'], ln['asin'])
@@ -156,6 +168,7 @@ def build(lines, shipped, estimate, price_of, refunds, asin_of, parent_of, cost_
             sales = (p or 0.0) * units
             g['sales_est'] += sales
         g['units'] += units
+        g['styles'][style_of(ln['sku'])] += units
         g['sales'] += sales
         g['promo'] += ln['promo']
         s = shipped.get((ln['order'], ln['sku']))
@@ -171,7 +184,7 @@ def build(lines, shipped, estimate, price_of, refunds, asin_of, parent_of, cost_
                 est = got
         g['fees'] += -(actual + est)
         g['fees_est'] += -est
-        cost = cost_of(K.base_of(ln['sku']))
+        cost = cost_of(style_of(ln['sku']))
         if cost:
             g['cogs'] += float(cost) * units
         else:
@@ -190,7 +203,8 @@ def build(lines, shipped, estimate, price_of, refunds, asin_of, parent_of, cost_
         profit = g['sales'] - g['promo'] - g['fees'] - g['refunds'] - (ad or 0.0) - g['cogs']
         row = {k: (round(v, 2) if isinstance(v, float) else v) for k, v in g.items() if k not in ('styles', 'brands')}
         row.update(brand=max(g['brands'], key=lambda b: g['brands'][b]) if g['brands'] else 'Other',
-                   styles=sorted(g['styles']), ads=None if ad is None else round(ad, 2), profit=round(profit, 2),
+                   styles=sorted(g['styles'], key=lambda x: (-g['styles'][x], x)),     # best sellers first
+                   ads=None if ad is None else round(ad, 2), profit=round(profit, 2),
                    margin=round(profit / g['sales'], 4) if g['sales'] else None)
         rows.append(row)
     order = {b: i for i, b in enumerate(R.BRAND_ORDER)}

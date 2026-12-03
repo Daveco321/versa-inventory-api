@@ -969,7 +969,7 @@ class Agent:
         asin_of = {str(r[0]): str(r[1]).upper() for r in snap.get('listings') or [] if len(r) > 1 and r[1]}
         asins = set(asin_of.values()) | {ln['asin'] for ln in lines if ln['asin']}
         parents = self._asin_parents(client, sorted(asins), problems)
-        bases = sorted({K.base_of(ln['sku']) for ln in lines} | {K.base_of(x) for x in refunds_month})
+        bases = sorted({PF.style_of(ln['sku']) for ln in lines} | {PF.style_of(x) for x in refunds_month})
         try:
             costs, why = (self.d.get('unit_costs') or (lambda _b: ({}, 'the P&L costs are not connected')))(bases)
         except Exception as e:
