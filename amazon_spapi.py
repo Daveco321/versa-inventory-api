@@ -62,6 +62,7 @@ RATE_LIMITS = {
     'getReportDocument': (0.0167, 15),
     'searchCatalogItems': (2.0, 2),
     'getOrderMetrics': (0.5, 15),
+    'listFinancialEvents': (0.5, 30),     # the daily profit email (Dec 3 2026)
 }
 DEFAULT_RATE = (1.0, 1)
 RETRY_STATUSES = (429, 500, 502, 503, 504)

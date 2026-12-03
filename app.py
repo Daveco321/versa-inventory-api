@@ -12206,7 +12206,9 @@ _AUTHZ_MACHINE_EXTRA = {'/export-apo-brandcolor', '/apo-dollar-summary', '/expor
                         # the last production-check dry run (Dec 1 2026; read-only)
                         '/admin/amazon/production/last',
                         # the last monthly Amazon report built (Dec 2 2026; read-only)
-                        '/admin/amazon/month-report/last'}
+                        '/admin/amazon/month-report/last',
+                        # the last daily profit email built (Dec 3 2026; read-only)
+                        '/admin/amazon/profit/last'}
 # POST endpoints a customer catalog page legitimately uses (Excel/PDF exports
 # of the already-scoped data the page holds). Anonymous access still requires
 # a valid catalog_slug, like the reads.
@@ -12999,7 +13001,9 @@ def authz_gate():
                                              # tracked them (Dec 1 2026)
                                              '/admin/amazon/track-transcal',
                                              # build the monthly Amazon report (Dec 2 2026)
-                                             '/admin/amazon/month-report'):
+                                             '/admin/amazon/month-report',
+                                             # the daily profit email on demand (Dec 3 2026)
+                                             '/admin/amazon/profit'):
                 return None
         if tier == 'oo' and ((method == 'GET' and path in _AUTHZ_CATALOG_READS)
                              or (method == 'POST' and path == '/suppression-overrides')):
@@ -26538,6 +26542,46 @@ try:
                         'factory': FACTORY_NAMES.get(ref[:2], ''), 'po': str(p.get('poName') or '')})
         return out
 
+    def _amz_unit_costs(bases):
+        """({style: landed cost per unit}, problem) from the P&L's own cost data (the dataset its pages
+        show), for the daily profit email's cost of goods (Dec 3 2026). Starts a P&L build when none
+        is loaded and waits the P&L's own limit; a style the P&L has no cost for is left out."""
+        svc = globals().get('_pnl_svc')
+        if svc is None:
+            return {}, 'the P&L is not set up on the server'
+        try:
+            import pnl as _pnl_mod
+            key = tuple(svc.store.head(n) for n in _pnl_mod.OBJECTS)
+        except Exception as e:
+            return {}, f'P&L store: {type(e).__name__}'
+        if key[0] is None:
+            return {}, 'the P&L has no cost book'
+        idx = svc._why_index(key)
+        if idx is None:
+            try:
+                svc._dataset_for(key, False)    # builds when none is loaded, waits the P&L's own limit
+            except Exception as e:
+                return {}, f'P&L build: {type(e).__name__}'
+            idx = svc._why_index(key)
+        if idx is None:
+            return {}, 'the P&L costs are still loading'
+        col = idx['sf'].get('landedU')
+        if col is None:
+            return {}, 'the P&L data has no landed cost column'
+        eng = svc._module('engine')
+        out = {}
+        for b in bases:
+            row = idx['styles'].get(b)
+            if row is None and eng is not None and hasattr(eng, 'base_of'):
+                row = idx['styles'].get(eng.base_of(b))
+            try:
+                v = float(row[col] or 0) if row is not None else 0.0
+            except (TypeError, ValueError, IndexError):
+                v = 0.0
+            if v > 0:
+                out[b] = round(v, 4)
+        return out, ''
+
     _amazon_agent = _amz.Agent({'client': _amz_client, 'store_get': _amz_get, 'store_put': _amz_put,
                                 'stock_rows': _amz_stock_rows, 'prepack_resolver': _amz_prepack_resolver,
                                 'meta_for': _amz_meta_for, 'send_email': _amz_send,
@@ -26549,7 +26593,9 @@ try:
                                 # one worker at a time, and no production check on an unloaded platform
                                 'lease': _AmzLease(), 'platform_ready': _amz_platform_ready,
                                 # the production sheet's swatches (Dec 2 2026)
-                                'photos_for': _amz_photos_for})
+                                'photos_for': _amz_photos_for,
+                                # the daily profit email's cost of goods (Dec 3 2026)
+                                'unit_costs': _amz_unit_costs})
     # The Amazon mailbox rides email_agent.add_mailbox (the same hand-off the invoice mailbox
     # uses): the webhook checks Resend's signature, the claim stops a second delivery, and the
     # reply is read on a background thread so Resend gets its 200 at once.
@@ -26660,6 +26706,25 @@ try:
                 _amz_job['last'] = {'production': True, 'dry_run': dry_run, 'error': f'{type(e).__name__}: {e}'[:400]}
                 print(f'[Amazon] production check failed: {type(e).__name__}: {e}', flush=True)
         _amz_job['thread'] = threading.Thread(target=work, daemon=True, name='amazon-agent-production')
+        _amz_job['thread'].start()
+        return True
+
+    def _amz_start_profit(dry_run, day=None, force=False):
+        """The daily profit email in the background (it reads Amazon for several minutes). A dry run
+        builds it and keeps it for GET /admin/amazon/profit/last; nothing is sent."""
+        if _amz_job['thread'] is not None and _amz_job['thread'].is_alive():
+            return False
+
+        def work():
+            try:
+                res = _amazon_agent.profit_report(day=day, dry_run=dry_run, force=force)
+                _amz_job['last'] = {'profit': True, 'dry_run': dry_run,
+                                    'result': {k: res.get(k) for k in ('status', 'day', 'detail', 'problems')},
+                                    'at': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')}
+            except Exception as e:
+                _amz_job['last'] = {'profit': True, 'dry_run': dry_run, 'error': f'{type(e).__name__}: {e}'[:400]}
+                print(f'[Amazon] profit email failed: {type(e).__name__}: {e}', flush=True)
+        _amz_job['thread'] = threading.Thread(target=work, daemon=True, name='amazon-agent-profit')
         _amz_job['thread'].start()
         return True
 
@@ -26806,6 +26871,41 @@ try:
         except Exception as e:
             return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
 
+    @app.route('/admin/amazon/profit', methods=['POST', 'OPTIONS'])
+    def admin_amazon_profit():
+        """The daily profit email (Dec 3 2026) on demand, in the background: {"day": "YYYY-MM-DD"
+        (default yesterday, Pacific), "send": false, "force": false}. Without send it is built and kept
+        for GET /admin/amazon/profit/last and nobody is emailed. Admin only: it holds costs and profit."""
+        if request.method == 'OPTIONS':
+            return '', 204
+        if not _amz_allowed(admin=True):
+            return jsonify({'error': 'not allowed'}), 403
+        body = request.get_json(silent=True) or {}
+        day = None
+        if body.get('day'):
+            try:
+                day = datetime.strptime(str(body['day']).strip(), '%Y-%m-%d').date()
+            except ValueError:
+                return jsonify({'ok': False, 'error': 'day must be YYYY-MM-DD'}), 400
+        def truthy(v):
+            return v is True or str(v).strip().lower() in ('1', 'true', 'yes', 'on')
+        send = truthy(body.get('send'))
+        if not _amz_start_profit(not send, day=day, force=truthy(body.get('force'))):
+            return jsonify({'ok': False, 'detail': 'a run is already going'}), 409
+        return jsonify({'ok': True, 'started': True, 'send': send, 'day': day.isoformat() if day else None}), 202
+
+    @app.route('/admin/amazon/profit/last', methods=['GET', 'OPTIONS'])
+    def admin_amazon_profit_last():
+        """The last profit email built: totals, the html and the rows by listing. Admin only."""
+        if request.method == 'OPTIONS':
+            return '', 204
+        if not _amz_allowed(admin=True):
+            return jsonify({'error': 'not allowed'}), 403
+        try:
+            return jsonify(_amazon_agent.profit_last())
+        except Exception as e:
+            return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
+
     @app.route('/admin/amazon/leftovers', methods=['POST', 'OPTIONS'])
     def admin_amazon_leftovers():
         """Set up again, for David's YES, the leftover shipment of a sent proposal whose leftover
@@ -26887,6 +26987,9 @@ try:
                     # the weekly production check, Monday morning New York (Dec 1 2026)
                     if _amazon_agent.production_due() and _amz_start_production(False):
                         print('[Amazon] weekly production check started', flush=True)
+                    # the daily profit email, every morning New York (Dec 3 2026)
+                    elif _amazon_agent.profit_due() and _amz_start_profit(False):
+                        print('[Amazon] daily profit email started', flush=True)
             except Exception as e:
                 print(f'[Amazon] follow-ups: {type(e).__name__}: {e}', flush=True)
 

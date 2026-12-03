@@ -1,0 +1,337 @@
+"""The daily Amazon profit email (Dec 3 2026): amazon_finance.py (Amazon's finance events),
+amazon_profit.py (the math and the email) and the agent's send rules. Synthetic styles, made-up
+order numbers and addresses only."""
+import os
+import sys
+import unittest
+from datetime import date, datetime, timedelta, timezone
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import amazon_agent as A  # noqa: E402
+import amazon_finance as F  # noqa: E402
+import amazon_profit as PF  # noqa: E402
+import amazon_spapi as S  # noqa: E402
+import amazon_sync as Y  # noqa: E402
+
+A_M, A_L, B_L = 'AMNAZZ901SLS-M-FBA', 'AMNAZZ901SLS-L-FBA', 'AMUSZZ902RFB-L-FBA'
+ASIN = {A_M: 'B0ZZA1', A_L: 'B0ZZA2', B_L: 'B0ZZB1'}
+PARENT = {'B0ZZA1': 'B0ZZPA', 'B0ZZA2': 'B0ZZPA', 'B0ZZB1': 'B0ZZPB'}
+OWNER, PARTNER, HELPER = 'owner@example.test', 'partner@example.test', 'helper@example.test'
+
+
+def money(v):
+    return {'CurrencyCode': 'USD', 'CurrencyAmount': v}
+
+
+def charge(kind, v):
+    return {'ChargeType': kind, 'ChargeAmount': money(v)}
+
+
+def fee(kind, v):
+    return {'FeeType': kind, 'FeeAmount': money(v)}
+
+
+def shipment(order, sku, qty, price, commission, fba, posted='2026-12-02T10:00:00Z', shipping=0.0, order_fee=0.0):
+    item = {'SellerSKU': sku, 'QuantityShipped': qty,
+            'ItemChargeList': [charge('Principal', price), charge('Tax', 2.5)]
+            + ([charge('ShippingCharge', shipping)] if shipping else []),
+            'ItemFeeList': [fee('Commission', -commission), fee('FBAPerUnitFulfillmentFee', -fba)]
+            + ([fee('ShippingChargeback', -shipping)] if shipping else []),
+            'ItemTaxWithheldList': [{'TaxCollectionModel': 'MarketplaceFacilitator',
+                                     'TaxesWithheld': [charge('MarketplaceFacilitatorTax-Principal', -2.5)]}],
+            'PromotionList': []}
+    ev = {'AmazonOrderId': order, 'PostedDate': posted, 'ShipmentItemList': [item]}
+    if order_fee:
+        ev['OrderFeeList'] = [fee('SomeOrderFee', -order_fee)]
+    return ev
+
+
+def refund(order, sku, qty, price, commission_back, admin_fee, posted, promo_back=0.0):
+    return {'AmazonOrderId': order, 'PostedDate': posted, 'ShipmentItemAdjustmentList': [{
+        'SellerSKU': sku, 'QuantityShipped': qty,
+        'ItemChargeAdjustmentList': [charge('Principal', -price), charge('Tax', -2.5)],
+        'ItemFeeAdjustmentList': [fee('Commission', commission_back), fee('RefundCommission', -admin_fee)],
+        'PromotionAdjustmentList': [{'PromotionAmount': money(promo_back)}] if promo_back else []}]}
+
+
+def at(stamp):
+    return datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+
+
+class FinanceTests(unittest.TestCase):
+    """Amazon's finance events turned into fees per order line, fee rates, refunds and account costs."""
+
+    def test_an_items_money_leaves_tax_out_and_keeps_the_referral_fee_apart(self):
+        m = F.item_money(shipment('111-0000001-0000001', A_M, 2, 69.98, 10.5, 10.8)['ShipmentItemList'][0])
+        self.assertEqual({'principal': 69.98, 'other': 0.0, 'fees': -21.3, 'commission': -10.5, 'promo': 0.0,
+                          'qty': 2}, {k: round(v, 2) for k, v in m.items()})
+
+    def test_shipped_lines_are_per_order_and_sku_and_shipping_paid_cancels_its_chargeback(self):
+        evs = {F.SHIPMENTS: [shipment('O1', A_M, 1, 34.99, 5.25, 5.4, shipping=4.99),
+                             shipment('O1', A_M, 1, 34.99, 5.25, 5.4, order_fee=1.0),    # the second unit, later
+                             shipment('O2', B_L, 1, 19.99, 3.0, 4.0)]}
+        lines = F.shipped_lines(evs)
+        self.assertEqual({('O1', A_M), ('O2', B_L)}, set(lines))
+        self.assertEqual((2, 69.98, -22.3), (lines[('O1', A_M)]['qty'], round(lines[('O1', A_M)]['principal'], 2),
+                                             round(lines[('O1', A_M)]['fees'], 2)))
+
+    def test_the_fee_model_splits_the_referral_fee_from_the_per_unit_fees(self):
+        model = F.fee_model({F.SHIPMENTS: [shipment('O1', A_M, 2, 69.98, 10.5, 10.8)]})
+        self.assertEqual({A_M: {'principal': 69.98, 'commission': -10.5, 'other': -10.8, 'qty': 2}},
+                         {k: {f: round(v, 2) for f, v in x.items()} for k, x in model.items()})
+
+    def test_refunds_count_in_the_window_amazon_booked_them_less_the_fees_returned(self):
+        evs = {'RefundEventList': [refund('O1', A_M, 1, 34.99, 5.25, 1.05, '2026-12-02T12:00:00Z', promo_back=5.0),
+                                   refund('O9', A_M, 1, 34.99, 5.25, 1.05, '2026-11-30T12:00:00Z')],
+               'GuaranteeClaimEventList': [refund('O3', B_L, 1, 19.99, 3.0, 0.6, '2026-12-02T13:00:00Z')]}
+        got = F.refunds(evs, at('2026-12-01T08:00:00Z'), at('2026-12-03T08:00:00Z'))
+        self.assertEqual({A_M: (1, -25.79), B_L: (1, -17.59)},
+                         {k: (v['units'], round(v['amount'], 2)) for k, v in got.items()})
+
+    def test_account_costs_name_each_kind_and_count_what_they_do_not_know(self):
+        evs = {'ServiceFeeEventList': [{'FeeList': [fee('FBAStorageFee', -120.0), fee('Subscription', -39.99),
+                                                    fee('FBAInboundTransportationFee', -60.0)]}],
+               'ProductAdsPaymentEventList': [{'postedDate': '2026-12-02T00:00:00Z', 'transactionType': 'Charge',
+                                               'baseValue': money(250.0), 'transactionValue': money(250.0)},
+                                              {'postedDate': '2026-11-20T00:00:00Z', 'transactionType': 'Charge',
+                                               'baseValue': money(999.0)}],
+               'AdjustmentEventList': [{'PostedDate': '2026-12-02T09:00:00Z', 'AdjustmentType': 'FBAInventoryReimbursement',
+                                        'AdjustmentAmount': money(40.0)}],
+               'RetrochargeEventList': [{'PostedDate': '2026-12-02T09:00:00Z'}]}
+        costs, skipped = F.account_costs(evs, at('2026-12-01T08:00:00Z'), at('2026-12-03T08:00:00Z'))
+        self.assertEqual({'FBA storage': -120.0, 'Seller subscription': -39.99, 'Inbound shipping and placement': -60.0,
+                          'Ads billed by Amazon': -250.0, 'Reimbursements and adjustments': 40.0}, costs)
+        self.assertEqual({'RetrochargeEventList': 1}, skipped)
+
+    def test_events_follow_next_token_and_a_failed_page_is_named(self):
+        class Client:
+            def __init__(self, fail_second=False):
+                self.calls, self.fail_second = [], fail_second
+
+            def call(self, method, path, op, params=None, body=None):
+                self.calls.append((op, dict(params)))
+                if len(self.calls) == 1:
+                    return {'payload': {'NextToken': 't1', 'FinancialEvents': {F.SHIPMENTS: [{'AmazonOrderId': 'O1'}]}}}
+                if self.fail_second:
+                    raise S.SpApiError(op, 503, 'QuotaExceeded', 'slow down')
+                return {'payload': {'FinancialEvents': {F.SHIPMENTS: [{'AmazonOrderId': 'O2'}], 'RefundEventList': []}}}
+        c = Client()
+        evs, problems = F.events(c, at('2026-12-01T08:00:00Z'), at('2026-12-03T08:00:00Z'))
+        self.assertEqual(([], ['O1', 'O2']), (problems, [e['AmazonOrderId'] for e in evs[F.SHIPMENTS]]))
+        self.assertEqual(('listFinancialEvents', '2026-12-01T08:00:00Z', {'NextToken': 't1'}),
+                         (c.calls[0][0], c.calls[0][1]['PostedAfter'], c.calls[1][1]))
+        evs, problems = F.events(Client(fail_second=True), at('2026-12-01T08:00:00Z'), at('2026-12-03T08:00:00Z'))
+        self.assertEqual(1, len(evs[F.SHIPMENTS]))
+        self.assertTrue(problems and problems[0].startswith('finance events:'))
+
+
+def report_row(order, sku, qty, price, when, status='Shipped', promo='', channel='Amazon.com'):
+    return {'amazon-order-id': order, 'purchase-date': when, 'order-status': status, 'item-status': '',
+            'sales-channel': channel, 'sku': sku, 'asin': ASIN.get(sku, ''), 'quantity': str(qty),
+            'item-price': '' if price is None else str(price), 'item-promotion-discount': promo,
+            'ship-city': 'Testville', 'ship-postal-code': '00000'}
+
+
+def lines():
+    return PF.order_lines([
+        report_row('O1', A_M, 2, 69.98, '2026-12-01T18:00:00+00:00'),
+        report_row('O2', A_L, 1, 34.99, '2026-12-03T06:30:00+00:00', promo='-5.00'),   # 10:30pm Dec 2 Pacific
+        report_row('O3', B_L, 1, None, '2026-12-02T20:00:00+00:00', status='Pending'),  # no price yet
+        report_row('O4', B_L, 3, 60.0, '2026-12-01T19:00:00+00:00'),
+        report_row('O5', A_M, 1, 34.99, '2026-12-02T19:00:00+00:00', status='Cancelled'),
+        report_row('O6', A_M, 1, 34.99, '2026-12-02T19:00:00+00:00', channel='Non-Amazon')])
+
+
+class ProfitMathTests(unittest.TestCase):
+
+    def test_order_lines_keep_what_the_email_needs_on_the_pacific_day(self):
+        got = lines()
+        self.assertEqual(['O1', 'O2', 'O3', 'O4'], [ln['order'] for ln in got])     # cancelled, other channel out
+        self.assertEqual([date(2026, 12, 1), date(2026, 12, 2), date(2026, 12, 2), date(2026, 12, 1)],
+                         [ln['day'] for ln in got])
+        self.assertEqual((False, 0.0, 5.0), (got[2]['priced'], got[2]['sales'], got[1]['promo']))
+        self.assertNotIn('Testville', repr(got))
+
+    def test_a_pacific_day_is_its_own_utc_window_across_daylight_saving(self):
+        self.assertEqual((at('2026-12-02T08:00:00Z'), at('2026-12-03T08:00:00Z')), PF.day_window(date(2026, 12, 2)))
+        self.assertEqual((at('2026-11-01T07:00:00Z'), at('2026-11-02T08:00:00Z')), PF.day_window(date(2026, 11, 1)))
+
+    def test_fees_are_estimated_from_the_listing_then_its_style_then_the_account(self):
+        est = PF.fee_estimator({A_M: {'principal': 70.0, 'commission': -10.5, 'other': -10.8, 'qty': 2}})
+        self.assertAlmostEqual(-10.5 / 70 * 35 - 5.4, est(A_L, 35.0, 1))          # its style's rates
+        self.assertAlmostEqual(-10.5 / 70 * 20 - 5.4, est('AMUSZZ999RFB-M-FBA', 20.0, 1))   # the account's
+        self.assertIsNone(PF.fee_estimator({})(A_M, 35.0, 1))
+
+    def build(self, ads=None):
+        ls = lines()
+        shipped = {('O1', A_M): {'qty': 2, 'fees': -21.3}, ('O4', B_L): {'qty': 2, 'fees': -15.0}}
+
+        def estimate(sku, sales, units):
+            return -(0.15 * sales + 5.0 * units)
+        return PF.build(ls, shipped, estimate, PF.avg_prices(ls), {A_M: {'units': 1, 'amount': -30.0}},
+                        ASIN.get, PARENT.get, {'AMNAZZ901SLS': 12.0}.get, ads=ads)
+
+    def test_build_uses_real_fees_where_amazon_charged_and_estimates_the_rest(self):
+        got = self.build()
+        a, b = got['rows']
+        self.assertEqual(('B0ZZPA', 'Nautica', ['AMNAZZ901SLS']), (a['asin'], a['brand'], a['styles']))
+        # 2 x $34.99 shipped (fees $21.30 real) + 1 x $34.99 less a $5 promotion not charged yet (15% + $5)
+        self.assertEqual((3, 104.97, 5.0, 31.55, 10.25, 30.0, 36.0, 2.42),
+                         (a['units'], a['sales'], a['promo'], a['fees'], a['fees_est'], a['refunds'], a['cogs'],
+                          a['profit']))
+        # USPA: 3 units ordered, 2 charged ($15 real, the third estimated); 1 pending at the $20 average
+        self.assertEqual(('U.S. Polo Assn.', 4, 80.0, 20.0, 31.0, 16.0, 0.0, 4, 49.0),
+                         (b['brand'], b['units'], b['sales'], b['sales_est'], b['fees'], b['fees_est'], b['cogs'],
+                          b['no_cost_units'], b['profit']))
+        t = got['totals']
+        self.assertEqual((7, 184.97, 51.42, None), (t['units'], t['sales'], t['profit'], t['ads']))
+
+    def test_ad_spend_comes_off_each_listing_once_connected(self):
+        got = self.build(ads={'B0ZZPA': 12.0})
+        self.assertEqual((12.0, -9.58, 0.0, 12.0), (got['rows'][0]['ads'], got['rows'][0]['profit'],
+                                                    got['rows'][1]['ads'], got['totals']['ads']))
+
+    def test_the_email_reads_like_a_statement_and_shows_no_order_numbers(self):
+        month = self.build()
+        day = PF.build([ln for ln in lines() if ln['day'] == date(2026, 12, 2)], {}, lambda s, v, u: -(0.15 * v + 5 * u),
+                       PF.avg_prices(lines()), {}, ASIN.get, PARENT.get, {'AMNAZZ901SLS': 12.0}.get)
+        subject, html = PF.email(date(2026, 12, 2), day, month, {'FBA storage': -40.0, 'Ads billed by Amazon': -20.0},
+                                 ['A test note.'])
+        self.assertEqual('Amazon profit Wed Dec 2: $55 sales, $20 profit (month to date -$9)', subject)
+        for text in ('Month to date (Dec 1 to 2)', 'Amazon fees', 'Cost of goods', 'FBA storage (whole account)',
+                     'Profit after account costs', 'Ad spend by listing starts once Amazon approves', 'A test note.',
+                     'B0ZZPA', 'U.S. Polo Assn.', 'have no cost in the P&amp;L (marked *)'):
+            self.assertIn(text, html)
+        for order in ('O1', 'O2', 'O3', 'O4'):
+            self.assertNotIn(f'>{order}<', html)
+        self.assertNotIn('Ad spend</th>', html)               # the column waits for the Ads API
+
+
+class SyncTests(unittest.TestCase):
+
+    class Client:
+        def __init__(self, statuses):
+            self.statuses, self.asked = list(statuses), []
+
+        def create_report(self, report_type, start, end):
+            self.asked.append((report_type, start, end))
+            return 'r1'
+
+        def get_report(self, report_id):
+            return {'processingStatus': self.statuses.pop(0), 'reportDocumentId': 'd1'}
+
+        def get_report_document(self, doc_id):
+            return {'url': 'x'}
+
+        def download_document(self, doc):
+            return ('amazon-order-id\tpurchase-date\torder-status\tsales-channel\tsku\tasin\titem-status\tquantity\t'
+                    'item-price\titem-promotion-discount\tship-city\n'
+                    'O1\t2026-12-02T18:00:00+00:00\tShipped\tAmazon.com\tAMZZSU901SLS-M-FBA\tB0ZZ1\tShipped\t1\t'
+                    '29.99\t\tTestville\n').encode()
+
+        def _clock(self):
+            return 0.0
+
+        def _sleep(self, s):
+            pass
+
+    def test_order_lines_for_a_window_come_back_without_buyer_data(self):
+        c = self.Client(['IN_PROGRESS', 'DONE'])
+        got, problems = Y.order_lines(c, at('2026-12-01T08:00:00Z'), at('2026-12-03T08:00:00Z'))
+        self.assertEqual(([], 1, 'O1', 29.99), (problems, len(got), got[0]['order'], got[0]['sales']))
+        self.assertNotIn('Testville', repr(got))
+        self.assertEqual(([], []), Y.order_lines(self.Client(['CANCELLED']), at('2026-12-01T08:00:00Z'),
+                                                 at('2026-12-03T08:00:00Z')))
+        self.assertEqual(['orders report: Amazon could not build it'],
+                         Y.order_lines(self.Client(['FATAL']), at('2026-12-01T08:00:00Z'), at('2026-12-03T08:00:00Z'))[1])
+
+
+NOW = datetime(2026, 12, 3, 14, 0, tzinfo=timezone.utc)          # 9am New York, Dec 3; "yesterday" is Dec 2
+
+
+class ProfitAgentTests(unittest.TestCase):
+    """The agent sends the profit email to profit_to only, never on part of the data."""
+
+    def setUp(self):
+        self.store, self.sent, self.windows = {}, [], []
+        self.cost_problem = ''
+        self.store['snapshot'] = {'listings': [[sku, asin, 'Active', 'AMAZON_NA', 'Test shirt']
+                                               for sku, asin in ASIN.items()]}
+        self.agent = A.Agent({
+            'client': lambda: object(), 'store_get': self.store.get, 'store_put': self.store.__setitem__,
+            'send_email': self._send, 'stock_rows': lambda: [], 'prepack_resolver': lambda: (lambda b: {}),
+            'meta_for': lambda b: {}, 'catalog': lambda client, asins: {a: {'parent': PARENT.get(a, '')} for a in asins},
+            'order_lines': lambda client, start, end, tz: (lines(), []),
+            'finance_events': self._events,
+            'unit_costs': lambda bases: ({'AMNAZZ901SLS': 12.0, 'AMUSZZ902RFB': 8.0}, self.cost_problem)})
+        self.agent.update_settings({'david': OWNER, 'approvers': [OWNER], 'watchers': [HELPER],
+                                    'profit_to': f'{OWNER}, {PARTNER}', 'profit_daily': 'true'})
+
+    def _send(self, to, subject, html, attachments, cc=None, reply_to=None):
+        self.sent.append({'to': to, 'subject': subject, 'html': html, 'cc': cc})
+        return True, 'ok'
+
+    def _events(self, client, after, before):
+        self.windows.append((after, before))
+        if after == at('2026-12-01T08:00:00Z'):                     # the month so far
+            return {F.SHIPMENTS: [shipment('O1', A_M, 2, 69.98, 10.5, 10.8, posted='2026-12-02T10:00:00Z')],
+                    'RefundEventList': [refund('O1', A_M, 1, 34.99, 5.25, 1.05, '2026-12-02T12:00:00Z')],
+                    'ServiceFeeEventList': [{'FeeList': [fee('FBAStorageFee', -50.0)]}]}, []
+        if before == at('2026-12-01T08:00:00Z'):                    # the 30 days before, for fee rates
+            return {F.SHIPMENTS: [shipment('OLD', A_M, 1, 34.99, 5.25, 5.4, posted='2026-11-20T10:00:00Z')]}, []
+        return {}, []
+
+    def test_it_goes_to_the_profit_list_only_and_nobody_is_copied(self):
+        out = self.agent.profit_report(now=NOW)
+        self.assertEqual(('sent', '2026-12-02'), (out['status'], out['day']))
+        (mail,) = self.sent
+        self.assertEqual(([OWNER, PARTNER], None), (mail['to'], mail['cc']))        # the watchers never see profit
+        self.assertTrue(mail['subject'].startswith('Amazon profit Wed Dec 2: '))
+        self.assertNotIn('>O1<', mail['html'])
+        # the month window, the one after the day, and the 30 days before a young month for fee rates
+        self.assertEqual([(at('2026-11-03T08:00:00Z'), at('2026-12-01T08:00:00Z')),
+                          (at('2026-12-01T08:00:00Z'), at('2026-12-03T08:00:00Z')),
+                          (at('2026-12-03T08:00:00Z'), NOW - timedelta(minutes=3))], self.windows)
+        self.assertEqual('already_sent', self.agent.profit_report(now=NOW + timedelta(hours=1))['status'])
+        self.assertFalse(self.agent.profit_due(NOW + timedelta(hours=3)))
+        kept = self.agent.profit_last()
+        self.assertEqual((mail['subject'], True), (kept['subject'], 'html' in kept and 'rows' in kept))
+        self.assertNotIn("'O1'", repr(kept))                                         # no order numbers kept
+
+    def test_a_dry_run_sends_nothing_and_is_kept_for_a_look(self):
+        out = self.agent.profit_report(now=NOW, dry_run=True)
+        self.assertEqual(('dry_run', []), (out['status'], self.sent))
+        self.assertEqual(out['subject'], self.agent.profit_last()['subject'])
+        self.assertTrue(self.agent.profit_due(NOW))                                  # the real one still goes
+
+    def test_part_of_the_data_is_never_sent_and_the_third_try_sends_one_note(self):
+        self.cost_problem = 'the P&L costs are still loading'
+        self.assertEqual('incomplete', self.agent.profit_report(now=NOW)['status'])
+        self.assertFalse(self.agent.profit_due(NOW + timedelta(hours=1)))
+        self.assertTrue(self.agent.profit_due(NOW + timedelta(hours=2)))
+        self.agent.profit_report(now=NOW + timedelta(hours=2))
+        self.agent.profit_report(now=NOW + timedelta(hours=4))
+        self.assertEqual([([OWNER], 'Amazon profit 2026-12-02: not sent yet')],
+                         [(m['to'], m['subject']) for m in self.sent])
+        self.cost_problem = ''
+        self.assertEqual('sent', self.agent.profit_report(now=NOW + timedelta(hours=6))['status'])
+
+    def test_it_is_off_until_switched_on_and_runs_from_8am_new_york(self):
+        self.agent.update_settings({'profit_daily': False})
+        self.assertFalse(self.agent.profit_due(NOW))
+        self.agent.update_settings({'profit_daily': True})
+        self.assertFalse(self.agent.profit_due(datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)))   # 7am NY
+        self.assertTrue(self.agent.profit_due(NOW))
+        self.assertFalse(self.agent.profit_due(datetime(2026, 12, 4, 1, 30, tzinfo=timezone.utc)))   # 8:30pm NY
+        self.agent.update_settings({'profit_to': []})
+        self.assertFalse(self.agent.profit_due(NOW))
+
+    def test_a_day_not_over_yet_is_refused(self):
+        self.assertEqual('error', self.agent.profit_report(day=date(2026, 12, 3), now=NOW)['status'])
+
+
+if __name__ == '__main__':
+    unittest.main()

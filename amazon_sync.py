@@ -169,6 +169,40 @@ def listings_from(snapshot):
     return out
 
 
+def order_lines(client, start, end, tz=None, poll_every=20.0, timeout=2400.0):
+    """([order line], problems) for orders placed in [start, end) (UTC), for the daily profit email
+    (Dec 3 2026): amazon_profit.order_lines keeps the order number, SKU, ASIN, units, price, promotion
+    and Pacific purchase day of each line, in memory only; every other column (city, zip) is dropped
+    as the report is read."""
+    import amazon_profit as PF
+    if start >= end:
+        return [], []
+    try:
+        report_id = client.create_report(S.REPORT_ORDERS_BY_DATE, start, end)
+    except S.SpApiError as e:
+        return [], [f'orders report: {e}']
+    deadline = client._clock() + float(timeout)
+    while True:
+        try:
+            rep = client.get_report(report_id)
+        except S.SpApiError as e:
+            return [], [f'orders report: {e}']
+        status = str(rep.get('processingStatus') or '')
+        if status == 'DONE':
+            try:
+                data = client.download_document(client.get_report_document(rep.get('reportDocumentId')))
+            except S.SpApiError as e:
+                return [], [f'orders report: {e}']
+            return PF.order_lines(S.parse_tsv(data), tz), []
+        if status == 'CANCELLED':                   # Amazon cancels a report with no orders in it
+            return [], []
+        if status == 'FATAL':
+            return [], ['orders report: Amazon could not build it']
+        if client._clock() >= deadline:
+            return [], ['orders report: too slow']
+        client._sleep(float(poll_every))
+
+
 def month_order_sums(client, month, now=None, poll_every=20.0, timeout=2400.0):
     """({seller SKU: {'units', 'sales', 'promo'}}, problems) for one calendar month ('YYYY-MM',
     the current one up to now): Amazon's orders report summed per SKU in memory, for the monthly

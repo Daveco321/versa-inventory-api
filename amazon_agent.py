@@ -50,10 +50,12 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
+import amazon_finance as F
 import amazon_inbound as _inbound_module
 import amazon_pick_ticket as T
 import amazon_planner as P
 import amazon_production as AP
+import amazon_profit as PF
 import amazon_reports as R
 import amazon_proposal as M
 import amazon_skus as K
@@ -84,11 +86,15 @@ DEFAULT_SETTINGS = {
     'production_day': 0,         # Monday (New York)
     'production_hour': 8,        # from 8am New York
     'production_rules': {},      # overrides for amazon_production.DEFAULTS
+    'profit_daily': False,       # the daily profit email (Dec 3 2026): on once David has seen a preview
+    'profit_to': [],             # who gets it; nobody is copied (the watchers do not see profit)
+    'profit_hour': 8,            # from 8am New York, every day, for yesterday (Pacific, like Seller Central)
 }
 SALES_MONTHS = 'sales_months'    # {'months': {'YYYY-MM': {seller SKU: units}}, 'fetched': {'YYYY-MM': iso}}
 ASIN_PARENTS = 'asin_parents'    # {ASIN: parent ASIN, '' for a standalone listing}
 PRODUCTION_PREVIEW = 'production_preview'   # the last dry run of the production check (email + sheet)
 MONTH_REPORT = 'month_report'    # the last monthly Amazon report built (David's MRP tab, from Amazon's own data)
+PROFIT_PREVIEW = 'profit_preview'   # the last daily profit email built (html and totals), for an admin's look
 
 # A reply's first line is a YES or a NO only when every word on it says so (Dec 2 2026 audit: "Ok
 # let me check first", "Send me the SKU list" and "OK, cancel it" each confirmed a
@@ -878,6 +884,159 @@ class Agent:
     def month_report_last(self):
         return self.d['store_get'](MONTH_REPORT) or {'status': 'none'}
 
+    # ── the daily profit email (David, Dec 3 2026: "Yes, start it") ──
+    @staticmethod
+    def profit_day(now=None):
+        """The day the morning email covers: yesterday on Seller Central's (Pacific) calendar."""
+        return _now(now).astimezone(PF.pacific()).date() - timedelta(days=1)
+
+    def profit_due(self, now=None):
+        """True once a day from the set hour (New York) until 8pm, when the email is on, yesterday's
+        has not gone yet and the last try is at least two hours old."""
+        now = _now(now)
+        s = self.settings()
+        if not s.get('profit_daily') or not s.get('profit_to'):
+            return False
+        if not int(s.get('profit_hour') or 8) <= _ny(now).hour < 20:
+            return False
+        last = self._state().get('profit') or {}
+        if last.get('sent') and last.get('day') == self.profit_day(now).isoformat():
+            return False
+        return not (last.get('tried') and now - _parse(last['tried']) < timedelta(hours=2))
+
+    def profit_report(self, day=None, now=None, dry_run=False, force=False):
+        """Yesterday's Amazon profit and the month so far, by brand and parent listing, to profit_to
+        only (the people David chose; nobody copied). Reads Amazon's orders report, its finance events and
+        the P&L's landed cost per style. dry_run: built and kept for a look, not sent. Never sent on
+        part of the data: it tries again in 2 hours, and the third failed try of a day sends one
+        short note instead. day: a date (default yesterday, Pacific)."""
+        now = _now(now)
+        client = self.d['client']()
+        if client is None:
+            return {'status': 'waiting', 'detail': 'Amazon has not approved the connection yet'}
+        s = self.settings()
+        tz = PF.pacific()
+        day = day or self.profit_day(now)
+        if day >= now.astimezone(tz).date():
+            return {'status': 'error', 'detail': f'{day} is not over yet (Pacific time)'}
+        with self._exclusive(600):
+            st = self._state()
+            last = st.get('profit') or {}
+            if (not dry_run and not force and last.get('sent') and last.get('day') == day.isoformat()):
+                return {'status': 'already_sent', 'detail': f"the email for {day} went at {last.get('at')}"}
+            if not dry_run:
+                pr = st.setdefault('profit', {})
+                if pr.get('day') != day.isoformat():
+                    st['profit'] = pr = {'day': day.isoformat()}
+                pr['tried'] = _iso(now)
+            self._log(st, now, 'profit_started', f"{day}: {'dry run' if dry_run else 'to send'}")
+            self._save(st)
+        first = day.replace(day=1)
+        m_start, _x = PF.day_window(first, tz)
+        d_start, d_end = PF.day_window(day, tz)
+        problems = []
+        lines, probs = self.d.get('order_lines', Y.order_lines)(client, m_start, d_end, tz)
+        problems += probs
+        # finance events: the month up to the day's end; after it, for orders Amazon charged since;
+        # and the 30 days before the month when the month is young, so every listing has fee rates
+        windows = [('month', m_start, d_end)]
+        upto = now - timedelta(minutes=3)
+        if upto > d_end:
+            windows.append(('after', d_end, upto))
+        fee_from = d_end - timedelta(days=30)
+        if fee_from < m_start:
+            windows.insert(0, ('before', fee_from, m_start))
+        evs = {}
+        for name, a, b in windows:
+            got, probs = self.d.get('finance_events', F.events)(client, a, b)
+            evs[name] = got
+            problems += probs
+        shipped, model = {}, {}
+        for got in evs.values():
+            for k, v in F.shipped_lines(got).items():
+                x = shipped.setdefault(k, {'qty': 0, 'principal': 0.0, 'fees': 0.0})
+                for f in x:
+                    x[f] += v[f]
+            for k, v in F.fee_model(got).items():
+                x = model.setdefault(k, {'principal': 0.0, 'commission': 0.0, 'other': 0.0, 'qty': 0})
+                for f in x:
+                    x[f] += v[f]
+        month_evs = evs.get('month') or {}
+        refunds_month = F.refunds(month_evs, m_start, d_end)
+        refunds_day = F.refunds(month_evs, d_start, d_end)
+        account, not_counted = F.account_costs(month_evs, m_start, d_end)
+        snap = self.d['store_get'](SNAPSHOT) or {}
+        asin_of = {str(r[0]): str(r[1]).upper() for r in snap.get('listings') or [] if len(r) > 1 and r[1]}
+        asins = set(asin_of.values()) | {ln['asin'] for ln in lines if ln['asin']}
+        parents = self._asin_parents(client, sorted(asins), problems)
+        bases = sorted({K.base_of(ln['sku']) for ln in lines} | {K.base_of(x) for x in refunds_month})
+        try:
+            costs, why = (self.d.get('unit_costs') or (lambda _b: ({}, 'the P&L costs are not connected')))(bases)
+        except Exception as e:
+            costs, why = {}, f'P&L costs: {e}'
+        if why:
+            problems.append(why)
+        price_of = PF.avg_prices(lines)
+        estimate = PF.fee_estimator(model)
+
+        def parent_of(asin):
+            return parents.get(str(asin).upper(), '')
+        month = PF.build(lines, shipped, estimate, price_of, refunds_month, asin_of.get, parent_of, costs.get)
+        yday = PF.build([ln for ln in lines if ln['day'] == day], shipped, estimate, price_of, refunds_day,
+                        asin_of.get, parent_of, costs.get)
+        notes = []
+        if not_counted:
+            notes.append('Not counted yet (new kinds of Amazon money): '
+                         + ', '.join(f'{n} {k}' for k, n in sorted(not_counted.items())) + '.')
+        if problems:
+            notes.append('Not everything could be read, so some numbers may be wrong: ' + '; '.join(problems[:3]))
+        subject, html = PF.email(day, yday, month, account, notes)
+        out = {'status': 'dry_run', 'day': day.isoformat(), 'at': _iso(now), 'problems': problems[:10],
+               'yesterday': yday['totals'], 'month': month['totals'], 'account': account,
+               'not_counted': not_counted, 'subject': subject}
+        # kept encrypted for an admin's look (any worker, any restart); never the order numbers
+        self.d['store_put'](PROFIT_PREVIEW, dict(out, html=html, rows={'yesterday': yday['rows'],
+                                                                        'month': month['rows']}))
+        if dry_run:
+            with self._exclusive(600):
+                st = self._state()
+                self._log(st, now, 'profit_preview', f"{day}: sales ${yday['totals']['sales']:,.0f}, "
+                                                     f"profit ${yday['totals']['profit']:,.0f}")
+                self._save(st)
+            return out
+        if problems and not force:
+            with self._exclusive(600):
+                st = self._state()
+                pr = st.setdefault('profit', {'day': day.isoformat()})
+                pr['incomplete'] = int(pr.get('incomplete') or 0) + 1
+                self._log(st, now, 'profit_incomplete', '; '.join(problems[:3]))
+                if pr['incomplete'] == 3 and s.get('profit_to'):
+                    self._email(s['profit_to'][:1], f'Amazon profit {day}: not sent yet',
+                                '<p>Yesterday\'s Amazon profit email could not read everything it needs, so I did '
+                                f"not send it: {_esc('; '.join(problems[:3]))}. I keep trying every 2 hours until "
+                                '8pm.</p>')
+                self._save(st)
+            return dict(out, status='incomplete', detail='; '.join(problems[:3]))
+        ok, detail = self._email(list(s.get('profit_to') or []), subject, html)
+        with self._exclusive(600):
+            st = self._state()
+            pr = st.setdefault('profit', {'day': day.isoformat()})
+            if not ok:
+                pr['tried'] = _iso(now)
+                self._log(st, now, 'profit_email_failed', str(detail)[:200])
+                self._save(st)
+                return dict(out, status='email_failed', detail=str(detail)[:200])
+            st['profit'] = {'day': day.isoformat(), 'sent': True, 'at': _iso(now), 'tried': _iso(now),
+                            'sales': yday['totals']['sales'], 'profit': yday['totals']['profit']}
+            self._log(st, now, 'profit_email', f"{day}: sales ${yday['totals']['sales']:,.0f}, "
+                                               f"profit ${yday['totals']['profit']:,.0f}")
+            self._save(st)
+        return dict(out, status='sent')
+
+    def profit_last(self):
+        """The last profit email built (sent or a dry run), from the store."""
+        return self.d['store_get'](PROFIT_PREVIEW) or {'status': 'none'}
+
     def production_preview(self):
         """The last dry run of the production check, from the store (any worker, any restart)."""
         return self.d['store_get'](PRODUCTION_PREVIEW) or {'status': 'none'}
@@ -1593,7 +1752,7 @@ def _typed_setting(key, value, default):
             return default
     if isinstance(default, list):
         items = re.split(r'[\s,;]+', value) if isinstance(value, str) else list(value or [])
-        if key in ('approvers', 'watchers', 'transcal_to', 'transcal_cc'):
+        if key in ('approvers', 'watchers', 'transcal_to', 'transcal_cc', 'profit_to'):
             return [str(x).strip().lower() for x in items if _EMAIL.match(str(x).strip())]
         return items
     if key == 'david':
