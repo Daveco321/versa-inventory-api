@@ -207,20 +207,26 @@ class ProfitMathTests(unittest.TestCase):
         self.assertEqual((12.0, -9.58, 0.0, 12.0), (got['rows'][0]['ads'], got['rows'][0]['profit'],
                                                     got['rows'][1]['ads'], got['totals']['ads']))
 
-    def test_the_email_reads_like_a_statement_and_shows_no_order_numbers(self):
-        month = self.build()
+    def test_the_email_is_one_day_one_parent_asin_a_row_and_shows_no_order_numbers(self):
         day = PF.build([ln for ln in lines() if ln['day'] == date(2026, 12, 2)], {}, lambda s, v, u: -(0.15 * v + 5 * u),
                        PF.avg_prices(lines()), {}, ASIN.get, PARENT.get, {'AMNAZZ901SLS': 12.0}.get)
-        subject, html = PF.email(date(2026, 12, 2), day, month, {'FBA storage': -40.0, 'Ads billed by Amazon': -20.0},
-                                 ['A test note.'])
-        self.assertEqual('Amazon profit Wed Dec 2: $55 sales, $20 profit (month to date -$9)', subject)
-        for text in ('Month to date (Dec 1 to 2)', 'Amazon fees', 'Cost of goods', 'FBA storage (whole account)',
-                     'Profit after account costs', 'Ad spend by listing starts once Amazon approves', 'A test note.',
-                     'B0ZZPA', 'U.S. Polo Assn.', 'have no cost in the P&amp;L (marked *)'):
+        subject, html = PF.email(date(2026, 12, 2), day, {'Inbound shipping and placement': -40.0}, ['A test note.'])
+        self.assertEqual('Amazon profit Wed Dec 2: $55 sales, $20 profit', subject)
+        for text in ('Amazon fees', 'Cost of goods', 'Inbound shipping and placement (whole account)',
+                     'Profit after account charges', 'Ad spend</th>', 'not connected', 'A test note.',
+                     'Ad spend by parent ASIN starts once Amazon approves', 'Wed Dec 2 by parent ASIN',
+                     '>B0ZZPA</td>', 'U.S. Polo Assn.',
+                     'units have no cost in the P&amp;L (marked *): AMUSZZ902RFB.'):
             self.assertIn(text, html)
+        self.assertNotIn('Month to date', html)                     # the day before only
+        table = html.split('by parent ASIN</b>')[1]
+        self.assertNotIn('AMNAZZ901SLS', table)                     # one parent ASIN a row, no style list
         for order in ('O1', 'O2', 'O3', 'O4'):
             self.assertNotIn(f'>{order}<', html)
-        self.assertNotIn('Ad spend</th>', html)               # the column waits for the Ads API
+        self.assertEqual(['AMUSZZ902RFB'], day['totals']['no_cost_styles'])
+        # a real parent ASIN (10 characters) links to its Amazon page
+        day['rows'][0]['asin'] = 'B0ZZZZZZZ1'
+        self.assertIn('href="https://www.amazon.com/dp/B0ZZZZZZZ1"', PF.email(date(2026, 12, 2), day)[1])
 
 
 class SyncTests(unittest.TestCase):
@@ -262,14 +268,14 @@ class SyncTests(unittest.TestCase):
                          Y.order_lines(self.Client(['FATAL']), at('2026-12-01T08:00:00Z'), at('2026-12-03T08:00:00Z'))[1])
 
 
-NOW = datetime(2026, 12, 3, 14, 0, tzinfo=timezone.utc)          # 9am New York, Dec 3; "yesterday" is Dec 2
+NOW = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)          # noon New York, Dec 3; "yesterday" is Dec 2
 
 
 class ProfitAgentTests(unittest.TestCase):
-    """The agent sends the profit email to profit_to only, never on part of the data."""
+    """The agent sends yesterday's profit email to profit_to only, and never until it is complete."""
 
     def setUp(self):
-        self.store, self.sent, self.windows = {}, [], []
+        self.store, self.sent, self.windows, self.asked = {}, [], [], []
         self.cost_problem = ''
         self.store['snapshot'] = {'listings': [[sku, asin, 'Active', 'AMAZON_NA', 'Test shirt']
                                                for sku, asin in ASIN.items()]}
@@ -277,9 +283,9 @@ class ProfitAgentTests(unittest.TestCase):
             'client': lambda: object(), 'store_get': self.store.get, 'store_put': self.store.__setitem__,
             'send_email': self._send, 'stock_rows': lambda: [], 'prepack_resolver': lambda: (lambda b: {}),
             'meta_for': lambda b: {}, 'catalog': lambda client, asins: {a: {'parent': PARENT.get(a, '')} for a in asins},
-            'order_lines': lambda client, start, end, tz: (lines(), []),
-            'finance_events': self._events,
-            'unit_costs': lambda bases: ({'AMNAZZ901SLS': 12.0, 'AMUSZZ902RFB': 8.0}, self.cost_problem)})
+            'order_lines': self._orders, 'finance_events': self._events,
+            'unit_costs': lambda bases: ({'AMNAZZ901SLS': 12.0, 'AMUSZZ902RFB': 8.0}, self.cost_problem),
+            'ads_for': lambda day, parent_of: ({'B0ZZPA': 3.0, 'B0ZZPB': 1.5}, '')})
         self.agent.update_settings({'david': OWNER, 'approvers': [OWNER], 'watchers': [HELPER],
                                     'profit_to': f'{OWNER}, {PARTNER}', 'profit_daily': 'true'})
 
@@ -287,27 +293,36 @@ class ProfitAgentTests(unittest.TestCase):
         self.sent.append({'to': to, 'subject': subject, 'html': html, 'cc': cc})
         return True, 'ok'
 
+    def _orders(self, client, start, end, tz):
+        self.asked.append((start, end))
+        return lines(), []
+
     def _events(self, client, after, before):
         self.windows.append((after, before))
-        if after == at('2026-12-01T08:00:00Z'):                     # the month so far
+        if after == at('2026-12-02T08:00:00Z'):                     # the day itself
             return {F.SHIPMENTS: [shipment('O1', A_M, 2, 69.98, 10.5, 10.8, posted='2026-12-02T10:00:00Z')],
                     'RefundEventList': [refund('O1', A_M, 1, 34.99, 5.25, 1.05, '2026-12-02T12:00:00Z')],
-                    'ServiceFeeEventList': [{'FeeList': [fee('FBAStorageFee', -50.0)]}]}, []
-        if before == at('2026-12-01T08:00:00Z'):                    # the 30 days before, for fee rates
+                    'ServiceFeeEventList': [{'FeeList': [fee('FBAInboundTransportationFee', -50.0)]}]}, []
+        if before == at('2026-12-02T08:00:00Z'):                    # the 30 days before, for fee rates
             return {F.SHIPMENTS: [shipment('OLD', A_M, 1, 34.99, 5.25, 5.4, posted='2026-11-20T10:00:00Z')]}, []
         return {}, []
 
-    def test_it_goes_to_the_profit_list_only_and_nobody_is_copied(self):
+    def test_it_goes_to_the_profit_list_only_for_the_day_before_only(self):
         out = self.agent.profit_report(now=NOW)
-        self.assertEqual(('sent', '2026-12-02'), (out['status'], out['day']))
+        self.assertEqual(('sent', '2026-12-02', []), (out['status'], out['day'], out['held_for']))
         (mail,) = self.sent
         self.assertEqual(([OWNER, PARTNER], None), (mail['to'], mail['cc']))        # the watchers never see profit
         self.assertTrue(mail['subject'].startswith('Amazon profit Wed Dec 2: '))
         self.assertNotIn('>O1<', mail['html'])
-        # the month window, the one after the day, and the 30 days before a young month for fee rates
-        self.assertEqual([(at('2026-11-03T08:00:00Z'), at('2026-12-01T08:00:00Z')),
-                          (at('2026-12-01T08:00:00Z'), at('2026-12-03T08:00:00Z')),
+        self.assertNotIn('Month to date', mail['html'])
+        # only Dec 2's orders are reported (O2 and O3); the 6 days before it only price pending orders
+        self.assertEqual((2, 4.5), (out['yesterday']['units'], out['yesterday']['ads']))
+        self.assertEqual([(at('2026-11-26T08:00:00Z'), at('2026-12-03T08:00:00Z'))], self.asked)
+        # the 30 days before the day, the day itself, and after it
+        self.assertEqual([(at('2026-11-03T08:00:00Z'), at('2026-12-02T08:00:00Z')),
+                          (at('2026-12-02T08:00:00Z'), at('2026-12-03T08:00:00Z')),
                           (at('2026-12-03T08:00:00Z'), NOW - timedelta(minutes=3))], self.windows)
+        self.assertEqual({'Inbound shipping and placement': -50.0}, out['account'])
         self.assertEqual('already_sent', self.agent.profit_report(now=NOW + timedelta(hours=1))['status'])
         self.assertFalse(self.agent.profit_due(NOW + timedelta(hours=3)))
         kept = self.agent.profit_last()
@@ -315,7 +330,20 @@ class ProfitAgentTests(unittest.TestCase):
         self.assertNotIn("'O1'", repr(kept))                                         # no order numbers kept
         # the log (on the status page, which every approver can read) carries no dollar figures
         self.assertFalse([e for e in self.store['state']['log'] if '$' in e['detail']])
-        self.assertNotIn('profit', {k for k in self.store['state']['profit'] if k not in ('day', 'sent', 'at', 'tried')})
+
+    def test_it_is_held_until_ad_spend_is_connected(self):
+        self.agent.d.pop('ads_for')
+        out = self.agent.profit_report(now=NOW)
+        self.assertEqual(('held', []), (out['status'], self.sent))
+        self.assertIn('ad spend is not connected yet (the Amazon Ads API)', out['held_for'])
+        self.assertIn('not connected', self.agent.profit_last()['html'])
+        self.assertEqual('sent', self.agent.profit_report(now=NOW + timedelta(hours=2), force=True)['status'])
+
+    def test_a_unit_with_no_cost_holds_it_and_names_the_style(self):
+        self.agent.d['unit_costs'] = lambda bases: ({'AMNAZZ901SLS': 12.0}, '')
+        out = self.agent.profit_report(now=NOW)
+        self.assertEqual('held', out['status'])
+        self.assertIn('1 units have no cost in the P&L (AMUSZZ902RFB)', out['held_for'])
 
     def test_a_dry_run_sends_nothing_and_is_kept_for_a_look(self):
         out = self.agent.profit_report(now=NOW, dry_run=True)
@@ -325,7 +353,7 @@ class ProfitAgentTests(unittest.TestCase):
 
     def test_part_of_the_data_is_never_sent_and_the_third_try_sends_one_note(self):
         self.cost_problem = 'the P&L costs are still loading'
-        self.assertEqual('incomplete', self.agent.profit_report(now=NOW)['status'])
+        self.assertEqual('held', self.agent.profit_report(now=NOW)['status'])
         self.assertFalse(self.agent.profit_due(NOW + timedelta(hours=1)))
         self.assertTrue(self.agent.profit_due(NOW + timedelta(hours=2)))
         self.agent.profit_report(now=NOW + timedelta(hours=2))
@@ -335,11 +363,11 @@ class ProfitAgentTests(unittest.TestCase):
         self.cost_problem = ''
         self.assertEqual('sent', self.agent.profit_report(now=NOW + timedelta(hours=6))['status'])
 
-    def test_it_is_off_until_switched_on_and_runs_from_8am_new_york(self):
+    def test_it_is_off_until_switched_on_and_runs_from_11am_new_york(self):
         self.agent.update_settings({'profit_daily': False})
         self.assertFalse(self.agent.profit_due(NOW))
         self.agent.update_settings({'profit_daily': True})
-        self.assertFalse(self.agent.profit_due(datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)))   # 7am NY
+        self.assertFalse(self.agent.profit_due(datetime(2026, 12, 3, 15, 30, tzinfo=timezone.utc)))  # 10:30am NY
         self.assertTrue(self.agent.profit_due(NOW))
         self.assertFalse(self.agent.profit_due(datetime(2026, 12, 4, 1, 30, tzinfo=timezone.utc)))   # 8:30pm NY
         self.agent.update_settings({'profit_to': []})

@@ -157,7 +157,7 @@ def build(lines, shipped, estimate, price_of, refunds, asin_of, parent_of, cost_
         if g is None:
             g = groups[p] = {'asin': p, 'units': 0, 'sales': 0.0, 'sales_est': 0.0, 'promo': 0.0, 'fees': 0.0,
                              'fees_est': 0.0, 'refunds': 0.0, 'refund_units': 0, 'cogs': 0.0, 'no_cost_units': 0,
-                             'no_fee_units': 0, 'styles': {}, 'brands': {}}
+                             'no_fee_units': 0, 'styles': {}, 'brands': {}, 'no_cost_styles': set()}
         g['styles'].setdefault(style_of(sku), 0)
         return g
     for ln in lines:
@@ -189,6 +189,7 @@ def build(lines, shipped, estimate, price_of, refunds, asin_of, parent_of, cost_
             g['cogs'] += float(cost) * units
         else:
             g['no_cost_units'] += units
+            g['no_cost_styles'].add(style_of(ln['sku']))
         b = R.brand_of(ln['sku'])
         g['brands'][b] = g['brands'].get(b, 0.0) + sales + units
     for sku, r in (refunds or {}).items():
@@ -201,7 +202,9 @@ def build(lines, shipped, estimate, price_of, refunds, asin_of, parent_of, cost_
     for g in groups.values():
         ad = None if ads is None else float(ads.get(g['asin'], 0.0))
         profit = g['sales'] - g['promo'] - g['fees'] - g['refunds'] - (ad or 0.0) - g['cogs']
-        row = {k: (round(v, 2) if isinstance(v, float) else v) for k, v in g.items() if k not in ('styles', 'brands')}
+        row = {k: (round(v, 2) if isinstance(v, float) else v) for k, v in g.items()
+               if k not in ('styles', 'brands', 'no_cost_styles')}
+        row['no_cost_styles'] = sorted(g['no_cost_styles'])
         row.update(brand=max(g['brands'], key=lambda b: g['brands'][b]) if g['brands'] else 'Other',
                    styles=sorted(g['styles'], key=lambda x: (-g['styles'][x], x)),     # best sellers first
                    ads=None if ad is None else round(ad, 2), profit=round(profit, 2),
@@ -216,6 +219,7 @@ def build(lines, shipped, estimate, price_of, refunds, asin_of, parent_of, cost_
     totals['ads'] = None if ads is None else round(sum(r['ads'] or 0.0 for r in rows), 2)
     totals['margin'] = round(totals['profit'] / totals['sales'], 4) if totals['sales'] else None
     totals['listings'] = len(rows)
+    totals['no_cost_styles'] = sorted({st for r in rows for st in r['no_cost_styles']})
     return {'rows': rows, 'totals': totals}
 
 
@@ -237,107 +241,91 @@ def _day_text(day):
     return f'{day:%a %b} {day.day}'
 
 
-def email(day, yday, mtd, account=None, notes=None):
-    """(subject, html). day: the Pacific date "yesterday" covers; yday and mtd: build() results for
-    that day and for the month up to it; account: {label: dollars} booked this month that no listing
-    carries (negative = a cost). Money in whole dollars."""
+def email(day, yday, account=None, notes=None):
+    """(subject, html) for one day (David, Dec 3 2026: "it should ... show the day before only", "done by
+    parent ASIN"): one row per parent ASIN, grouped by brand. day: the Pacific date; yday: build() for
+    that day; account: {label: dollars} Amazon booked that day that no listing carries (negative = a
+    cost). The ad spend column is always there; until the Ads API is connected it says so."""
     e = _html.escape
     account = {k: v for k, v in (account or {}).items() if abs(v) >= 0.5}
-    t, m = yday['totals'], mtd['totals']
+    t = yday['totals']
+    ads_on = t.get('ads') is not None
     acct = round(sum(account.values()), 2)
-    after = round(m['profit'] + acct, 2)
-    subject = (f"Amazon profit {_day_text(day)}: {_money(t['sales'])} sales, {_money(t['profit'])} profit "
-               f"(month to date {_money(after)})")
+    after = round(t['profit'] + acct, 2)
+    subject = f"Amazon profit {_day_text(day)}: {_money(t['sales'])} sales, {_money(t['profit'])} profit"
     cell = 'padding:5px 9px;border-bottom:1px solid #e5e7eb;vertical-align:top'
     num = cell + ';text-align:right;white-space:nowrap'
     head = 'padding:6px 9px;background:#ADD8E6;text-align:left;white-space:nowrap'
     headr = head + ';text-align:right'
     band = 'padding:6px 9px;background:#1F3864;color:#ffffff;font-weight:bold'
     red = ';color:#b91c1c'
-    ads_on = mtd['totals'].get('ads') is not None
-    first = day.replace(day=1)
-    span = _day_text(first) if first == day else f'{first:%b} {first.day} to {day.day}'
+    grey = ';color:#6b7280'
 
     def money_td(v, profit=False):
         style = num + (red if profit and v is not None and v < -0.5 else '')
         return f'<td style="{style}">{e(_money(v))}</td>'
+    ads_cell = (lambda v: money_td(v)) if ads_on else (lambda v: f'<td style="{num}{grey}">not connected</td>')
 
     # the summary reads like a statement: sales, then each cost as a minus, then profit
-    lines = [('Sales', t['sales'], m['sales'], False), ('Units', t['units'], m['units'], None),
-             ('Promotions', -t['promo'], -m['promo'], False), ('Amazon fees', -t['fees'], -m['fees'], False),
-             ('Refunds', -t['refunds'], -m['refunds'], False)]
-    if ads_on:
-        lines.append(('Ad spend', -(t['ads'] or 0.0), -(m['ads'] or 0.0), False))
-    lines += [('Cost of goods', -t['cogs'], -m['cogs'], False), ('Profit', t['profit'], m['profit'], True)]
     summary = (f'<table style="border-collapse:collapse;margin:4px 0 6px"><tr><th style="{head}"></th>'
-               f'<th style="{headr}">{e(_day_text(day))}</th><th style="{headr}">Month to date ({e(span)})</th></tr>')
-    for label, a, b, profit in lines:
-        if profit is None:
-            summary += (f'<tr><td style="{cell}">{label}</td><td style="{num}">{a:,}</td>'
-                        f'<td style="{num}">{b:,}</td></tr>')
-        else:
-            lab = f'<b>{label}</b>' if profit else label
-            summary += f'<tr><td style="{cell}">{lab}</td>{money_td(a, profit)}{money_td(b, profit)}</tr>'
-    summary += (f'<tr><td style="{cell}">Margin</td><td style="{num}">{_pct(t["margin"])}</td>'
-                f'<td style="{num}">{_pct(m["margin"])}</td></tr>')
+               f'<th style="{headr}">{e(_day_text(day))}</th></tr>')
+    summary += f'<tr><td style="{cell}">Sales</td>{money_td(t["sales"])}</tr>'
+    summary += f'<tr><td style="{cell}">Units</td><td style="{num}">{t["units"]:,}</td></tr>'
+    for label, v in (('Promotions', t['promo']), ('Amazon fees', t['fees']), ('Refunds', t['refunds'])):
+        summary += f'<tr><td style="{cell}">{label}</td>{money_td(-v)}</tr>'
+    summary += (f'<tr><td style="{cell}">Ad spend</td>' + (money_td(-(t['ads'] or 0.0)) if ads_on else
+                f'<td style="{num}{grey}">not connected</td>') + '</tr>')
+    summary += f'<tr><td style="{cell}">Cost of goods</td>{money_td(-t["cogs"])}</tr>'
+    summary += f'<tr><td style="{cell}"><b>Profit</b></td>{money_td(t["profit"], True)}</tr>'
+    summary += f'<tr><td style="{cell}">Margin</td><td style="{num}">{_pct(t["margin"])}</td></tr>'
     if account:
         for label, v in sorted(account.items(), key=lambda kv: kv[1]):
-            summary += (f'<tr><td style="{cell};color:#4b5563">{e(label)} (whole account)</td><td style="{num}"></td>'
-                        f'<td style="{num};color:#4b5563">{e(_money(v))}</td></tr>')
-        summary += (f'<tr><td style="{cell}"><b>Profit after account costs</b></td><td style="{num}"></td>'
-                    f'{money_td(after, True)}</tr>')
+            summary += (f'<tr><td style="{cell}{grey}">{e(label)} (whole account)</td>'
+                        f'<td style="{num}{grey}">{e(_money(v))}</td></tr>')
+        summary += f'<tr><td style="{cell}"><b>Profit after account charges</b></td>{money_td(after, True)}</tr>'
     summary += '</table>'
 
-    cols = ['Listing', 'Units', 'Sales', 'Promos', 'Fees', 'Refunds'] + (['Ad spend'] if ads_on else []) + \
-           ['Cost', 'Profit', 'Margin']
-
-    def table(period):
-        rows = [r for r in period['rows'] if r['units'] or r['sales'] or r['refunds']]
-        if not rows:
-            return '<p style="margin:0 0 10px;color:#4b5563">No orders.</p>'
-        h = ''.join(f'<th style="{head if c == "Listing" else headr}">{e(c)}</th>' for c in cols)
+    cols = ['Parent ASIN', 'Units', 'Sales', 'Promos', 'Fees', 'Refunds', 'Ad spend', 'Cost', 'Profit', 'Margin']
+    rows = [r for r in yday['rows'] if r['units'] or r['sales'] or r['refunds']]
+    if rows:
+        h = ''.join(f'<th style="{head if c == "Parent ASIN" else headr}">{e(c)}</th>' for c in cols)
         body, brand = '', None
         for r in rows:
             if r['brand'] != brand:
                 brand = r['brand']
                 body += f'<tr><td colspan="{len(cols)}" style="{band}">{e(brand)}</td></tr>'
-            styles = r['styles'][:2]
-            more = len(r['styles']) - len(styles)
-            label = e(', '.join(styles) + (f' +{more}' if more > 0 else ''))
-            label += f'<br><span style="color:#6b7280;font-size:12px">{e(r["asin"])}</span>'
+            asin = e(r['asin'])
+            label = (f'<a href="https://www.amazon.com/dp/{asin}" style="color:#1d4ed8">{asin}</a>'
+                     if len(r['asin']) == 10 and r['asin'].startswith('B0') else asin)
             cost = _money(r['cogs']) + ('*' if r['no_cost_units'] else '')
             body += (f'<tr><td style="{cell}">{label}</td><td style="{num}">{r["units"]:,}</td>{money_td(r["sales"])}'
-                     f'{money_td(r["promo"])}{money_td(r["fees"])}{money_td(r["refunds"])}'
-                     + (money_td(r['ads']) if ads_on else '') +
+                     f'{money_td(r["promo"])}{money_td(r["fees"])}{money_td(r["refunds"])}{ads_cell(r["ads"])}'
                      f'<td style="{num}">{e(cost)}</td>{money_td(r["profit"], True)}'
                      f'<td style="{num}">{_pct(r["margin"])}</td></tr>')
-        return f'<table style="border-collapse:collapse"><tr>{h}</tr>{body}</table>'
+        table = f'<table style="border-collapse:collapse"><tr>{h}</tr>{body}</table>'
+    else:
+        table = '<p style="margin:0 0 10px;color:#4b5563">No orders.</p>'
 
-    p = 'margin:0 0 10px'
-    body = [summary]
     say = []
-    if t['fees_est'] or m['fees_est']:
-        say.append(f"{_money(t['fees_est'])} of yesterday's fees and {_money(m['fees_est'])} of the month's are "
-                   "estimates: orders Amazon has not charged yet, at each listing's own recent fees.")
-    if t['sales_est'] or m['sales_est']:
-        say.append(f"{_money(t['sales_est'])} of yesterday's sales ({_money(m['sales_est'])} this month) are orders "
-                   "still pending payment, at the listing's average price.")
-    if m['no_cost_units']:
-        say.append(f"{m['no_cost_units']:,} units this month have no cost in the P&L (marked *), so their profit "
-                   "leaves cost out.")
+    if t['fees_est']:
+        say.append(f"{_money(t['fees_est'])} of the fees are on orders Amazon has not charged yet, at each listing's "
+                   "own fee per unit from its latest real charges.")
+    if t['sales_est']:
+        say.append(f"{_money(t['sales_est'])} of the sales are orders still pending payment, at the listing's price.")
+    if t['no_cost_units']:
+        say.append(f"{t['no_cost_units']:,} units have no cost in the P&L (marked *): "
+                   + ', '.join(t.get('no_cost_styles') or []) + '.')
     if not ads_on:
-        say.append('Ad spend by listing starts once Amazon approves the Ads API connection. Until then the month '
-                   'shows the ads Amazon billed with the other account costs.')
+        say.append('Ad spend by parent ASIN starts once Amazon approves the Ads API connection.')
     say += [n for n in (notes or []) if n]
-    body += [f'<p style="{p};color:#4b5563;font-size:13px">{e(s)}</p>' for s in say]
-    body.append(f'<p style="margin:16px 0 6px;font-size:15px"><b>{e(_day_text(day))} by listing</b></p>')
-    body.append(table(yday))
-    body.append(f'<p style="margin:16px 0 6px;font-size:15px"><b>Month to date by listing</b> ({e(span)})</p>')
-    body.append(table(mtd))
-    body.append('<p style="margin:16px 0 0;color:#4b5563;font-size:13px">Days run midnight to midnight Pacific time, '
-                'like Seller Central. Sales are the item prices on Amazon\'s orders (as MRP shows them). Fees are '
-                'what Amazon charged when it shipped each order. Refunds are counted on the day Amazon booked them, '
-                'less the fees it gave back; a returned shirt that goes back on sale is not added back. Cost is the '
-                "P&L's landed cost per unit for each style. This goes only to the people it is addressed to.</p>")
+    p = 'margin:0 0 10px;color:#4b5563;font-size:13px'
+    body = [summary] + [f'<p style="{p}">{e(x)}</p>' for x in say]
+    body.append(f'<p style="margin:16px 0 6px;font-size:15px"><b>{e(_day_text(day))} by parent ASIN</b></p>')
+    body.append(table)
+    body.append('<p style="margin:16px 0 0;color:#4b5563;font-size:13px">The day runs midnight to midnight Pacific '
+                "time, like Seller Central. Sales are the item prices on Amazon's orders (as MRP shows them). Fees "
+                'are what Amazon charged when it shipped each order. Refunds are counted on the day Amazon booked '
+                "them, less the fees it gave back. Cost is the P&L's landed cost per unit for each style. This goes "
+                'only to the people it is addressed to.</p>')
     return subject, ('<div style="font-family:Calibri,Arial,sans-serif;font-size:14px;color:#111827;max-width:1000px">'
                      + ''.join(body) + '</div>')

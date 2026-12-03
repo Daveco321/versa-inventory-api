@@ -26738,7 +26738,8 @@ try:
             try:
                 res = _amazon_agent.profit_report(day=day, dry_run=dry_run, force=force)
                 _amz_job['last'] = {'profit': True, 'dry_run': dry_run,
-                                    'result': {k: res.get(k) for k in ('status', 'day', 'detail', 'problems')},
+                                    'result': {k: res.get(k) for k in ('status', 'day', 'detail', 'problems',
+                                                                       'held_for')},
                                     'at': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')}
             except Exception as e:
                 _amz_job['last'] = {'profit': True, 'dry_run': dry_run, 'error': f'{type(e).__name__}: {e}'[:400]}

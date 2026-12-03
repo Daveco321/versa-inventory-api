@@ -88,7 +88,7 @@ DEFAULT_SETTINGS = {
     'production_rules': {},      # overrides for amazon_production.DEFAULTS
     'profit_daily': False,       # the daily profit email (Dec 3 2026): on once David has seen a preview
     'profit_to': [],             # who gets it; nobody is copied (the watchers do not see profit)
-    'profit_hour': 8,            # from 8am New York, every day, for yesterday (Pacific, like Seller Central)
+    'profit_hour': 11,           # from 11am New York, every day, for yesterday only (Pacific, like Seller Central)
 }
 SALES_MONTHS = 'sales_months'    # {'months': {'YYYY-MM': {seller SKU: units}}, 'fetched': {'YYYY-MM': iso}}
 ASIN_PARENTS = 'asin_parents'    # {ASIN: parent ASIN, '' for a standalone listing}
@@ -905,11 +905,13 @@ class Agent:
         return not (last.get('tried') and now - _parse(last['tried']) < timedelta(hours=2))
 
     def profit_report(self, day=None, now=None, dry_run=False, force=False):
-        """Yesterday's Amazon profit and the month so far, by brand and parent listing, to profit_to
-        only (the people David chose; nobody copied). Reads Amazon's orders report, its finance events and
-        the P&L's landed cost per style. dry_run: built and kept for a look, not sent. Never sent on
-        part of the data: it tries again in 2 hours, and the third failed try of a day sends one
-        short note instead. day: a date (default yesterday, Pacific)."""
+        """Yesterday's Amazon profit by parent ASIN (David, Dec 3 2026: "done by parent ASIN", "show the
+        day before only", "only go out at 11am"), to profit_to only (the people David chose; nobody copied).
+        Reads Amazon's orders report, its finance events, the ad spend (dep 'ads_for', the Ads API) and the
+        P&L's landed cost per style. Held, never sent, until it is complete ("these should not go out until
+        its 100% accurate"): ad spend connected, a cost for every unit, everything read. It tries again in 2
+        hours and the third held try of a day sends one short note. dry_run: built and kept for a look, not
+        sent. force (an admin): sent even when held. day: a date (default yesterday, Pacific)."""
         now = _now(now)
         client = self.d['client']()
         if client is None:
@@ -931,21 +933,19 @@ class Agent:
                 pr['tried'] = _iso(now)
             self._log(st, now, 'profit_started', f"{day}: {'dry run' if dry_run else 'to send'}")
             self._save(st)
-        first = day.replace(day=1)
-        m_start, _x = PF.day_window(first, tz)
         d_start, d_end = PF.day_window(day, tz)
         problems = []
-        lines, probs = self.d.get('order_lines', Y.order_lines)(client, m_start, d_end, tz)
+        # the day's orders, plus the 6 days before it so an order still pending payment can take its
+        # listing's price; only the day itself is reported (David, Dec 3 2026: "the day before only")
+        lines, probs = self.d.get('order_lines', Y.order_lines)(client, d_start - timedelta(days=6), d_end, tz)
         problems += probs
-        # finance events: the month up to the day's end; after it, for orders Amazon charged since;
-        # and the 30 days before the month when the month is young, so every listing has fee rates
-        windows = [('month', m_start, d_end)]
+        # finance events: the 30 days before the day (each listing's real fees), the day itself (its
+        # refunds and account charges; service fees carry no date, so they need their own window), and
+        # after it (the day's orders Amazon has charged since)
+        windows = [('history', d_end - timedelta(days=30), d_start), ('day', d_start, d_end)]
         upto = now - timedelta(minutes=3)
         if upto > d_end:
             windows.append(('after', d_end, upto))
-        fee_from = d_end - timedelta(days=30)
-        if fee_from < m_start:
-            windows.insert(0, ('before', fee_from, m_start))
         evs = {}
         for name, a, b in windows:
             got, probs = self.d.get('finance_events', F.events)(client, a, b)
@@ -961,15 +961,15 @@ class Agent:
                 x = model.setdefault(k, {'principal': 0.0, 'commission': 0.0, 'other': 0.0, 'qty': 0})
                 for f in x:
                     x[f] += v[f]
-        month_evs = evs.get('month') or {}
-        refunds_month = F.refunds(month_evs, m_start, d_end)
-        refunds_day = F.refunds(month_evs, d_start, d_end)
-        account, not_counted = F.account_costs(month_evs, m_start, d_end)
+        day_evs = evs.get('day') or {}
+        refunds_day = F.refunds(day_evs, d_start, d_end)
+        account, not_counted = F.account_costs(day_evs, d_start, d_end)
+        day_lines = [ln for ln in lines if ln['day'] == day]
         snap = self.d['store_get'](SNAPSHOT) or {}
         asin_of = {str(r[0]): str(r[1]).upper() for r in snap.get('listings') or [] if len(r) > 1 and r[1]}
         asins = set(asin_of.values()) | {ln['asin'] for ln in lines if ln['asin']}
         parents = self._asin_parents(client, sorted(asins), problems)
-        bases = sorted({PF.style_of(ln['sku']) for ln in lines} | {PF.style_of(x) for x in refunds_month})
+        bases = sorted({PF.style_of(ln['sku']) for ln in day_lines} | {PF.style_of(x) for x in refunds_day})
         try:
             costs, why = (self.d.get('unit_costs') or (lambda _b: ({}, 'the P&L costs are not connected')))(bases)
         except Exception as e:
@@ -981,9 +981,18 @@ class Agent:
 
         def parent_of(asin):
             return parents.get(str(asin).upper(), '')
-        month = PF.build(lines, shipped, estimate, price_of, refunds_month, asin_of.get, parent_of, costs.get)
-        yday = PF.build([ln for ln in lines if ln['day'] == day], shipped, estimate, price_of, refunds_day,
-                        asin_of.get, parent_of, costs.get)
+        # ad spend by parent ASIN from the Amazon Ads API (dep 'ads_for'); None until it is connected
+        ads = None
+        if self.d.get('ads_for'):
+            try:
+                ads, why = self.d['ads_for'](day, parent_of)
+                if why:
+                    problems.append(why)
+            except Exception as e:
+                ads = None
+                problems.append(f'ad spend: {e}')
+        yday = PF.build(day_lines, shipped, estimate, price_of, refunds_day, asin_of.get, parent_of, costs.get,
+                        ads=ads)
         notes = []
         if not_counted:
             notes.append('Not counted yet (other kinds of Amazon money): ' + ', '.join(
@@ -991,13 +1000,22 @@ class Agent:
                 for k, n in sorted(not_counted.items())) + '.')
         if problems:
             notes.append('Not everything could be read, so some numbers may be wrong: ' + '; '.join(problems[:3]))
-        subject, html = PF.email(day, yday, month, account, notes)
+        subject, html = PF.email(day, yday, account, notes)
+        # held, never sent, until it is complete (David, Dec 3 2026: "these should not go out until its
+        # 100% accurate"): ad spend connected, a P&L cost for every unit, and everything read
+        held = list(problems)
+        if ads is None:
+            held.append('ad spend is not connected yet (the Amazon Ads API)')
+        if yday['totals']['no_cost_units']:
+            held.append(f"{yday['totals']['no_cost_units']} units have no cost in the P&L ("
+                        + ', '.join(yday['totals']['no_cost_styles'][:8]) + ')')
+        if yday['totals']['no_fee_units']:
+            held.append(f"{yday['totals']['no_fee_units']} units have no Amazon fee to go on")
         out = {'status': 'dry_run', 'day': day.isoformat(), 'at': _iso(now), 'problems': problems[:10],
-               'yesterday': yday['totals'], 'month': month['totals'], 'account': account,
-               'not_counted': not_counted, 'subject': subject}
+               'held_for': held[:10], 'yesterday': yday['totals'], 'account': account, 'not_counted': not_counted,
+               'subject': subject}
         # kept encrypted for an admin's look (any worker, any restart); never the order numbers
-        self.d['store_put'](PROFIT_PREVIEW, dict(out, html=html, rows={'yesterday': yday['rows'],
-                                                                        'month': month['rows']}))
+        self.d['store_put'](PROFIT_PREVIEW, dict(out, html=html, rows={'yesterday': yday['rows']}))
         if dry_run:
             with self._exclusive(600):
                 st = self._state()
@@ -1005,19 +1023,18 @@ class Agent:
                 self._log(st, now, 'profit_preview', f'{day}: built, not sent')
                 self._save(st)
             return out
-        if problems and not force:
+        if held and not force:
             with self._exclusive(600):
                 st = self._state()
                 pr = st.setdefault('profit', {'day': day.isoformat()})
                 pr['incomplete'] = int(pr.get('incomplete') or 0) + 1
-                self._log(st, now, 'profit_incomplete', '; '.join(problems[:3]))
+                self._log(st, now, 'profit_held', '; '.join(held[:3]))
                 if pr['incomplete'] == 3 and s.get('profit_to'):
                     self._email(s['profit_to'][:1], f'Amazon profit {day}: not sent yet',
-                                '<p>Yesterday\'s Amazon profit email could not read everything it needs, so I did '
-                                f"not send it: {_esc('; '.join(problems[:3]))}. I keep trying every 2 hours until "
-                                '8pm.</p>')
+                                '<p>Yesterday\'s Amazon profit email is not complete, so I did not send it: '
+                                f"{_esc('; '.join(held[:3]))}. I keep trying every 2 hours until 8pm.</p>")
                 self._save(st)
-            return dict(out, status='incomplete', detail='; '.join(problems[:3]))
+            return dict(out, status='held', detail='; '.join(held[:3]))
         ok, detail = self._email(list(s.get('profit_to') or []), subject, html)
         with self._exclusive(600):
             st = self._state()
