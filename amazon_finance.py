@@ -33,7 +33,9 @@ REFUND_LISTS = ('RefundEventList', 'GuaranteeClaimEventList', 'ChargebackEventLi
 # lists account_costs() turns into dollars; any other list Amazon sends is counted and named instead
 _ACCOUNT_LISTS = ('ServiceFeeEventList', 'ProductAdsPaymentEventList', 'CouponPaymentEventList',
                   'SellerDealPaymentEventList', 'RemovalShipmentEventList', 'AdjustmentEventList')
-_KNOWN = set(_ACCOUNT_LISTS) | set(REFUND_LISTS) | {SHIPMENTS}
+# tax corrections: left out like every tax (Amazon collects and pays sales tax)
+_TAX_LISTS = ('RetrochargeEventList', 'TaxWithholdingEventList')
+_KNOWN = set(_ACCOUNT_LISTS) | set(REFUND_LISTS) | set(_TAX_LISTS) | {SHIPMENTS}
 
 
 def _amt(c):

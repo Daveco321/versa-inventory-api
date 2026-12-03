@@ -100,11 +100,12 @@ class FinanceTests(unittest.TestCase):
                                                'baseValue': money(999.0)}],
                'AdjustmentEventList': [{'PostedDate': '2026-12-02T09:00:00Z', 'AdjustmentType': 'FBAInventoryReimbursement',
                                         'AdjustmentAmount': money(40.0)}],
-               'RetrochargeEventList': [{'PostedDate': '2026-12-02T09:00:00Z'}]}
+               'RetrochargeEventList': [{'PostedDate': '2026-12-02T09:00:00Z'}],          # a tax correction: out
+               'NewKindOfEventList': [{'PostedDate': '2026-12-02T09:00:00Z'}]}
         costs, skipped = F.account_costs(evs, at('2026-12-01T08:00:00Z'), at('2026-12-03T08:00:00Z'))
         self.assertEqual({'FBA storage': -120.0, 'Seller subscription': -39.99, 'Inbound shipping and placement': -60.0,
                           'Ads billed by Amazon': -250.0, 'Reimbursements and adjustments': 40.0}, costs)
-        self.assertEqual({'RetrochargeEventList': 1}, skipped)
+        self.assertEqual({'NewKindOfEventList': 1}, skipped)
 
     def test_events_follow_next_token_and_a_failed_page_is_named(self):
         class Client:

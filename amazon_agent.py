@@ -986,8 +986,9 @@ class Agent:
                         asin_of.get, parent_of, costs.get)
         notes = []
         if not_counted:
-            notes.append('Not counted yet (new kinds of Amazon money): '
-                         + ', '.join(f'{n} {k}' for k, n in sorted(not_counted.items())) + '.')
+            notes.append('Not counted yet (other kinds of Amazon money): ' + ', '.join(
+                f"{n} {re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', k.replace('EventList', '')).lower()}"
+                for k, n in sorted(not_counted.items())) + '.')
         if problems:
             notes.append('Not everything could be read, so some numbers may be wrong: ' + '; '.join(problems[:3]))
         subject, html = PF.email(day, yday, month, account, notes)
