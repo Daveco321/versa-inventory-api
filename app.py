@@ -26580,6 +26580,29 @@ try:
             except (TypeError, ValueError, IndexError):
                 v = 0.0
             return v if v > 0 else 0.0
+        # a style the style table lacks (no stock, production or orders right now) is priced the way the Cost
+        # Glossary prices any style number: brand, fabric, fit, sleeve and pattern against the cost book, its
+        # combined price else its factory ladder, landed (David, Dec 3 2026: "you definetly have 95/5 poly
+        # spandex fabric cost... same with the rest")
+        try:
+            ci = svc._quote_index(key) if eng is not None else None
+        except Exception as e:
+            print(f'[Amazon] P&L cost index: {type(e).__name__}: {e}', flush=True)
+            ci = None
+
+        def quoted(b):
+            if ci is None:
+                return 0.0
+            try:
+                one = svc._quote_one(eng, ci, b, None, None)
+            except Exception:
+                return 0.0
+            best = one.get('combined') or one.get('ladder') or (one.get('manualRefs') or [None])[0]
+            try:
+                v = float(((best or {}).get('landed') or {}).get('landedU') or 0)
+            except (TypeError, ValueError):
+                v = 0.0
+            return v if v > 0 else 0.0
         # a listing-only style (AMNASU201WH1, Dec 3 2026) takes the same shirt's cost: the styles with its
         # 9-character serial and the same sleeve length (short-sleeve fits SS/SR/SB/ST/TB, else long)
         short = ('SS', 'SR', 'SB', 'ST', 'TB')
@@ -26593,7 +26616,7 @@ try:
             row = idx['styles'].get(b)
             if row is None and eng is not None and hasattr(eng, 'base_of'):
                 row = idx['styles'].get(eng.base_of(b))
-            v = landed(row)
+            v = landed(row) or quoted(b)
             if not v and len(b) >= 12:
                 same = [c for is_short, c in by_serial.get(b[:9].upper(), []) if is_short == (b[9:11].upper() in short)]
                 v = sum(same) / len(same) if same else 0.0
