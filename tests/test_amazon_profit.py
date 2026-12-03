@@ -69,6 +69,17 @@ class FinanceTests(unittest.TestCase):
         self.assertEqual({'principal': 69.98, 'other': 0.0, 'fees': -21.3, 'commission': -10.5, 'chargeback': 0.0,
                           'promo': 0.0, 'qty': 2}, {k: round(v, 2) for k, v in m.items()})
 
+    def test_amazon_ca_and_mx_money_is_left_out(self):
+        ca = shipment('O7', A_M, 1, 44.99, 7.65, 6.2)
+        ca['MarketplaceName'] = 'Amazon.ca'
+        us = shipment('O8', A_M, 1, 34.99, 5.25, 5.4)
+        us['MarketplaceName'] = 'Amazon.com'
+        self.assertEqual([('O8', A_M)], list(F.shipped_lines({F.SHIPMENTS: [ca, us]})))
+        self.assertEqual(1, F.fee_model({F.SHIPMENTS: [ca, us]})[A_M]['qty'])
+        mx = refund('O9', A_M, 1, 600.0, 90.0, 18.0, '2026-12-02T12:00:00Z')
+        mx['MarketplaceName'] = 'Amazon.com.mx'
+        self.assertEqual({}, F.refunds({'RefundEventList': [mx]}))
+
     def test_shipping_the_buyer_paid_passes_through_and_never_lowers_the_fees(self):
         # Dec 3 2026: a shipping credit counted without its free-shipping promotion made fees look 14% low
         ev = shipment('O1', A_M, 1, 34.99, 5.25, 5.4)
@@ -169,6 +180,12 @@ class ProfitMathTests(unittest.TestCase):
                                                        got[2]['status']))
         self.assertNotIn('Testville', repr(got))
 
+    def test_only_amazon_com_orders_in_dollars_count(self):
+        rows = [report_row('O1', A_M, 1, 34.99, '2026-12-02T18:00:00+00:00'),
+                report_row('O2', A_M, 1, 47.85, '2026-12-02T18:00:00+00:00', channel='Amazon.ca')]
+        rows.append(dict(report_row('O3', A_M, 1, 600.0, '2026-12-02T18:00:00+00:00'), currency='MXN'))
+        self.assertEqual(['O1'], [ln['order'] for ln in PF.order_lines(rows)])
+
     def test_a_pacific_day_is_its_own_utc_window_across_daylight_saving(self):
         self.assertEqual((at('2026-12-02T08:00:00Z'), at('2026-12-03T08:00:00Z')), PF.day_window(date(2026, 12, 2)))
         self.assertEqual((at('2026-11-01T07:00:00Z'), at('2026-11-02T08:00:00Z')), PF.day_window(date(2026, 11, 1)))
@@ -230,10 +247,12 @@ class ProfitMathTests(unittest.TestCase):
     def test_the_email_is_one_day_one_parent_asin_a_row_and_shows_no_order_numbers(self):
         day = PF.build([ln for ln in lines() if ln['day'] == date(2026, 12, 2)], {}, lambda s, v, u: -(0.15 * v + 5 * u),
                        PF.avg_prices(lines()), {}, ASIN.get, PARENT.get, {'AMNAZZ901SLS': 12.0}.get)
-        subject, html = PF.email(date(2026, 12, 2), day, {'Inbound shipping and placement': -40.0}, ['A test note.'])
+        subject, html = PF.email(date(2026, 12, 2), day, {'Inbound shipping and placement': -40.0,
+                                                          'Reimbursements and adjustments': 10.0}, ['A test note.'])
         self.assertEqual('Amazon profit Wed Dec 2: $55 sales, $20 profit', subject)
-        for text in ('Amazon fees', 'Cost of goods', 'Inbound shipping and placement (whole account)',
-                     'Profit after account charges', 'Ad spend</th>', 'not connected', 'A test note.',
+        for text in ('Amazon fees', 'Cost of goods', 'Reimbursements and adjustments (whole account)',
+                     'Profit after account charges', 'Inbound shipping and placement billed (not in profit)',
+                     'Ad spend</th>', 'not connected', 'A test note.',
                      'Ad spend by parent ASIN starts once Amazon approves', 'Wed Dec 2 by parent ASIN',
                      '>B0ZZPA</td>', 'U.S. Polo Assn.',
                      'units have no cost in the P&amp;L (marked *): AMUSZZ902RFB.'):

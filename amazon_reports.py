@@ -59,8 +59,12 @@ def order_sums(rows):
             continue
         if str(r.get('item-status') or '').strip().lower() == 'cancelled':
             continue
+        # Amazon.com only (Dec 3 2026): Amazon.ca and Amazon.com.mx orders shipped from US stock come
+        # through in their own currency and are not in MRP's US numbers
         channel = str(r.get('sales-channel') or '').strip().lower()
-        if channel and not channel.startswith('amazon.'):
+        if channel and channel != 'amazon.com':
+            continue
+        if str(r.get('currency') or 'USD').strip().upper() not in ('', 'USD'):
             continue
         sku = str(r.get('sku') or '').strip()
         if not sku:

@@ -1025,7 +1025,7 @@ class Agent:
             by_status.setdefault(p, {})
             by_status[p][ln.get('status') or '?'] = by_status[p].get(ln.get('status') or '?', 0) + ln['units']
         diag = {'fee_kinds': F.fee_kinds(evs.get('history') or {}), 'units_by_status': by_status,
-                'fee_preview_skus': len(preview)}
+                'fee_preview_skus': len(preview), 'service_fees_day': F.service_fee_kinds(day_evs)}
         # kept encrypted for an admin's look (any worker, any restart); never the order numbers
         self.d['store_put'](PROFIT_PREVIEW, dict(out, html=html, rows={'yesterday': yday['rows']}, diag=diag))
         if dry_run:

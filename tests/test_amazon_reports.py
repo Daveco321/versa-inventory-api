@@ -29,6 +29,7 @@ class MonthlyReportTests(unittest.TestCase):
                              line('AMNAZZ901SLS-L-FBA', 1, 34.99, status='Cancelled'),       # cancelled: out
                              line('AMUSZZ902RFB-L-FBA', 3, 59.97),
                              line('AMUSZZ902RFB-L-FBA', 1, 19.99, channel='Non-Amazon'),     # another channel: out
+                             line('AMUSZZ902RFB-L-FBA', 1, 27.99, channel='Amazon.ca'),      # Canada: out (US only)
                              line('AMDKZZ903SLS-M', 1, 29.99)])
 
     def test_sales_and_units_by_parent_in_davids_brand_order(self):

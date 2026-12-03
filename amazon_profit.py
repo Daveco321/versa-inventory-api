@@ -85,7 +85,9 @@ def order_lines(rows, tz=None):
         if str(r.get('item-status') or '').strip().lower() == 'cancelled':
             continue
         channel = str(r.get('sales-channel') or '').strip().lower()
-        if channel and not channel.startswith('amazon.'):
+        if channel and channel != 'amazon.com':           # Amazon.com only, in dollars (as MRP's US view)
+            continue
+        if str(r.get('currency') or 'USD').strip().upper() not in ('', 'USD'):
             continue
         sku = str(r.get('sku') or '').strip()
         when = _when(r.get('purchase-date'))
@@ -277,6 +279,10 @@ def email(day, yday, account=None, notes=None):
     cost). The ad spend column is always there; until the Ads API is connected it says so."""
     e = _html.escape
     account = {k: v for k, v in (account or {}).items() if abs(v) >= 0.5}
+    # shipping stock in to Amazon is part of getting the goods there, billed when a shipment goes, so it
+    # stays out of the day's profit and is shown on its own (MRP leaves it out too, Dec 3 2026)
+    inbound = {k: v for k, v in account.items() if k == 'Inbound shipping and placement'}
+    account = {k: v for k, v in account.items() if k not in inbound}
     t = yday['totals']
     ads_on = t.get('ads') is not None
     acct = round(sum(account.values()), 2)
@@ -312,6 +318,9 @@ def email(day, yday, account=None, notes=None):
             summary += (f'<tr><td style="{cell}{grey}">{e(label)} (whole account)</td>'
                         f'<td style="{num}{grey}">{e(_money(v))}</td></tr>')
         summary += f'<tr><td style="{cell}"><b>Profit after account charges</b></td>{money_td(after, True)}</tr>'
+    for label, v in inbound.items():
+        summary += (f'<tr><td style="{cell}{grey}">{e(label)} billed (not in profit)</td>'
+                    f'<td style="{num}{grey}">{e(_money(v))}</td></tr>')
     summary += '</table>'
 
     cols = ['Parent ASIN', 'Units', 'Sales', 'Promos', 'Fees', 'Refunds', 'Ad spend', 'Cost', 'Profit', 'Margin']
@@ -339,10 +348,9 @@ def email(day, yday, account=None, notes=None):
     if t['fees_est']:
         say.append(f"{_money(t['fees_est'])} of the fees are on orders Amazon has not charged yet, at Amazon's own "
                    "fee for each listing (its fee preview).")
-    if t['pending_units']:
-        say.append(f"{t['pending_units']:,} units are on orders still pending payment"
-                   + (f" ({_money(t['sales_est'])} of them priced at the listing's price)" if t['sales_est'] else '')
-                   + '; Amazon can still cancel those.')
+    if t['sales_est']:
+        say.append(f"{_money(t['sales_est'])} of the sales are orders Amazon has not priced yet, at the listing's "
+                   "price.")
     if t['no_cost_units']:
         say.append(f"{t['no_cost_units']:,} units have no cost in the P&L (marked *): "
                    + ', '.join(t.get('no_cost_styles') or []) + '.')

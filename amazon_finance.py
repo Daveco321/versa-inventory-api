@@ -73,6 +73,13 @@ def _inside(stamp, start, end):
     return (start is None or t >= start) and (end is None or t < end)
 
 
+def _us(e):
+    """An event of the Amazon.com marketplace (or one that names none): an Amazon.ca or Amazon.com.mx
+    order shipped from US stock is booked in its own currency and is left out (Dec 3 2026)."""
+    name = str(e.get('MarketplaceName') or '').strip().lower()
+    return not name or name == 'amazon.com'
+
+
 def _iso(dt):
     return dt.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
@@ -161,6 +168,8 @@ def shipped_lines(evs):
     memory only."""
     out = {}
     for e in evs.get(SHIPMENTS) or []:
+        if not _us(e):
+            continue
         order = str(e.get('AmazonOrderId') or '').strip()
         items = [it for it in e.get('ShipmentItemList') or [] if str(it.get('SellerSKU') or '').strip()]
         if not order or not items:
@@ -182,6 +191,8 @@ def fee_model(evs):
     the price (commission / principal), every other fee goes with the unit (other / qty)."""
     out = {}
     for e in evs.get(SHIPMENTS) or []:
+        if not _us(e):
+            continue
         for it in e.get('ShipmentItemList') or []:
             sku = str(it.get('SellerSKU') or '').strip()
             m = item_money(it)
@@ -201,7 +212,7 @@ def refunds(evs, start=None, end=None):
     out = {}
     for name in REFUND_LISTS:
         for e in evs.get(name) or []:
-            if not _inside(e.get('PostedDate'), start, end):
+            if not _inside(e.get('PostedDate'), start, end) or not _us(e):
                 continue
             for it in e.get('ShipmentItemAdjustmentList') or []:
                 sku = str(it.get('SellerSKU') or '').strip()
@@ -284,4 +295,14 @@ def fee_kinds(evs):
                 out['charges'][k] = round(out['charges'].get(k, 0.0) + _amt(c.get('ChargeAmount')), 2)
             out['promotions'] = round(out['promotions'] + sum(_amt(p.get('PromotionAmount'))
                                                               for p in it.get('PromotionList') or []), 2)
+    return out
+
+
+def service_fee_kinds(evs):
+    """{FeeType: dollars} of the service fees in these events (no date of their own), for checking."""
+    out = {}
+    for e in evs.get('ServiceFeeEventList') or []:
+        for f in e.get('FeeList') or []:
+            k = str(f.get('FeeType') or '?')
+            out[k] = round(out.get(k, 0.0) + _amt(f.get('FeeAmount')), 2)
     return out
