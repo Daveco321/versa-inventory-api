@@ -10555,9 +10555,13 @@ def _fetch_raw_image(base_style, brand_abbr):
     # shirt). See _photo_no_serial_fallback.
     _no_serial_fallback = _photo_no_serial_fallback(base_style, brand_abbr)
 
-    # 0. Platform base64 override (highest priority)
+    # 0. Platform base64 override (highest priority). Only a real data: photo. Since
+    #    Nov 17 2026 most records hold an https link to their own STYLE OVERRIDES file
+    #    instead, and base64-decoding a link either failed or, for about one link in
+    #    four, gave 72 bytes of junk that /image served as the photo (Dec 3 2026).
+    #    A link record goes on to step 1, which reads that same file.
     override_data = _style_overrides.get(base_style)
-    if override_data and isinstance(override_data, dict) and override_data.get('image'):
+    if _ovr_is_embedded(override_data):
         try:
             import base64
             img_str = override_data['image']
