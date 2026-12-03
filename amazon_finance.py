@@ -233,6 +233,10 @@ def _service_label(kind):
         return 'Inbound shipping and placement'
     if 'subscription' in k:
         return 'Seller subscription'
+    if 'return' in k:
+        return 'Returns processing'                 # FBACustomerReturnPerUnitFee: Amazon's fee per returned unit
+    if 'removal' in k or 'disposal' in k:
+        return 'Removals and disposals'
     return 'Other Amazon service fees'
 
 
@@ -267,7 +271,7 @@ def account_costs(evs, start=None, end=None):
             add('Deals', _amt(e.get('totalAmount') or e.get('TotalAmount')))
     for e in evs.get('RemovalShipmentEventList') or []:
         if _inside(e.get('PostedDate'), start, end):
-            add('Removals', sum(_amt(i.get('FeeAmount')) for i in e.get('RemovalShipmentItemList') or []))
+            add('Removals and disposals', sum(_amt(i.get('FeeAmount')) for i in e.get('RemovalShipmentItemList') or []))
     for e in evs.get('AdjustmentEventList') or []:
         if _inside(e.get('PostedDate'), start, end):
             add('Reimbursements and adjustments', _amt(e.get('AdjustmentAmount')))

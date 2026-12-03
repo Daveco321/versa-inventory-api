@@ -116,7 +116,8 @@ class FinanceTests(unittest.TestCase):
 
     def test_account_costs_name_each_kind_and_count_what_they_do_not_know(self):
         evs = {'ServiceFeeEventList': [{'FeeList': [fee('FBAStorageFee', -120.0), fee('Subscription', -39.99),
-                                                    fee('FBAInboundTransportationFee', -60.0)]}],
+                                                    fee('FBAInboundTransportationFee', -60.0),
+                                                    fee('FBACustomerReturnPerUnitFee', -6.91), fee('FBARemovalFee', -1.07)]}],
                'ProductAdsPaymentEventList': [{'postedDate': '2026-12-02T00:00:00Z', 'transactionType': 'Charge',
                                                'baseValue': money(250.0), 'transactionValue': money(250.0)},
                                               {'postedDate': '2026-11-20T00:00:00Z', 'transactionType': 'Charge',
@@ -127,6 +128,7 @@ class FinanceTests(unittest.TestCase):
                'NewKindOfEventList': [{'PostedDate': '2026-12-02T09:00:00Z'}]}
         costs, skipped = F.account_costs(evs, at('2026-12-01T08:00:00Z'), at('2026-12-03T08:00:00Z'))
         self.assertEqual({'FBA storage': -120.0, 'Seller subscription': -39.99, 'Inbound shipping and placement': -60.0,
+                          'Returns processing': -6.91, 'Removals and disposals': -1.07,
                           'Ads billed by Amazon': -250.0, 'Reimbursements and adjustments': 40.0}, costs)
         self.assertEqual({'NewKindOfEventList': 1}, skipped)
 
