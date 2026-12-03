@@ -8490,6 +8490,59 @@ def export_tjx_ats():
 
 
 # ── Style Overrides ────────────────────────────────
+# GET /overrides serves the full map from a per-version cache (Dec 3 2026).
+# Staff embed photos in this file, so it is often 20-30MB. The route used to
+# download it from S3, parse it and serialise it again on EVERY call: 2-3 s on
+# an idle server, and past the desktop's 20 s wait when a save made every open
+# tab re-fetch it at once. The page then gave up after three tries and showed no
+# overrides at all (Dec 3 2026). Each call still checks
+# the S3 version (a HEAD, so a save on another worker shows at once, as before),
+# re-reads the file only when that version moved, and builds the body once per
+# version.
+_ovr_full = {'etag': None, 'body': None}
+_ovr_full_lock = threading.Lock()
+_ovr_full_gate = threading.Lock()
+
+
+def _ovr_current():
+    """(etag, map) of this worker's overrides, brought up to the S3 version first:
+    a HEAD for the version, a full reload only when it moved or cannot be read."""
+    for _ in range(40):            # a worker still loading at startup finishes that first
+        if _overrides_loaded:
+            break
+        time.sleep(0.25)
+    try:
+        head = get_s3().head_object(Bucket=S3_BUCKET, Key=S3_OVERRIDES_KEY)
+        s3_etag = str(head.get('ETag', '')).strip('"') or None
+    except Exception:
+        s3_etag = None
+    with _overrides_lock:
+        local = _s3_overrides_etag
+    if s3_etag is None or s3_etag != local:
+        load_overrides_from_s3()   # what every call used to do; now only when needed
+    with _overrides_lock:
+        return _s3_overrides_etag, _style_overrides
+
+
+def _ovr_full_body(etag, snap):
+    """The GET /overrides body (bytes) for one version: built once, then reused.
+    The same bytes jsonify always sent, so the pages see no difference."""
+    if etag:
+        with _ovr_full_lock:
+            if _ovr_full['etag'] == etag and _ovr_full['body'] is not None:
+                return _ovr_full['body']
+    with _ovr_full_gate:           # one build at a time; callers that waited reuse it
+        if etag:
+            with _ovr_full_lock:
+                if _ovr_full['etag'] == etag and _ovr_full['body'] is not None:
+                    return _ovr_full['body']
+        body = jsonify({"overrides": snap}).get_data()
+        if etag:
+            with _ovr_full_lock:
+                _ovr_full.update(etag=etag, body=body)
+        return body
+
+
 @app.route('/overrides', methods=['GET', 'OPTIONS'])
 def get_overrides():
     if request.method == 'OPTIONS':
@@ -8499,12 +8552,16 @@ def get_overrides():
         resp = make_response(st['body'])
         resp.headers['Content-Type'] = 'application/json'
         return resp
-    # ALWAYS reload from S3 to prevent stale-worker data loss.
-    # This endpoint is only called on page load and when version polling detects a change,
-    # so the extra S3 read is infrequent and worth the consistency guarantee.
-    load_overrides_from_s3()
-    with _overrides_lock:
-        return jsonify({"overrides": _style_overrides})
+    etag, snap = _ovr_current()
+    scope = getattr(g, '_catalog_scope', None)
+    if scope is not None:
+        # A customer link: keep its styles straight from memory instead of
+        # serialising the whole file for apply_catalog_scope to parse back.
+        resp = jsonify(_flt_overrides({"overrides": snap}, scope))
+        resp.headers['X-Catalog-Scope'] = str(scope.get('slug') or '')
+        resp.versa_scope_done = True   # tells apply_catalog_scope this one is filtered
+        return resp
+    return app.response_class(_ovr_full_body(etag, snap), mimetype='application/json')
 
 
 # ── Lite overrides for the phone app (Sep 24 2026) ───────────────────────
@@ -13041,6 +13098,8 @@ def apply_catalog_scope(resp):
     scope = getattr(g, '_catalog_scope', None)
     if scope is None or resp.status_code != 200:
         return resp
+    if getattr(resp, 'versa_scope_done', False):
+        return resp   # the route already kept only this catalog's styles (GET /overrides)
     path = request.path.rstrip('/') or '/'
     fn = _SCOPE_FILTERS.get(path)
     if fn is None:
