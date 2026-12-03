@@ -53,6 +53,7 @@ _ENDPOINT_RE = re.compile(r'^https://(sandbox\.)?sellingpartnerapi-(na|eu|fe)\.a
 REPORT_RESTOCK = 'GET_RESTOCK_INVENTORY_RECOMMENDATIONS_REPORT'
 REPORT_ALL_LISTINGS = 'GET_MERCHANT_LISTINGS_ALL_DATA'
 REPORT_ORDERS_BY_DATE = 'GET_FLAT_FILE_ALL_ORDERS_DATA_BY_ORDER_DATE_GENERAL'
+REPORT_FEE_PREVIEW = 'GET_FBA_ESTIMATED_FBA_FEES_TXT_DATA'   # Amazon's own fees per FBA SKU (Dec 3 2026)
 
 # (requests per second, burst) per operation: Amazon's default usage plans.
 RATE_LIMITS = {

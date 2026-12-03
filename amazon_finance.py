@@ -104,12 +104,13 @@ def events(client, after, before, max_pages=800):
 def item_money(item, adjustment=False):
     """One shipped item (or, adjustment=True, one refunded item): principal (the item price), other
     (shipping and gift wrap the buyer paid), fees (every Amazon fee), commission (the referral fee
-    alone), promo (the seller's promotions), qty. Taxes left out."""
+    alone), chargeback (Amazon taking back the shipping or gift wrap the buyer paid it, on FBA orders),
+    promo (the seller's promotions), qty. Taxes left out."""
     sfx = 'AdjustmentList' if adjustment else 'List'
     charges = item.get('ItemCharge' + sfx) or []
     fees = item.get('ItemFee' + sfx) or []
     promos = item.get('Promotion' + sfx) or []
-    principal = other = fee = commission = promo = 0.0
+    principal = other = fee = commission = chargeback = promo = 0.0
     for c in charges:
         kind = str(c.get('ChargeType') or '')
         if _is_tax(kind):
@@ -125,29 +126,39 @@ def item_money(item, adjustment=False):
         fee += _amt(f.get('FeeAmount'))
         if kind == 'Commission':
             commission += _amt(f.get('FeeAmount'))
+        if 'chargeback' in kind.lower():
+            chargeback += _amt(f.get('FeeAmount'))
     for p in promos:
         promo += _amt(p.get('PromotionAmount'))
     try:
         qty = abs(int(item.get('QuantityShipped') or 0))
     except (TypeError, ValueError):
         qty = 0
-    return {'principal': principal, 'other': other, 'fees': fee, 'commission': commission, 'promo': promo,
-            'qty': qty}
+    return {'principal': principal, 'other': other, 'fees': fee, 'commission': commission, 'chargeback': chargeback,
+            'promo': promo, 'qty': qty}
+
+
+def cost_fees(m):
+    """Amazon's own fees on an item (the referral fee, FBA fulfilment, closing fees), as MRP counts them:
+    shipping and gift wrap the buyer paid, and Amazon taking them back, pass through and are left out
+    (Dec 3 2026: counting the shipping credit without its promotion made fees look about 14% low)."""
+    return m['fees'] - m['chargeback']
 
 
 def _event_level(e):
-    """Fees and charges Amazon books on the order or shipment instead of an item (rare for FBA)."""
+    """Fees Amazon books on the order or shipment instead of an item (rare for FBA); taxes and
+    chargebacks left out like on the item."""
     total = 0.0
     for name in ('ShipmentFeeList', 'OrderFeeList'):
-        total += sum(_amt(f.get('FeeAmount')) for f in e.get(name) or [] if not _is_tax(f.get('FeeType')))
-    total += sum(_amt(c.get('ChargeAmount')) for c in e.get('OrderChargeList') or [] if not _is_tax(c.get('ChargeType')))
+        total += sum(_amt(f.get('FeeAmount')) for f in e.get(name) or []
+                     if not _is_tax(f.get('FeeType')) and 'chargeback' not in str(f.get('FeeType') or '').lower())
     return total
 
 
 def shipped_lines(evs):
     """{(order id, seller SKU): {'qty', 'principal', 'fees'}} from the shipment events: what Amazon
-    really charged on each order line it shipped. fees = Amazon's fees plus the shipping and gift
-    wrap the buyer paid (the two cancel out on a Prime order). Held in memory only."""
+    really charged on each order line it shipped. fees = Amazon's own fees (cost_fees). Held in
+    memory only."""
     out = {}
     for e in evs.get(SHIPMENTS) or []:
         order = str(e.get('AmazonOrderId') or '').strip()
@@ -161,7 +172,7 @@ def shipped_lines(evs):
             x = out.setdefault((order, str(it['SellerSKU']).strip()), {'qty': 0, 'principal': 0.0, 'fees': 0.0})
             x['qty'] += m['qty']
             x['principal'] += m['principal']
-            x['fees'] += m['fees'] + m['other'] + extra * share / sum(shares)
+            x['fees'] += cost_fees(m) + extra * share / sum(shares)
     return out
 
 
@@ -179,7 +190,7 @@ def fee_model(evs):
             x = out.setdefault(sku, {'principal': 0.0, 'commission': 0.0, 'other': 0.0, 'qty': 0})
             x['principal'] += m['principal']
             x['commission'] += m['commission']
-            x['other'] += m['fees'] - m['commission'] + m['other']
+            x['other'] += cost_fees(m) - m['commission']
             x['qty'] += m['qty']
     return out
 
@@ -253,3 +264,24 @@ def account_costs(evs, start=None, end=None):
         if name not in _KNOWN and items:
             skipped[name] = len(items)
     return {k: round(v, 2) for k, v in out.items()}, skipped
+
+
+def fee_kinds(evs):
+    """{'units', 'fees': {FeeType: dollars}, 'charges': {ChargeType: dollars}, 'promotions': dollars} over
+    every shipped item: what each kind of Amazon money comes to, for checking the fee rules."""
+    out = {'units': 0, 'fees': {}, 'charges': {}, 'promotions': 0.0}
+    for e in evs.get(SHIPMENTS) or []:
+        for it in e.get('ShipmentItemList') or []:
+            try:
+                out['units'] += abs(int(it.get('QuantityShipped') or 0))
+            except (TypeError, ValueError):
+                pass
+            for f in it.get('ItemFeeList') or []:
+                k = str(f.get('FeeType') or '?')
+                out['fees'][k] = round(out['fees'].get(k, 0.0) + _amt(f.get('FeeAmount')), 2)
+            for c in it.get('ItemChargeList') or []:
+                k = str(c.get('ChargeType') or '?')
+                out['charges'][k] = round(out['charges'].get(k, 0.0) + _amt(c.get('ChargeAmount')), 2)
+            out['promotions'] = round(out['promotions'] + sum(_amt(p.get('PromotionAmount'))
+                                                              for p in it.get('PromotionList') or []), 2)
+    return out

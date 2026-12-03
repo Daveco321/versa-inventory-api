@@ -95,7 +95,8 @@ def order_lines(rows, tz=None):
         out.append({'order': str(r.get('amazon-order-id') or '').strip(), 'sku': sku,
                     'asin': str(r.get('asin') or '').strip().upper(), 'units': R._int(r.get('quantity')),
                     'sales': R._money(price), 'promo': abs(R._money(r.get('item-promotion-discount'))),
-                    'priced': bool(price), 'day': when.astimezone(tz).date()})
+                    'priced': bool(price), 'day': when.astimezone(tz).date(),
+                    'status': str(r.get('order-status') or '').strip().lower()})
     return out
 
 
@@ -118,25 +119,44 @@ def avg_prices(lines):
     return price_of
 
 
-def fee_estimator(model):
-    """estimate(sku, sales, units) -> Amazon's fees (negative dollars) for units it has not charged
-    yet, from what it really charged on shipped units: the listing's own rates, else its style's,
-    else the whole account's. None when nothing has shipped at all."""
-    zero = {'principal': 0.0, 'commission': 0.0, 'other': 0.0, 'qty': 0}
-    by_base, total = {}, dict(zero)
-    for sku, m in model.items():
-        b = by_base.setdefault(style_of(sku), dict(zero))
-        for k in zero:
-            b[k] += m[k]
-            total[k] += m[k]
+class fee_estimator:
+    """estimate(sku, sales, units) -> Amazon's fees (negative dollars) for units it has not charged yet.
+    First Amazon's own fee preview for the listing (its referral rate on the price, plus its FBA fee per
+    unit: what Seller Central and MRP show, Dec 3 2026); a listing the preview lacks (merchant-fulfilled)
+    takes what Amazon really charged on its shipped units, else its style's, else the whole account's.
+    None when there is nothing to go on. source(sku) names which one was used."""
 
-    def estimate(sku, sales, units):
-        for m in (model.get(sku), by_base.get(style_of(sku)), total):
+    def __init__(self, model, preview=None):
+        zero = {'principal': 0.0, 'commission': 0.0, 'other': 0.0, 'qty': 0}
+        self.model, self.preview = model, preview or {}
+        self.by_base, self.total = {}, dict(zero)
+        for sku, m in model.items():
+            b = self.by_base.setdefault(style_of(sku), dict(zero))
+            for k in zero:
+                b[k] += m[k]
+                self.total[k] += m[k]
+
+    def _pick(self, sku):
+        p = self.preview.get(sku)
+        if p and p.get('price', 0) > 0 and (p.get('referral') or p.get('fulfillment')):
+            return 'preview', p
+        for name, m in (('listing', self.model.get(sku)), ('style', self.by_base.get(style_of(sku))),
+                        ('account', self.total)):
             if m and m['qty'] > 0:
-                rate = m['commission'] / m['principal'] if m['principal'] > 0 else 0.0
-                return rate * sales + m['other'] / m['qty'] * units
-        return None
-    return estimate
+                return name, m
+        return None, None
+
+    def source(self, sku):
+        return self._pick(sku)[0]
+
+    def __call__(self, sku, sales, units):
+        name, m = self._pick(sku)
+        if name is None:
+            return None
+        if name == 'preview':
+            return -(m['referral'] / m['price'] * sales + m['fulfillment'] * units)
+        rate = m['commission'] / m['principal'] if m['principal'] > 0 else 0.0
+        return rate * sales + m['other'] / m['qty'] * units
 
 
 def _parent(sku, asin, asin_of, parent_of):
@@ -157,7 +177,8 @@ def build(lines, shipped, estimate, price_of, refunds, asin_of, parent_of, cost_
         if g is None:
             g = groups[p] = {'asin': p, 'units': 0, 'sales': 0.0, 'sales_est': 0.0, 'promo': 0.0, 'fees': 0.0,
                              'fees_est': 0.0, 'refunds': 0.0, 'refund_units': 0, 'cogs': 0.0, 'no_cost_units': 0,
-                             'no_fee_units': 0, 'styles': {}, 'brands': {}, 'no_cost_styles': set()}
+                             'no_fee_units': 0, 'pending_units': 0, 'est_from': {}, 'styles': {}, 'brands': {},
+                             'no_cost_styles': set()}
         g['styles'].setdefault(style_of(sku), 0)
         return g
     for ln in lines:
@@ -168,6 +189,8 @@ def build(lines, shipped, estimate, price_of, refunds, asin_of, parent_of, cost_
             sales = (p or 0.0) * units
             g['sales_est'] += sales
         g['units'] += units
+        if ln.get('status') == 'pending':
+            g['pending_units'] += units
         g['styles'][style_of(ln['sku'])] += units
         g['sales'] += sales
         g['promo'] += ln['promo']
@@ -182,6 +205,8 @@ def build(lines, shipped, estimate, price_of, refunds, asin_of, parent_of, cost_
                 g['no_fee_units'] += rest
             else:
                 est = got
+                src = estimate.source(ln['sku']) if hasattr(estimate, 'source') else 'estimate'
+                g['est_from'][src] = g['est_from'].get(src, 0) + rest
         g['fees'] += -(actual + est)
         g['fees_est'] += -est
         cost = cost_of(style_of(ln['sku']))
@@ -213,13 +238,17 @@ def build(lines, shipped, estimate, price_of, refunds, asin_of, parent_of, cost_
     order = {b: i for i, b in enumerate(R.BRAND_ORDER)}
     rows.sort(key=lambda r: (order.get(r['brand'], len(order)), r['brand'], -r['sales'], r['asin']))
     keys = ('units', 'sales', 'sales_est', 'promo', 'fees', 'fees_est', 'refunds', 'refund_units', 'cogs',
-            'no_cost_units', 'no_fee_units', 'profit')
+            'no_cost_units', 'no_fee_units', 'pending_units', 'profit')
     totals = {k: round(sum(r[k] for r in rows), 2) if not k.endswith('units') else sum(r[k] for r in rows)
               for k in keys}
     totals['ads'] = None if ads is None else round(sum(r['ads'] or 0.0 for r in rows), 2)
     totals['margin'] = round(totals['profit'] / totals['sales'], 4) if totals['sales'] else None
     totals['listings'] = len(rows)
     totals['no_cost_styles'] = sorted({st for r in rows for st in r['no_cost_styles']})
+    totals['est_from'] = {}
+    for r in rows:
+        for k, v in r['est_from'].items():
+            totals['est_from'][k] = totals['est_from'].get(k, 0) + v
     return {'rows': rows, 'totals': totals}
 
 
@@ -308,10 +337,12 @@ def email(day, yday, account=None, notes=None):
 
     say = []
     if t['fees_est']:
-        say.append(f"{_money(t['fees_est'])} of the fees are on orders Amazon has not charged yet, at each listing's "
-                   "own fee per unit from its latest real charges.")
-    if t['sales_est']:
-        say.append(f"{_money(t['sales_est'])} of the sales are orders still pending payment, at the listing's price.")
+        say.append(f"{_money(t['fees_est'])} of the fees are on orders Amazon has not charged yet, at Amazon's own "
+                   "fee for each listing (its fee preview).")
+    if t['pending_units']:
+        say.append(f"{t['pending_units']:,} units are on orders still pending payment"
+                   + (f" ({_money(t['sales_est'])} of them priced at the listing's price)" if t['sales_est'] else '')
+                   + '; Amazon can still cancel those.')
     if t['no_cost_units']:
         say.append(f"{t['no_cost_units']:,} units have no cost in the P&L (marked *): "
                    + ', '.join(t.get('no_cost_styles') or []) + '.')

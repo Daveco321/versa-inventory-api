@@ -95,6 +95,7 @@ ASIN_PARENTS = 'asin_parents'    # {ASIN: parent ASIN, '' for a standalone listi
 PRODUCTION_PREVIEW = 'production_preview'   # the last dry run of the production check (email + sheet)
 MONTH_REPORT = 'month_report'    # the last monthly Amazon report built (David's MRP tab, from Amazon's own data)
 PROFIT_PREVIEW = 'profit_preview'   # the last daily profit email built (html and totals), for an admin's look
+FEE_PREVIEW = 'fee_preview'      # Amazon's fee preview per FBA SKU, kept a day ({'at', 'fees'})
 
 # A reply's first line is a YES or a NO only when every word on it says so (Dec 2 2026 audit: "Ok
 # let me check first", "Send me the SKU list" and "OK, cancel it" each confirmed a
@@ -977,7 +978,9 @@ class Agent:
         if why:
             problems.append(why)
         price_of = PF.avg_prices(lines)
-        estimate = PF.fee_estimator(model)
+        preview, probs = self._fee_preview(client, now)
+        problems += probs
+        estimate = PF.fee_estimator(model, preview)
 
         def parent_of(asin):
             return parents.get(str(asin).upper(), '')
@@ -1014,8 +1017,17 @@ class Agent:
         out = {'status': 'dry_run', 'day': day.isoformat(), 'at': _iso(now), 'problems': problems[:10],
                'held_for': held[:10], 'yesterday': yday['totals'], 'account': account, 'not_counted': not_counted,
                'subject': subject}
+        # for checking the fee rules against Amazon and MRP: each kind of fee and charge on the 30 days of
+        # shipped units, and the day's units by order status (pending orders can still be cancelled)
+        by_status = {}
+        for ln in day_lines:
+            p = PF._parent(ln['sku'], ln['asin'], asin_of.get, parent_of)
+            by_status.setdefault(p, {})
+            by_status[p][ln.get('status') or '?'] = by_status[p].get(ln.get('status') or '?', 0) + ln['units']
+        diag = {'fee_kinds': F.fee_kinds(evs.get('history') or {}), 'units_by_status': by_status,
+                'fee_preview_skus': len(preview)}
         # kept encrypted for an admin's look (any worker, any restart); never the order numbers
-        self.d['store_put'](PROFIT_PREVIEW, dict(out, html=html, rows={'yesterday': yday['rows']}))
+        self.d['store_put'](PROFIT_PREVIEW, dict(out, html=html, rows={'yesterday': yday['rows']}, diag=diag))
         if dry_run:
             with self._exclusive(600):
                 st = self._state()
@@ -1048,6 +1060,24 @@ class Agent:
             self._log(st, now, 'profit_email', f"{day}: sent to {len(s.get('profit_to') or [])}")
             self._save(st)
         return dict(out, status='sent')
+
+    def _fee_preview(self, client, now):
+        """({seller SKU: fees}, problems): Amazon's fee preview, kept (encrypted) and asked again when
+        older than 20 hours; when Amazon cannot give one, a kept one up to 7 days old does."""
+        kept = self.d['store_get'](FEE_PREVIEW) or {}
+        age = now - _parse(kept['at']) if kept.get('at') else None
+        if kept.get('fees') and age is not None and age < timedelta(hours=20):
+            return kept['fees'], []
+        try:
+            fees, problems = self.d.get('fee_preview', Y.fee_preview)(client)
+        except Exception as e:
+            fees, problems = {}, [f'fee preview: {type(e).__name__}: {e}'[:200]]
+        if fees:
+            self.d['store_put'](FEE_PREVIEW, {'at': _iso(now), 'fees': fees})
+            return fees, []
+        if kept.get('fees') and age is not None and age < timedelta(days=7):
+            return kept['fees'], []
+        return {}, problems or ['fee preview: Amazon gave none']
 
     def profit_last(self):
         """The last profit email built (sent or a dry run), from the store."""

@@ -66,8 +66,20 @@ class FinanceTests(unittest.TestCase):
 
     def test_an_items_money_leaves_tax_out_and_keeps_the_referral_fee_apart(self):
         m = F.item_money(shipment('111-0000001-0000001', A_M, 2, 69.98, 10.5, 10.8)['ShipmentItemList'][0])
-        self.assertEqual({'principal': 69.98, 'other': 0.0, 'fees': -21.3, 'commission': -10.5, 'promo': 0.0,
-                          'qty': 2}, {k: round(v, 2) for k, v in m.items()})
+        self.assertEqual({'principal': 69.98, 'other': 0.0, 'fees': -21.3, 'commission': -10.5, 'chargeback': 0.0,
+                          'promo': 0.0, 'qty': 2}, {k: round(v, 2) for k, v in m.items()})
+
+    def test_shipping_the_buyer_paid_passes_through_and_never_lowers_the_fees(self):
+        # Dec 3 2026: a shipping credit counted without its free-shipping promotion made fees look 14% low
+        ev = shipment('O1', A_M, 1, 34.99, 5.25, 5.4)
+        it = ev['ShipmentItemList'][0]
+        it['ItemChargeList'].append(charge('ShippingCharge', 5.99))
+        it['PromotionList'] = [{'PromotionAmount': money(-5.99)}]
+        self.assertEqual(-10.65, round(F.shipped_lines({F.SHIPMENTS: [ev]})[('O1', A_M)]['fees'], 2))
+        self.assertEqual(-5.4, round(F.fee_model({F.SHIPMENTS: [ev]})[A_M]['other'], 2))
+        kinds = F.fee_kinds({F.SHIPMENTS: [ev]})
+        self.assertEqual((1, -5.25, 5.99, -5.99), (kinds['units'], kinds['fees']['Commission'],
+                                                    kinds['charges']['ShippingCharge'], kinds['promotions']))
 
     def test_shipped_lines_are_per_order_and_sku_and_shipping_paid_cancels_its_chargeback(self):
         evs = {F.SHIPMENTS: [shipment('O1', A_M, 1, 34.99, 5.25, 5.4, shipping=4.99),
@@ -153,7 +165,8 @@ class ProfitMathTests(unittest.TestCase):
         self.assertEqual(['O1', 'O2', 'O3', 'O4'], [ln['order'] for ln in got])     # cancelled, other channel out
         self.assertEqual([date(2026, 12, 1), date(2026, 12, 2), date(2026, 12, 2), date(2026, 12, 1)],
                          [ln['day'] for ln in got])
-        self.assertEqual((False, 0.0, 5.0), (got[2]['priced'], got[2]['sales'], got[1]['promo']))
+        self.assertEqual((False, 0.0, 5.0, 'pending'), (got[2]['priced'], got[2]['sales'], got[1]['promo'],
+                                                       got[2]['status']))
         self.assertNotIn('Testville', repr(got))
 
     def test_a_pacific_day_is_its_own_utc_window_across_daylight_saving(self):
@@ -177,6 +190,13 @@ class ProfitMathTests(unittest.TestCase):
         self.assertAlmostEqual(-10.5 / 70 * 35 - 5.4, est(A_L, 35.0, 1))          # its style's rates
         self.assertAlmostEqual(-10.5 / 70 * 20 - 5.4, est('AMUSZZ999RFB-M-FBA', 20.0, 1))   # the account's
         self.assertIsNone(PF.fee_estimator({})(A_M, 35.0, 1))
+
+    def test_amazons_fee_preview_comes_first(self):
+        est = PF.fee_estimator({A_M: {'principal': 70.0, 'commission': -10.5, 'other': -10.8, 'qty': 2}},
+                               {A_L: {'price': 35.0, 'referral': 5.95, 'fulfillment': 5.51}})
+        self.assertAlmostEqual(-(5.95 / 35.0 * 34.0 + 5.51 * 2), est(A_L, 34.0, 2))    # its rate on the real price
+        self.assertEqual(('preview', 'listing', 'account'), (est.source(A_L), est.source(A_M),
+                                                              est.source('AMUSZZ999RFB-M-FBA')))
 
     def build(self, ads=None):
         ls = lines()
@@ -257,6 +277,12 @@ class SyncTests(unittest.TestCase):
         def _sleep(self, s):
             pass
 
+    def test_the_fee_preview_report_gives_each_skus_price_and_fees(self):
+        rows = [{'sku': 'AMZZSU901SLS-M-FBA', 'your-price': '34.99', 'sales-price': '', 'estimated-referral-fee-per-unit':
+                 '5.95', 'expected-fulfillment-fee-per-unit': '5.51'}, {'sku': ''}]
+        self.assertEqual({'AMZZSU901SLS-M-FBA': {'price': 34.99, 'referral': 5.95, 'fulfillment': 5.51}},
+                         Y.fee_preview_rows(rows))
+
     def test_order_lines_for_a_window_come_back_without_buyer_data(self):
         c = self.Client(['IN_PROGRESS', 'DONE'])
         got, problems = Y.order_lines(c, at('2026-12-01T08:00:00Z'), at('2026-12-03T08:00:00Z'))
@@ -285,13 +311,21 @@ class ProfitAgentTests(unittest.TestCase):
             'meta_for': lambda b: {}, 'catalog': lambda client, asins: {a: {'parent': PARENT.get(a, '')} for a in asins},
             'order_lines': self._orders, 'finance_events': self._events,
             'unit_costs': lambda bases: ({'AMNAZZ901SLS': 12.0, 'AMUSZZ902RFB': 8.0}, self.cost_problem),
-            'ads_for': lambda day, parent_of: ({'B0ZZPA': 3.0, 'B0ZZPB': 1.5}, '')})
+            'ads_for': lambda day, parent_of: ({'B0ZZPA': 3.0, 'B0ZZPB': 1.5}, ''),
+            'fee_preview': self._preview})
         self.agent.update_settings({'david': OWNER, 'approvers': [OWNER], 'watchers': [HELPER],
                                     'profit_to': f'{OWNER}, {PARTNER}', 'profit_daily': 'true'})
 
     def _send(self, to, subject, html, attachments, cc=None, reply_to=None):
         self.sent.append({'to': to, 'subject': subject, 'html': html, 'cc': cc})
         return True, 'ok'
+
+    def _preview(self, client):
+        self.previews = getattr(self, 'previews', 0) + 1
+        if getattr(self, 'preview_down', False):
+            return {}, ['fee preview: Amazon could not build it']
+        return {A_L: {'price': 34.99, 'referral': 5.95, 'fulfillment': 5.51},
+                B_L: {'price': 19.99, 'referral': 2.0, 'fulfillment': 4.4}}, []
 
     def _orders(self, client, start, end, tz):
         self.asked.append((start, end))
@@ -344,6 +378,19 @@ class ProfitAgentTests(unittest.TestCase):
         out = self.agent.profit_report(now=NOW)
         self.assertEqual('held', out['status'])
         self.assertIn('1 units have no cost in the P&L (AMUSZZ902RFB)', out['held_for'])
+
+    def test_amazons_fee_preview_is_kept_a_day_and_an_old_one_covers_a_bad_day(self):
+        out = self.agent.profit_report(now=NOW, dry_run=True)
+        # O2 ($34.99 at Amazon's preview: $5.95 + $5.51) and O3 (pending, $20 at its 10% rate + $4.40)
+        self.assertEqual((17.86, {'preview': 2}), (out['yesterday']['fees'], out['yesterday']['est_from']))
+        self.agent.profit_report(now=NOW + timedelta(hours=5), dry_run=True)
+        self.assertEqual(1, self.previews)                                           # kept, not asked again
+        self.preview_down = True
+        out = self.agent.profit_report(now=NOW + timedelta(days=2), dry_run=True)   # Amazon down: the kept one
+        self.assertEqual(([], 2), (out['problems'], self.previews))
+        out = self.agent.profit_report(now=NOW + timedelta(days=9), dry_run=True, day=date(2026, 12, 2))
+        self.assertIn('fee preview: Amazon could not build it', out['problems'])     # too old: held
+        self.assertIn('units_by_status', self.agent.profit_last()['diag'])
 
     def test_a_dry_run_sends_nothing_and_is_kept_for_a_look(self):
         out = self.agent.profit_report(now=NOW, dry_run=True)

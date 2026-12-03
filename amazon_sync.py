@@ -203,6 +203,41 @@ def order_lines(client, start, end, tz=None, poll_every=20.0, timeout=2400.0):
         client._sleep(float(poll_every))
 
 
+def _money(v):
+    try:
+        return float(str(v).replace(',', '').replace('$', '').strip() or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def fee_preview_rows(rows):
+    """{seller SKU: {'price', 'referral', 'fulfillment'}} from Amazon's fee preview report: the price
+    Amazon priced the fees at, its referral fee and its FBA fulfilment fee per unit, for the daily
+    profit email's orders Amazon has not charged yet (Dec 3 2026)."""
+    out = {}
+    for r in rows:
+        sku = str(r.get('sku') or '').strip()
+        if not sku:
+            continue
+        price = _money(r.get('sales-price')) or _money(r.get('your-price'))
+        fulfil = _money(r.get('expected-fulfillment-fee-per-unit') or r.get('expected-domestic-fulfilment-fee-per-unit'))
+        out[sku] = {'price': price, 'referral': _money(r.get('estimated-referral-fee-per-unit')),
+                    'fulfillment': fulfil}
+    return out
+
+
+def fee_preview(client, poll_every=20.0, timeout=1800.0):
+    """({seller SKU: {'price', 'referral', 'fulfillment'}}, problems): Amazon's fee preview for every FBA
+    SKU, the fees Seller Central shows for each listing at its current price."""
+    try:
+        data = client.run_report(S.REPORT_FEE_PREVIEW, poll_every=poll_every, timeout=timeout)
+    except S.SpApiError as e:
+        return {}, [f'fee preview: {e}']
+    if data is None:
+        return {}, ['fee preview: Amazon returned none']
+    return fee_preview_rows(S.parse_tsv(data)), []
+
+
 def month_order_sums(client, month, now=None, poll_every=20.0, timeout=2400.0):
     """({seller SKU: {'units', 'sales', 'promo'}}, problems) for one calendar month ('YYYY-MM',
     the current one up to now): Amazon's orders report summed per SKU in memory, for the monthly
