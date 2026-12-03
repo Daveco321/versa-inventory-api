@@ -26364,13 +26364,37 @@ try:
         c = str(code or '').upper().strip()
         return c.startswith('AMAZON') or c in ('AMZ', 'AMAZ')
 
-    def _amz_stock_rows():
-        """AM rows: units available at Transcal and the units held for anyone but Amazon (open
-        orders plus other customers' APO). Amazon's own APO is its supply, never a hold, and it
-        only ever offsets allocations: it can never free units committed to an open order (David,
-        Dec 1 2026: "make sure it knows not to take units that are allocated or committed against").
-        A hold larger than its own row's stock comes off the style's other rows in the planner."""
-        items = list(_inventory.get('items') or [])
+    def _amz_am_rows():
+        """({AM SKU: merged ATS row}, {AM SKU: units held by the virtual-warehouse sheet and manual
+        allocations}, {AM SKU: Amazon's own APO}). Duplicate feed rows merge the way the platform
+        merges them (stock and incoming sum, committed and allocated keep the largest: they are
+        style-level figures repeated, Aug 13 2026). The virtual-warehouse sheet and the platform's
+        manual allocations are holds like the ATS Allocated column, so every other customer's
+        allocation is gone to Amazon (David, Dec 3 2026: "make sure the agent is taking allocations
+        for other customers into account, consider those gone"). Amazon's own are its supply."""
+        merged = {}
+        for r in list(_inventory.get('items') or []):
+            sku = _amz_skus.norm_sku(r.get('sku'))
+            if not sku.startswith(_amz_skus.AMAZON_PREFIX):
+                continue
+            m = merged.setdefault(sku, {'tr': 0, 'total_warehouse': 0, 'incoming': 0, 'committed': 0, 'allocated': 0})
+            for k in ('tr', 'total_warehouse', 'incoming'):
+                m[k] += _amz_int(r.get(k))
+            for k in ('committed', 'allocated'):
+                v = _amz_int(r.get(k))
+                if abs(v) > abs(m[k]):
+                    m[k] = v
+        try:
+            sheet = list(load_allocation_from_s3() or [])
+        except Exception:
+            sheet = []
+        with _manual_alloc_lock:
+            manual = list(_manual_allocations)
+        extra = {}
+        for a in sheet + manual:
+            sku = _amz_skus.norm_sku((a or {}).get('sku'))
+            if sku.startswith(_amz_skus.AMAZON_PREFIX) and not _amz_is_amazon_customer((a or {}).get('customer')):
+                extra[sku] = extra.get(sku, 0) + abs(_amz_int((a or {}).get('qty')))
         with _apo_lock:
             apo = list(_apo_data or [])
         amazon_apo = {}
@@ -26378,14 +26402,20 @@ try:
             if _amz_is_amazon_customer(a.get('customer')):
                 k = _amz_skus.norm_sku(a.get('style'))
                 amazon_apo[k] = amazon_apo.get(k, 0) + _amz_int(a.get('qty'))
+        return merged, extra, amazon_apo
+
+    def _amz_stock_rows():
+        """AM rows: units available at Transcal and the units held for anyone but Amazon (open
+        orders plus other customers' APO). Amazon's own APO is its supply, never a hold, and it
+        only ever offsets allocations: it can never free units committed to an open order (David,
+        Dec 1 2026: "make sure it knows not to take units that are allocated or committed against").
+        A hold larger than its own row's stock comes off the style's other rows in the planner."""
+        merged, extra, amazon_apo = _amz_am_rows()
         rows = []
-        for r in items:
-            sku = _amz_skus.norm_sku(r.get('sku'))
-            if not sku.startswith(_amz_skus.AMAZON_PREFIX):
-                continue
-            others_allocated = max(0, abs(_amz_int(r.get('allocated'))) - amazon_apo.get(sku, 0))
-            hold = abs(_amz_int(r.get('committed'))) + others_allocated
-            rows.append(_amz_planner.StockRow(sku, _amz_int(r.get('tr')), hold))
+        for sku, r in merged.items():
+            others_allocated = max(0, abs(r['allocated']) - amazon_apo.get(sku, 0))
+            hold = abs(r['committed']) + others_allocated + extra.get(sku, 0)
+            rows.append(_amz_planner.StockRow(sku, r['tr'], hold))
         return rows
 
     def _amz_prepack_resolver():
@@ -26503,23 +26533,12 @@ try:
     def _amz_warehouse_rows():
         """Every exact AM row for the weekly production check (Dec 1 2026): on hand in every
         warehouse, incoming (production in Versa Docs not landed yet: the platform's own number),
-        committed, allocated, and Amazon's own APO (supply, never a hold)."""
-        items = list(_inventory.get('items') or [])
-        with _apo_lock:
-            apo = list(_apo_data or [])
-        amazon_apo = {}
-        for a in apo:
-            if _amz_is_amazon_customer(a.get('customer')):
-                k = _amz_skus.norm_sku(a.get('style'))
-                amazon_apo[k] = amazon_apo.get(k, 0) + _amz_int(a.get('qty'))
-        rows = []
-        for r in items:
-            sku = _amz_skus.norm_sku(r.get('sku'))
-            if sku.startswith(_amz_skus.AMAZON_PREFIX):
-                rows.append({'sku': sku, 'on': _amz_int(r.get('total_warehouse')), 'incoming': _amz_int(r.get('incoming')),
-                             'committed': _amz_int(r.get('committed')), 'allocated': _amz_int(r.get('allocated')),
-                             'amazon_apo': amazon_apo.get(sku, 0)})
-        return rows
+        committed (with the virtual-warehouse sheet and manual allocations for other customers,
+        Dec 3 2026), allocated, and Amazon's own APO (supply, never a hold)."""
+        merged, extra, amazon_apo = _amz_am_rows()
+        return [{'sku': sku, 'on': r['total_warehouse'], 'incoming': r['incoming'],
+                 'committed': abs(r['committed']) + extra.get(sku, 0), 'allocated': r['allocated'],
+                 'amazon_apo': amazon_apo.get(sku, 0)} for sku, r in merged.items()]
 
     def _amz_production_lots():
         """Open production lots of AM styles from the served ledger (Versa Docs drives it): style,
