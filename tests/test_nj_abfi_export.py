@@ -32,7 +32,10 @@ LEDGER = [
     ('TMKLCJ043SLP', 'TR', 720), ('TMKLCJ043SLP', 'NJ', 1296),
     ('TMKLCM041SLS', 'TR', 720), ('TMKLCM041SLS', 'NJ', 1296),
     ('TMKLCW034SLS', 'TR', 720), ('TMKLCW034SLS', 'NJ', 1296),
-    ('AMKLCW002SLB', 'TR', 576), ('AMKLCW002SLB', 'NJ', 648),
+    # The audit's fourth style was AMKLCW002SLB. Amazon styles never reach a customer
+    # export since Dec 4 2026 (test_amazon_hidden_from_customers.py), so the same
+    # lots stand here under a TM style number.
+    ('TMKLCW002SLB', 'TR', 576), ('TMKLCW002SLB', 'NJ', 648),
     ('TMEBPE017SLP', 'TR', 1206), ('TMEBPE017SLP', 'ABFI', 810),
     ('ZZCONTROL01SLS', 'TR', 500),       # nothing hidden: never touched
     ('ZZHIDDENONLY1SLS', 'NJ', 900),     # hidden only: never reaches a customer
@@ -47,7 +50,7 @@ for _s, _w, _u in LEDGER:
         VISIBLE_UNITS[_s] = VISIBLE_UNITS.get(_s, 0) + _u
 
 # The four styles the customer line sheet dropped altogether.
-VANISHED = ['TMKLCJ043SLP', 'TMKLCM041SLS', 'TMKLCW034SLS', 'AMKLCW002SLB']
+VANISHED = ['TMKLCJ043SLP', 'TMKLCM041SLS', 'TMKLCW034SLS', 'TMKLCW002SLB']
 # Every style that carries overseas supply in these fixtures.
 OVERSEAS = sorted(set(VISIBLE_UNITS) | set(HIDDEN_UNITS))
 

@@ -6790,6 +6790,10 @@ def export_overseas_summary():
 
         # A catalog-scoped or customer-format request gets customer rules on Landing in
         _cust = getattr(g, '_catalog_scope', None) is not None or bool(req.get('catalog_mode'))
+        if _cust and isinstance(data, list):
+            data = _drop_amazon_rows(data)   # no Amazon styles on a customer sheet (Dec 4 2026)
+            if not data:
+                return jsonify({"error": "Empty data"}), 400
         xl_bytes = build_overseas_summary_excel(fname, data, s3_url, catalog_mode=_cust)
         ts = datetime.now().strftime('%Y-%m-%d')
         return send_file(BytesIO(xl_bytes),
@@ -8130,7 +8134,9 @@ def build_apo_brandcolor_excel(customer, exclude_tokens=None, dollars=False):
     for b, d in inv_by_base.items():
         wt = d['jtw'] + d['tr'] + d['dcw'] + d['qa'] + d.get('nj', 0) + d.get('abfi', 0)
         free = max(0, min(wt, wt + d['committed'] + d['allocated']))
-        if free > 0 and len(b) >= 8:
+        # This workbook goes to the buyer: an Amazon style (AM, 1P) is never offered
+        # as the cover (Dec 4 2026).
+        if free > 0 and len(b) >= 8 and not _is_amazon_style(b):
             sub_free[b] = free
             design_ix.setdefault(b[2:], []).append(b)
     for k in design_ix:
@@ -12735,6 +12741,8 @@ def _scope_brand_match(scope, b):
         return False
 
 def _scope_has_style(scope, sku):
+    if _is_amazon_style(sku):
+        return False   # Amazon styles never reach a customer link, whatever its scope (Dec 4 2026)
     if scope.get('all'):
         return True
     base = get_base_style(str(sku or ''))
@@ -12766,6 +12774,8 @@ def _scope_has_brandstr(scope, raw):
         return False
 
 def _scope_has_item(scope, it):
+    if _is_amazon_style(it.get('sku')):
+        return False   # Amazon styles never reach a customer link (Dec 4 2026)
     if scope.get('all'):
         return True
     if _scope_brand_match(scope, str(it.get('brand') or '').upper()):
@@ -12860,6 +12870,25 @@ def _one_time_nj_uncommit(row, cover):
     except (TypeError, ValueError):
         return
     row['committed'] = c + cover if c < 0 else max(0, c - cover)
+
+
+# Amazon styles are never shown to customers (David, Dec 4 2026): not on a catalog
+# link, not on a catalog export, not on a staff or phone Customer View export, not on
+# a customer-view line sheet or stock deck. Amazon styles are the AM prefix (Amazon)
+# and the 1P prefix (Amazon 1P, Vendor Central). Admin views, the Amazon agent and
+# the FBA tools still see them. The desktop page applies the same rule
+# (_isAmazonStyle, in its shared customer strip _njStripForCatalog).
+_AMAZON_STYLE_PREFIXES = ('AM', '1P')
+
+
+def _is_amazon_style(sku):
+    return str(sku or '').strip().upper()[:2] in _AMAZON_STYLE_PREFIXES
+
+
+def _drop_amazon_rows(rows, key='sku'):
+    """Customer scope: the rows that are not Amazon styles, as a new list."""
+    return [r for r in (rows or [])
+            if not (isinstance(r, dict) and _is_amazon_style(r.get(key)))]
 
 
 def _strip_nj_rows(rows, lookup_nj=False, lookup_abfi=None):
@@ -13165,6 +13194,8 @@ def _customer_export_scrub(rows, view_mode, nj_stripped, abfi_stripped=None,
     vm = str(view_mode or '').lower()
     scoped = getattr(g, '_catalog_scope', None) is not None
     authed_customer_view = (vm in ('all', 'ats') and not scoped)
+    # 0. Amazon styles (AM, 1P) are never on a customer sheet (Dec 4 2026).
+    rows = _drop_amazon_rows(rows)
     rows = _strip_nj_rows(rows,
                           lookup_nj=authed_customer_view and not bool(nj_stripped),
                           lookup_abfi=authed_customer_view and not bool(abfi_stripped))
@@ -13187,6 +13218,8 @@ def _flt_production(data, scope):
         for r in rows:
             if str(r.get('warehouse') or '').upper() in _HIDDEN_LANDING_WH:
                 continue
+            if _is_amazon_style(r.get('style')):
+                continue   # Amazon production lines too, even when the brand is in scope
             if not (_scope_has_style(scope, r.get('style')) or _scope_has_brandstr(scope, r.get('brand'))):
                 continue
             # Customers see the production ref (2-letter factory prefix is derived from
@@ -20695,6 +20728,8 @@ def _line_sheet_split_by_brand(t, customer_view=False, keep_title=False):
     hl_hidden, hl_visible = _hidden_landing_maps() if customer_view else ({}, {})
     units, codes = {}, {}
     for r in rows:
+        if customer_view and _is_amazon_style(r.get('style')):
+            continue   # never on a customer sheet (Dec 4 2026)
         wh = r['total_warehouse']
         inc = int(r.get('incoming') or 0)
         if customer_view:
@@ -20924,6 +20959,14 @@ def _ai_tool_build_line_sheet(params):
         else:
             rows, _ = _ai_agent_filter(t)
             color_q = (t.get('color') or '').strip().lower() or None
+        # Customer view: Amazon styles (AM, 1P) never print (Dec 4 2026). Named in the
+        # tab's summary like every other style a sheet leaves off.
+        amazon_off = []
+        if customer_view:
+            _kept = []
+            for r in rows:
+                (amazon_off if _is_amazon_style(r.get('style')) else _kept).append(r)
+            rows = _kept
         items = []
         # David (Sep 23 2026): no more 300-style tabs (Nautica lost 124 styles).
         # 2,000 is a pure service guard: no single brand comes near it, so a
@@ -21017,6 +21060,9 @@ def _ai_tool_build_line_sheet(params):
             entry = {'tab': t.get('title') or f'Tab {ti + 1}', 'styles': 0, 'skipped': True}
             if missing_req:
                 entry['skus_not_found'] = missing_req
+            if amazon_off:
+                entry['amazon_styles_left_off'] = ([r['style'] for r in amazon_off]
+                                                   if skus_req else len(amazon_off))
             summary.append(entry)
             continue
         try:
@@ -21032,6 +21078,9 @@ def _ai_tool_build_line_sheet(params):
         tab_meta.append((tabs_out[-1], entry, bool(skus_req), t))
         if missing_req:
             entry['skus_not_found'] = missing_req
+        if amazon_off:
+            entry['amazon_styles_left_off'] = ([r['style'] for r in amazon_off]
+                                               if skus_req else len(amazon_off))
         if over_cap:
             # Never let a silent cap read as full coverage: name the dropped styles
             # on the curated path so the model can move them to another tab or warn.
@@ -22564,7 +22613,7 @@ def _pres_stock_cards(source, customer_view, spec, params):
     windowed = source != 'warehouse' and bool(d_before or d_after or x_before or x_after)
     min_units = _pres_int(params.get('min_units'))
     stats = {'size_rows_skipped': 0, 'smart_routed': 0, 'fifo_fallback': 0, 'assigned': 0,
-             'orders_feed_ok': bool(orders_ok)}
+             'orders_feed_ok': bool(orders_ok), 'amazon_skipped': 0}
     cards = []
     for sku in order:
         if _is_sized_sku(sku):
@@ -22574,6 +22623,9 @@ def _pres_stock_cards(source, customer_view, spec, params):
         base = sku.split('-')[0]
         brand = _pres_card_brand(sku, m['brand'])
         if not _pres_passes(spec, sku, base, brand):
+            continue
+        if customer_view and _is_amazon_style(sku):
+            stats['amazon_skipped'] += 1   # never on a customer deck or sheet (Dec 4 2026)
             continue
         q = dict(m)
         q['committed'] = m['committed'] - virt.get(sku, 0)   # desktop applyManualAllocationsToInventory
@@ -24340,7 +24392,11 @@ def _ai_tool_build_presentation(params):
                                  'between warehouse and overseas (APO/VW bookings and pre-picks FIFO inside the '
                                  'engine), manual and virtual allocations deducted, deduction assignments honoured'
                                  + ('; NJ/ABFI stock and NJ/AE/AW/ABFI-landing lots excluded'
-                                                             if customer_view else ''))
+                                                             if customer_view else '')
+                                 + ('; Amazon styles (AM and 1P prefixes) never shown in customer view'
+                                    if customer_view else ''))
+        if st.get('amazon_skipped'):
+            out['amazon_styles_left_off'] = st['amazon_skipped']
         if not st['orders_feed_ok']:
             out['routing_warning'] = 'open orders feed was unavailable, so styles with orders fell back to FIFO'
         if src == 'warehouse' and (params.get('arrive_before') or params.get('arrive_after')
