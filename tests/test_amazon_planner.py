@@ -24,6 +24,32 @@ def plan(lst, stock, ratio=SLIM, **settings):
     return P.plan_shipment(lst, stock, lambda base: ratio, settings or None)
 
 
+class LaunchTests(unittest.TestCase):
+    # David, Dec 4 2026: a new listing's first shipment, "5 cartons each" (it has no sales to plan from)
+    NEW = 'AMZZPK903SSS'
+    RUN = {'S': 4, 'M': 12, 'L': 12, 'XL': 8}
+
+    def lst(self, inbound=0):
+        return [P.Listing(f'{self.NEW}-{s}', f'B0ZZ903{s}', 'B0ZZPARENT', 0, inbound * q, 0, False)
+                for s, q in self.RUN.items()]                    # out of stock at Amazon: Inactive
+
+    def test_a_new_listing_gets_its_launch_cartons_as_prepacks(self):
+        stock = [P.StockRow(self.NEW, 36 * 28, 0)]
+        self.assertIn('sold only 0', plan(self.lst(), stock, ratio=self.RUN)['skipped'][0]['reason'])
+        out = plan(self.lst(), stock, ratio=self.RUN, launch={self.NEW: 5})
+        (st,) = out['styles']
+        self.assertEqual(('LAUNCH', 5, 5), (st['tier'], st['cartons'], st['prepack_cartons']))
+        self.assertEqual({f'{self.NEW}-S': 20, f'{self.NEW}-M': 60, f'{self.NEW}-L': 60, f'{self.NEW}-XL': 40},
+                         {ln['amazon_sku']: ln['units'] for ln in st['lines']})
+        self.assertIn('Launch quantity David set: 5 cartons', st['why'])
+
+    def test_nothing_more_once_amazon_has_the_launch_quantity_or_transcal_has_none_free(self):
+        stock = [P.StockRow(self.NEW, 36 * 28, 0)]
+        self.assertEqual(0, plan(self.lst(inbound=5), stock, ratio=self.RUN, launch={self.NEW: 5})['totals']['cartons'])
+        held = [P.StockRow(self.NEW, 36 * 28, 36 * 28)]          # all of it held for another customer
+        self.assertEqual(0, plan(self.lst(), held, ratio=self.RUN, launch={self.NEW: 5})['totals']['cartons'])
+
+
 class PlanTests(unittest.TestCase):
 
     def test_prepacks_first_then_single_sizes(self):

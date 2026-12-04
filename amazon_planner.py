@@ -20,6 +20,10 @@ How a style is judged (David's team model, the Sep 2026 Q4 replens):
     velocity     units sold in the last 30 days across the style's Amazon SKUs, FBM twins included
     tier         HOT >= 300 sold -> target 1,512 at Amazon; STRONG 100+ -> 1,008;
                  MODERATE 30+ -> 720; SLOW 10+ -> 504; under 10 -> nothing is sent
+    launch       a new listing has no sales to plan from, so a style David gives a launch quantity
+                 (settings 'launch': {style: cartons}) is kept at that many cartons at Amazon until
+                 it sells 10 in 30 days, as prepacks, with no 8-month cap (David, Dec 4 2026: the
+                 first DKNY short sleeve shipment, "5 cartons each")
     at Amazon    available + inbound (reserved is ignored)
     skipped      240+ days of cover at Amazon, or less than one carton short of the target
     size targets the target split 70% by each size's own sales, 30% by the prepack ratio
@@ -90,6 +94,7 @@ DEFAULTS = {
     'leftover_shipment': True,      # types Transcal has fewer than 5 of go in a second shipment that pays the fee
     'size_hole_days': 30,           # a size under this many days at Amazon is filled even when its style is full (Dec 2 2026)
     'nearly_out': 12,               # under this at Amazon a size's best month of the last 3 is its pace (with best_month)
+    'launch': {},                   # {style: cartons} for a new listing that has not sold 10 in 30 days yet (Dec 4 2026)
     # brands the agent never ships, by the brand code in the style # (AM + code): David, Dec 1
     # 2026: "i dont want this agent to ever do ben sherman as a brand, or chaps"
     'excluded_brands': {'BE': 'Ben Sherman', 'CH': 'Chaps'},
@@ -347,6 +352,9 @@ def plan_shipment(listings, stock, prepack_for, settings=None, best_month=None):
         velocity = sum(sold.values())
         at_amazon = sum(at_amz.values())
         target, tier = _tier(velocity, cfg['tiers'])
+        launch = _launch_cartons(cfg, base)
+        if not target and launch:
+            target, tier = launch * K.CARTON_UNITS, 'LAUNCH'
         if not target:
             skipped.append({'base': base, 'reason': f'sold only {velocity} in 30 days'})
             continue
@@ -390,7 +398,7 @@ def plan_shipment(listings, stock, prepack_for, settings=None, best_month=None):
 
         # never more than max_cover days of the style's sales at Amazon after the shipment
         cover_bound = False
-        if max_cover is not None and not full:
+        if max_cover is not None and not full and tier != 'LAUNCH':    # a launch has no sales to cover
             cover_cap = int(max(0.0, est_velocity / 30.0 * max_cover - at_amazon) // K.CARTON_UNITS)
             if cover_cap <= 0:
                 full = f'Amazon has {at_amazon} (about {days} days): more would be over {_span(max_cover)} of its sales'
@@ -615,8 +623,19 @@ def plan_shipment(listings, stock, prepack_for, settings=None, best_month=None):
             'totals': {'styles': len(styles), 'cartons': len(every), 'units': sum(c.units for c in every)}}
 
 
+def _launch_cartons(cfg, base):
+    """The launch quantity David set for this style (cartons), else 0."""
+    try:
+        return max(0, int(dict(cfg.get('launch') or {}).get(base) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def why_text(velocity, at_amazon, days, tier, target):
     """One plain sentence for the email: why this style is on the shipment."""
+    if tier == 'LAUNCH':
+        return (f'New listing: sold {velocity:,} in the last 30 days. Amazon has {at_amazon:,} including inbound. '
+                f'Launch quantity David set: {target // K.CARTON_UNITS} cartons ({target:,} units).')
     left = 'none left' if not at_amazon else (f'about {days} days left' if days is not None else 'no recent sales')
     return (f'Sold {velocity:,} in the last 30 days. Amazon has {at_amazon:,} including inbound ({left}). '
             f'Target for a {tier.lower()} seller is {target:,}.')
