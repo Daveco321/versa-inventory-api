@@ -8918,6 +8918,14 @@ def save_overrides():
                 # Unconditional — the generator queues a follow-up if a run is in flight
                 trigger_background_generation()
 
+            # A photo saved embedded moves to its own S3 file once saving goes quiet
+            # (see _ovr_photos_to_files, Dec 3 2026). Never fails the save.
+            try:
+                if any(_ovr_is_embedded(v) for v in overrides.values()):
+                    _ovr_auto_schedule()
+            except Exception as e:
+                print(f"  [photo files] could not schedule: {e}", flush=True)
+
             return jsonify({"success": True, "count": len(merged), "invalidated": len(changed_styles),
                             "deleted_applied": deleted_applied})
         else:
@@ -9088,6 +9096,32 @@ def extract_override_images_status():
 # The machine key may call it (maintenance channel, like /admin/claude-uploads).
 _OVR_IMG_PREFIX = 'ALL INVENTORY Photos/STYLE OVERRIDES/'
 _OVR_NAME_OK = re.compile(r'^[A-Z0-9][A-Z0-9._/-]*$')
+# A key's OWN file may also carry spaces (Dec 3 2026): size rows such as
+# 'KHGBWS001RFB 16-16.5 32' or 'BLS19270 L' were always kept embedded, yet every
+# reader handles such a name. The desktop and the phone show the record's link;
+# exports fetch '<name>.jpg' through requests, which sends the space as %20;
+# /image?sku= takes spaces (_SKU_PARAM_OK) and quotes the name; the image audit
+# unquotes the link. A BASE copy keeps the strict rule above: the base cut from a
+# size row ('KHGBWS001RFB 16') is not a style.
+_OVR_FILE_NAME_OK = re.compile(r'^[A-Z0-9][A-Z0-9 ._/-]*$')
+
+
+def _ovr_file_name_ok(name):
+    return (bool(_OVR_FILE_NAME_OK.match(name)) and not name.endswith(('-', ' ', '/', '.'))
+            and '..' not in name and '//' not in name and '/./' not in name)
+
+
+def _ovr_link(name, md5=None):
+    """Public link of STYLE OVERRIDES/<name>.jpg, the image of a record whose photo
+    lives in its own file. A space is sent as %20; other key names stay as they are,
+    the same links the Nov 17 and Dec 3 moves wrote. md5 adds ?v=<first 8>, so a
+    replaced photo gets a new link: a tab that showed the old file under the old
+    link can never take it from its browser cache (S3 ignores the query)."""
+    from urllib.parse import quote
+    link = f"{S3_OVERRIDES_IMG_URL}/{quote(str(name), safe='/._-')}.jpg"
+    return f"{link}?v={md5[:8]}" if md5 else link
+
+
 _ovr_move_lock = threading.Lock()
 _ovr_move_state = {'running': False, 'done': False, 'error': None, 'started_at': None,
                    'total': 0, 'verified': 0, 'failed': [], 'backup': None, 'result_key': None}
@@ -9146,7 +9180,7 @@ def _ovr_move_plan(overrides, folder, base_copies=True):
     embedded = [k for k, v in overrides.items() if _ovr_is_embedded(v)]
     for k in embedded:
         name = str(k).upper().strip()
-        if name != k or not _OVR_NAME_OK.match(name) or name.endswith('-'):
+        if name != k or not _ovr_file_name_ok(name):
             kept.append({'key': k, 'reason': 'key cannot be used as a file name'})
             continue
         try:
@@ -9377,6 +9411,185 @@ def _ovr_dedupe(files, dry_run=True):
     return res, 200
 
 
+# ── Override photos become S3 files after a save (Dec 3 2026, David) ─────
+# The style editor embeds each photo (base64) in style_overrides.json. 131 arrived
+# in the 2 days after the Nov 17 clean-up and the file was back at 30 MB on Dec 3,
+# past the 20 s the desktop waits, so its cards ran with no overrides at all. A save
+# that carries a photo now schedules _ovr_photos_to_files: every embedded photo is
+# written to STYLE OVERRIDES/<KEY>.jpg (read back: ETag == md5 of the bytes) and that
+# record's image becomes the link of its own file, the same photo for every reader
+# (desktop and phone show the link, exports and /image read the file by name). The
+# record's other fields stay. It runs only once nobody has saved overrides for a
+# minute: the page that saved a photo checks its save right after (what it sent
+# against what the server holds), so the record must not change under that check.
+# The write is conditional on the version the pass read, so a save meanwhile wins
+# and the pass tries again later. A photo that cannot be a file stays embedded.
+_OVR_AUTO_DELAY = 90          # seconds after a save that carried a photo
+_OVR_AUTO_QUIET = 60          # nobody saved overrides for this long
+_OVR_AUTO_RETRY = 60          # busy: the next try
+_OVR_AUTO_MAX_TRIES = 60      # about an hour of trying; the next photo save starts again
+_OVR_AUTO_LAST_KEY = 'inventory/overrides_backups/photo_links_last.json'
+_ovr_auto_lock = threading.Lock()
+_ovr_auto_state = {'timer': None, 'tries': 0, 'trigger': None, 'running': False, 'last': None}
+
+
+def _ovr_drop_photo_caches(keys):
+    """A record's photo changed (embedded -> link): the same evictions as POST /overrides."""
+    with _img_lock:
+        for s in keys:
+            _img_cache.pop(s, None)
+            _img_cache.pop('sku:' + str(s).upper(), None)
+            for k in [k for k in list(_img_cache.keys())
+                      if isinstance(k, str) and k.startswith(f"__override__:{s}:")]:
+                _img_cache.pop(k, None)
+    with _web_img_lock:
+        for s in keys:
+            _web_img_cache.pop(str(s).upper(), None)
+            _web_img_cache.pop(get_base_style(s), None)
+    _thumb_drop(list(keys))
+    _ovr_names_reset()
+
+
+def _ovr_photos_to_files(quiet=_OVR_AUTO_QUIET, only=None):
+    """One pass (see above). only = exact keys to limit it to (a trial run).
+    Returns a dict whose 'status' is done, nothing, busy or error."""
+    from datetime import timezone
+    global _overrides_last_saved
+    s3 = get_s3()
+    head = s3.head_object(Bucket=S3_BUCKET, Key=S3_OVERRIDES_KEY)
+    head_etag = str(head.get('ETag', '')).strip('"')
+    modified = head.get('LastModified')
+    age = (datetime.now(timezone.utc) - modified).total_seconds() if modified else None
+    if quiet and (age is None or age < quiet):
+        return {'status': 'busy', 'why': f'overrides were saved {int(age or 0)} s ago'}
+    with _overrides_lock:
+        local = _s3_overrides_etag
+    if local != head_etag or not _overrides_loaded:
+        load_overrides_from_s3()
+    with _overrides_lock:
+        snap_json = json.dumps(_style_overrides)
+        etag = _s3_overrides_etag
+    if not etag or etag != head_etag:
+        return {'status': 'busy', 'why': 'overrides changed while the pass read them'}
+    snapshot = json.loads(snap_json)
+    pick = snapshot if only is None else {k: v for k, v in snapshot.items() if k in only}
+    folder = _ovr_folder_listing(s3)
+    plan, data = _ovr_move_plan(pick, folder, base_copies=False)
+    if not data:
+        return {'status': 'nothing', 'embedded': plan['embedded'], 'kept': plan['kept']}
+    writing = {w['key'] for w in plan['writes']}
+    ready = {k for k in data if k not in writing}     # its exact file is already in the folder
+    written, failed = [], []
+    for w in plan['writes']:
+        b = data[w['key']][0]
+        key = _OVR_IMG_PREFIX + w['file']
+        try:
+            s3.put_object(Bucket=S3_BUCKET, Key=key, Body=b, ContentType='image/jpeg')
+            h = s3.head_object(Bucket=S3_BUCKET, Key=key)
+            if (str(h.get('ETag', '')).strip('"') == w['md5']
+                    and int(h.get('ContentLength') or 0) == len(b)):
+                ready.add(w['key'])
+                written.append(w)
+            else:
+                failed.append({'key': w['key'], 'error': 'read-back did not match'})
+        except Exception as e:
+            failed.append({'key': w['key'], 'error': str(e)[:160]})
+    if written:
+        # a new or replaced file shows at once (the -V and size cards that read it too)
+        _ovr_drop_photo_caches([w['key'] for w in written])
+        paths = ['/' + (_OVR_IMG_PREFIX + w['file']).replace(' ', '+') for w in written]
+        threading.Thread(target=_invalidate_cloudfront, args=(paths,), daemon=True).start()
+    base = {'embedded': plan['embedded'], 'kept': plan['kept'], 'failed': failed,
+            'written': [{'key': w['key'], 'action': w['action'], 'md5': w['md5'], 'bytes': w['bytes']}
+                        for w in written]}
+    if not ready:
+        return {'status': 'error', 'error': 'no photo reached S3', **base}
+    merged = json.loads(snap_json)
+    for k in sorted(ready):
+        rec = dict(merged[k])
+        rec['image'] = _ovr_link(k, data[k][1])
+        merged[k] = rec
+    # a save while the photos uploaded wins: the files stay, the records wait for the next pass
+    head2 = s3.head_object(Bucket=S3_BUCKET, Key=S3_OVERRIDES_KEY)
+    if str(head2.get('ETag', '')).strip('"') != etag:
+        return {'status': 'busy', 'why': 'someone saved overrides while the photos uploaded', **base}
+    ts = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+    backup_key = f"inventory/overrides_backups/style_overrides_pre_photo_links_{ts}.json"
+    s3.put_object(Bucket=S3_BUCKET, Key=backup_key, Body=snap_json.encode('utf-8'),
+                  ContentType='application/json')
+    res = save_overrides_to_s3(merged, if_match=etag)
+    if res == 'conflict':
+        return {'status': 'busy', 'why': 'someone saved overrides at the same moment',
+                'backup': backup_key, **base}
+    if not res:
+        return {'status': 'error', 'error': 'saving the overrides to S3 failed', 'backup': backup_key, **base}
+    _overrides_last_saved = time.time()
+    _ovr_drop_photo_caches(sorted(ready))
+    return {'status': 'done', 'linked': sorted(ready), 'backup': backup_key,
+            'mb_before': round(len(snap_json) / 1e6, 2), 'mb_after': round(len(json.dumps(merged)) / 1e6, 2),
+            **base}
+
+
+def _ovr_auto_run(trigger, only=None):
+    """Run one pass unless one is already running on this worker; keep and log its result."""
+    with _ovr_auto_lock:
+        if _ovr_auto_state['running']:
+            return {'status': 'busy', 'why': 'a pass is already running on this worker', 'trigger': trigger}
+        _ovr_auto_state['running'] = True
+    try:
+        res = _ovr_photos_to_files(only=only)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        res = {'status': 'error', 'error': str(e)[:300]}
+    finally:
+        with _ovr_auto_lock:
+            _ovr_auto_state['running'] = False
+    res['trigger'] = trigger
+    res['finished_at'] = datetime.utcnow().isoformat() + 'Z'
+    with _ovr_auto_lock:
+        _ovr_auto_state['last'] = res
+    st = res.get('status')
+    if st in ('done', 'error') or trigger == 'manual':
+        try:
+            get_s3().put_object(Bucket=S3_BUCKET, Key=_OVR_AUTO_LAST_KEY,
+                                Body=json.dumps(res).encode('utf-8'), ContentType='application/json')
+        except Exception as e:
+            print(f"  [photo files] result not saved: {e}", flush=True)
+    if st != 'nothing':
+        print(f"  [photo files] {trigger}: {st}, {len(res.get('linked') or [])} linked, "
+              f"{len(res.get('written') or [])} written, {len(res.get('failed') or [])} failed, "
+              f"{len(res.get('kept') or [])} kept {res.get('why') or res.get('error') or ''}", flush=True)
+    return res
+
+
+def _ovr_auto_tick():
+    with _ovr_auto_lock:
+        _ovr_auto_state['timer'] = None
+        _ovr_auto_state['tries'] += 1
+        tries, trigger = _ovr_auto_state['tries'], _ovr_auto_state['trigger'] or 'save'
+    res = _ovr_auto_run(trigger)
+    st = res.get('status')
+    if (st == 'busy' and tries < _OVR_AUTO_MAX_TRIES) or (st == 'error' and tries < 3):
+        _ovr_auto_schedule(_OVR_AUTO_RETRY, trigger, fresh=False)
+
+
+def _ovr_auto_schedule(delay=_OVR_AUTO_DELAY, trigger='save', fresh=True):
+    """Run a pass `delay` seconds from now. One pending run per worker: a later
+    save pushes it back, so a burst of saves ends in one pass."""
+    with _ovr_auto_lock:
+        old = _ovr_auto_state.get('timer')
+        if old is not None:
+            old.cancel()
+        if fresh:
+            _ovr_auto_state['tries'] = 0
+        _ovr_auto_state['trigger'] = trigger
+        t = threading.Timer(delay, _ovr_auto_tick)
+        t.daemon = True
+        _ovr_auto_state['timer'] = t
+    t.start()
+
+
 @app.route('/admin/override-images/move', methods=['POST', 'OPTIONS'])
 def admin_override_images_move():
     if request.method == 'OPTIONS':
@@ -9420,7 +9633,26 @@ def admin_override_images_move():
         if phase == 'dedupe':
             res, code = _ovr_dedupe(body.get('files') or [], body.get('dry_run', True) is not False)
             return jsonify(res), code
-        return jsonify({'error': 'phase must be plan, upload, status, strip or dedupe'}), 400
+        if phase == 'links':
+            # the save-time pass, started now in the background (same quiet rule);
+            # "keys": [...] limits it to those exact keys, for a trial
+            only = body.get('keys')
+            only = {str(k) for k in only} if isinstance(only, list) else None
+            threading.Thread(target=_ovr_auto_run, args=('manual', only), daemon=True).start()
+            return jsonify({'ok': True, 'phase': 'links', 'started': True,
+                            'keys': sorted(only) if only is not None else 'all',
+                            'result_key': _OVR_AUTO_LAST_KEY})
+        if phase == 'links_status':
+            try:
+                obj = get_s3().get_object(Bucket=S3_BUCKET, Key=_OVR_AUTO_LAST_KEY)
+                last = json.loads(obj['Body'].read().decode('utf-8'))
+            except Exception as e:
+                last = {'error': 'no result yet: ' + str(e)[:120]}
+            with _ovr_auto_lock:
+                here = {'running': _ovr_auto_state['running'], 'pending': _ovr_auto_state['timer'] is not None,
+                        'tries': _ovr_auto_state['tries']}
+            return jsonify({'ok': True, 'phase': 'links_status', 'last_saved_result': last, 'this_worker': here})
+        return jsonify({'error': 'phase must be plan, upload, status, strip, dedupe, links or links_status'}), 400
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -13332,6 +13564,13 @@ def startup_sync():
     print("="*60)
 
     load_overrides_from_s3()
+    # Photos saved embedded just before a restart lost their pending pass: one
+    # worker runs it 30 minutes after start (on Render only, never in the tests).
+    try:
+        if os.environ.get('RENDER') and worker_leader.is_leader():
+            _ovr_auto_schedule(1800, 'startup')
+    except Exception as e:
+        print(f"  [photo files] startup pass not scheduled: {e}", flush=True)
     load_manual_allocations_from_s3()
     load_deduction_assignments_from_s3()
     load_prepack_defaults_from_s3()
