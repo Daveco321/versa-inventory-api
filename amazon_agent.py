@@ -776,7 +776,7 @@ class Agent:
         result = AP.plan(listings, wh_rows, lots, ratio_of, _ny(now).date(), s.get('production_rules') or None)
         # what David asked for by hand (a new listing, a reorder in its original size run), on the sheet
         # with the rest until Versa Docs has it (Dec 3 2026: the USPA dress pants)
-        adds = AP.manual_adds(s.get('production_adds') or [], wh_rows, lots)
+        adds = AP.manual_adds(s.get('production_adds') or [], wh_rows, lots, _ny(now).date())
         if adds:
             result['more'] += adds
             main = [x for x in result['more'] if not x['your_call']]

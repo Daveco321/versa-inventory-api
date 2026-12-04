@@ -555,13 +555,15 @@ def category_of(base):
     return 'Long sleeve'
 
 
-def manual_adds(adds, warehouse=(), lots=()):
+def manual_adds(adds, warehouse=(), lots=(), today=None):
     """Production David asks for by hand that the plan cannot work out itself, shown on the sheet like a
     planned style (David, Dec 3 2026, the USPA dress pants: a new listing whose last lot went to another
     customer, "put those in production again, make sure they match the size scale of the original
     production order"). Each add, in the agent's encrypted settings ('production_adds'): {'style', 'run':
     {size: pieces in one carton, in carton order}, 'cartons', 'note'?, 'factory'?, 'parent'?}. Whole cartons
-    of that run. An add drops off once Versa Docs has open production for the style of at least its units.
+    of that run. An add drops off once Versa Docs has new production for the style of at least its units:
+    a lot not shipped yet (no ETD, or an ETD after today). A lot already on the water was in view when the
+    add was made (David, Dec 4 2026: make up what other customers take out of a lot in transit).
     Free stock and coming in are the style's own (other customers' holds taken off)."""
     free, coming, placed = {}, {}, {}
     for r in warehouse or []:
@@ -571,6 +573,9 @@ def manual_adds(adds, warehouse=(), lots=()):
         free[b] = free.get(b, 0) + max(0, on - held)
         coming[b] = coming.get(b, 0) + max(0, inc - max(0, held - on))
     for lot in lots or []:
+        etd = lot.get('etd')
+        if today and hasattr(etd, 'year') and date(etd.year, etd.month, etd.day) <= today:
+            continue                                     # shipped already: it was there when the add was made
         b = K.base_of(lot.get('style'))
         placed[b] = placed.get(b, 0) + max(0, int(lot.get('units') or 0))
     out = []

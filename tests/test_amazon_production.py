@@ -309,6 +309,10 @@ class SheetTests(unittest.TestCase):
         self.assertEqual(210, {r['size']: r['produce'] for r in x['rows']}['34/32'])
         # once Versa Docs has the production, it drops off
         self.assertEqual([], AP.manual_adds([add], wh, [{'style': 'AMUSPPP96SRS', 'units': 1512}]))
+        # a lot already shipped was there when the add was made, so it does not count; new production does
+        sailed = {'style': 'AMUSPPP96SRS', 'units': 1512, 'etd': date(2026, 11, 2)}
+        self.assertEqual(1, len(AP.manual_adds([add], wh, [sailed], TODAY)))
+        self.assertEqual([], AP.manual_adds([add], wh, [dict(sailed, etd=date(2027, 1, 5))], TODAY))
         out = run(listings('AMUSZZ902RFB', months=steady(30), parent='B0ZZPARENT2'))
         out['more'] += [x]
         wb = openpyxl.load_workbook(io.BytesIO(AP.workbook(out, TODAY, lambda b: {})))
