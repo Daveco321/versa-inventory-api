@@ -954,6 +954,21 @@ class ProductionCheckTests(unittest.TestCase):
                 snap['fba'][sku] = [5, 0, 100, 0]                   # reserved for customer orders: sold
         self.assertEqual(['AMZZSU901SLS', 1584, 44], self.h.agent.production_report(NOW, dry_run=True)['more'][0])
 
+    def test_a_check_sent_again_the_same_day_replaces_the_first_and_repeats_nothing(self):
+        # Dec 7 2026: the morning check missed units Amazon was still processing; David asked for it again
+        self.h.agent.production_report(NOW)
+        later = NOW + timedelta(hours=3)
+        self.assertEqual('already_sent', self.h.agent.production_report(later)['status'])
+        self.assertEqual('sent', self.h.agent.production_report(later, force=True)['status'])
+        mail = self.h.sent[-1]
+        self.assertEqual('Updated: Amazon production check: 2 styles need production (11/23)', mail['subject'])
+        self.assertIn('This replaces the check sent Monday, November 23 at 8:00 AM.', mail['html'])
+        import openpyxl
+        wb = openpyxl.load_workbook(io.BytesIO(base64.b64decode(mail['attachments'][0]['content'])))
+        cells = ' '.join(str(c.value) for ws in wb.worksheets for row in ws.iter_rows() for c in row if c.value)
+        self.assertNotIn('also on the', cells)
+        self.assertNotIn('This replaces', self.h.sent[0]['html'])          # the first one said nothing of the kind
+
     def test_production_placed_in_versa_docs_is_not_asked_for_again_and_a_repeat_says_so(self):
         self.h.agent.production_report(NOW)
         self.h.incoming = {'AMZZSU901SLS': 1584}            # placed: Versa Docs now has it coming

@@ -639,10 +639,11 @@ def _keep_text(x):
 
 
 # ── the email David and Mark get ─────────────────────────────────────────────
-def email(result, when, meta_for=None, notes=None):
+def email(result, when, meta_for=None, notes=None, replaces=None):
     """(subject, html) for the weekly check: a short summary, one line per tab of the attached sheet (David,
     Dec 3 2026: "i just need a sheet, one tab per brand, and seperate tabs for the nautica listing thats done
-    by size"). For David with the watchers copied: nothing is ordered."""
+    by size"). For David with the watchers copied: nothing is ordered. replaces: when the check was sent
+    again the same week, the earlier one's day and time; the subject and first line say it replaces it."""
     import html as _html
     e = _html.escape
     tabs = sheet_tabs(result['more'], meta_for)
@@ -650,6 +651,8 @@ def email(result, when, meta_for=None, notes=None):
     n = len(main)
     subject = (f"Amazon production check: {n} style{'' if n == 1 else 's'} need{'s' if n == 1 else ''} production "
                f"({when.month}/{when.day})")
+    if replaces:
+        subject = 'Updated: ' + subject
     cell = 'padding:5px 9px;border-bottom:1px solid #e5e7eb;vertical-align:top'
     num = cell + ';text-align:right;white-space:nowrap'
     head = 'padding:6px 9px;background:#ADD8E6;text-align:left;white-space:nowrap'
@@ -665,9 +668,10 @@ def email(result, when, meta_for=None, notes=None):
              f'<td style="{num}"><b>{sum(x["cartons"] for x in main)}</b></td></tr>')
     table = (f'<table style="border-collapse:collapse"><tr><th style="{head}">Tab</th><th style="{headr}">Styles</th>'
              f'<th style="{headr}">Units</th><th style="{headr}">Cartons</th></tr>{rows}</table>')
-    body = [f'<p style="{p}">Your weekly Amazon production check. <b>Nothing has been ordered.</b> Orders and '
-            'allocations for other customers count as gone, and production already in Versa Docs counts as coming '
-            'in, so a style you placed is not asked for again.</p>']
+    body = [f'<p style="{p}"><b>This replaces the check sent {e(replaces)}.</b> Use this one.</p>'] if replaces else []
+    body += [f'<p style="{p}">Your weekly Amazon production check. <b>Nothing has been ordered.</b> Orders and '
+             'allocations for other customers count as gone, and production already in Versa Docs counts as coming '
+             'in, so a style you placed is not asked for again.</p>']
     body.append(table if tabs else f'<p style="{p}">No style needs production this week.</p>')
     body.append(f'<p style="margin:10px 0">{e(RULES_TEXT)}</p>')
     body += [f'<p style="{p}">{e(x)}</p>' for x in (notes or []) if x]

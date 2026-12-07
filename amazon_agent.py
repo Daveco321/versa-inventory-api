@@ -729,9 +729,13 @@ class Agent:
         with self._exclusive(600):
             st = self._state()
             last = st.get('production') or {}
-            if (not dry_run and not force and last.get('at') and last.get('email')
-                    and _ny(_parse(last['at'])).isocalendar()[:2] == _ny(now).isocalendar()[:2]):
+            same_week = bool(last.get('at') and last.get('email')
+                             and _ny(_parse(last['at'])).isocalendar()[:2] == _ny(now).isocalendar()[:2])
+            if not dry_run and not force and same_week:
                 return {'status': 'already_sent', 'detail': f"this week's check went on {last['at']}"}
+            # sent again on purpose the same week (Dec 7 2026: the morning check missed units Amazon was
+            # still processing, and David asked for it again): it says which email it replaces
+            replaces = _sent_at_text(last['at']) if force and same_week else None
             if not dry_run:
                 st.setdefault('production', {})['tried'] = _iso(now)
             self._log(st, now, 'production_started', 'dry run' if dry_run else 'for David and the watchers')
@@ -788,7 +792,8 @@ class Agent:
         for x in result['more']:
             if x['base'] in prev and prev[x['base']].get('first'):
                 first = _ny(_parse(prev[x['base']]['first']))
-                x['repeat_since'] = f'{first:%b} {first.day}'
+                if first.date() < _ny(now).date():          # the same day again is a correction, not a repeat
+                    x['repeat_since'] = f'{first:%b} {first.day}'
         meta = {}
 
         def meta_for(base):
@@ -801,7 +806,7 @@ class Agent:
         notes = []
         if problems:
             notes.append('Not everything could be read, so some numbers may be wrong: ' + '; '.join(problems[:3]))
-        subject, html = AP.email(result, _ny(now), meta_for, notes)
+        subject, html = AP.email(result, _ny(now), meta_for, notes, replaces=replaces)
         # a swatch for every style in the sheet (the platform's own photo) and each size in letter
         # and dress-shirt sizing from its prepack rule (David, Dec 2 2026)
         bases = list(dict.fromkeys(x['base'] for x in result['more']))        # the styles on the sheet
@@ -1777,6 +1782,12 @@ def _parse(stamp):
 def _day(dt):
     t = _ny(dt)
     return f'{t:%A, %B} {t.day}'
+
+
+def _sent_at_text(stamp):
+    """'Monday, December 7 at 8:21 AM' (New York) for a stored UTC stamp."""
+    t = _ny(_parse(stamp))
+    return f"{_day(t)} at {t.hour % 12 or 12}:{t.minute:02d} {'AM' if t.hour < 12 else 'PM'}"
 
 
 def _domain(addr):
