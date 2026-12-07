@@ -64,7 +64,7 @@ class PullTests(unittest.TestCase):
         snap = Y.pull(client, now=NOW)
         self.assertEqual([], snap['problems'])
         self.assertEqual({'AMZZSU901SLS-M-FBA': 3, 'AMZZSU901SLS-M-FBM': 3}, snap['sold'])
-        self.assertEqual([40, 48, 3, 1], snap['fba']['AMZZSU901SLS-M-FBA'])
+        self.assertEqual([40, 48, 3, 1, 0], snap['fba']['AMZZSU901SLS-M-FBA'])
         self.assertEqual('AMZZSU901SLS - L', snap['listings'][1][0])        # kept exactly as listed
         self.assertEqual(datetime(2026, 10, 24, 13, 0, tzinfo=timezone.utc), client.order_range[0])
         flat = repr(snap)
@@ -89,6 +89,35 @@ class ListingTests(unittest.TestCase):
         self.assertFalse(rows['AMZZSU903SLS-XL'].active)                    # FBA stock but no listing row
         self.assertEqual(7, rows['AMZZSU903SLS-XL'].available)
         self.assertEqual(0, rows['AMZZSU901SLS - L'].sold30)                # the multi-channel order is not counted
+
+
+class ProcessingTests(unittest.TestCase):
+    """Dec 7 2026: a size showed 0 available and 0 inbound while Amazon held hundreds of it in FC
+    processing (plus a few moving between warehouses), so the agent asked for more cartons. Those
+    units count as at Amazon; units reserved for customer orders are sold and do not."""
+
+    SUMMARY = {'sellerSku': 'AMZZSU901SLS-MT-FBA', 'inventoryDetails': {
+        'fulfillableQuantity': 0, 'inboundWorkingQuantity': 0,
+        'reservedQuantity': {'totalReservedQuantity': 486, 'pendingCustomerOrderQuantity': 4,
+                             'pendingTransshipmentQuantity': 2, 'fcProcessingQuantity': 480},
+        'researchingQuantity': {'totalResearchingQuantity': 1},
+        'unfulfillableQuantity': {'totalUnfulfillableQuantity': 2}}}
+
+    def test_processing_and_transfers_are_kept_customer_orders_are_not(self):
+        self.assertEqual([0, 0, 486, 2, 482], Y._fba_rows([self.SUMMARY])['AMZZSU901SLS-MT-FBA'])
+
+    def test_the_planner_row_carries_them(self):
+        snap = {'listings': [['AMZZSU901SLS-MT-FBA', 'B0ZZ000009', 'Inactive', 'AMAZON_NA', 'Test shirt']],
+                'fba': Y._fba_rows([self.SUMMARY]), 'sold': {'AMZZSU901SLS-MT-FBA': 50}}
+        (row,) = Y.listings_from(snap)
+        self.assertEqual((0, 0, 482, 50), (row.available, row.inbound, row.processing, row.sold30))
+
+    def test_a_snapshot_taken_before_reads_as_nothing_in_processing(self):
+        snap = {'listings': [['AMZZSU901SLS-M-FBA', 'B0ZZ000001', 'Active', 'AMAZON_NA', 'Test shirt']],
+                'fba': {'AMZZSU901SLS-M-FBA': [40, 48, 3, 1]}, 'sold': {}}
+        (row,) = Y.listings_from(snap)
+        self.assertEqual((40, 48, 0), (row.available, row.inbound, row.processing))
+        self.assertEqual(0, Y.processing_of(None))
 
 
 if __name__ == '__main__':

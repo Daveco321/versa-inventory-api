@@ -314,6 +314,35 @@ class SizeHoleTests(unittest.TestCase):
         self.assertEqual(([], 3), (res['cartons'], len(res['leftovers'])))
 
 
+class ProcessingTests(unittest.TestCase):
+    """Dec 7 2026: units Amazon is still processing or moving between its warehouses are at Amazon.
+    A size with none sellable but hundreds in FC processing is not out, so no size-hole cartons."""
+
+    def processing(self, units, size='S'):
+        return [x._replace(processing=units) if x.sku == f'{BASE}-{size}-FBA' else x
+                for x in by_size(SizeHoleTests.FULL)]
+
+    def test_a_size_whose_units_are_in_processing_is_not_restocked(self):
+        stock = [P.StockRow(BASE, 3600, 0), P.StockRow(S_ROW, 720, 0)]
+        res = P.plan_shipment(self.processing(300), stock, lambda b: SLIM, None, best_month={f'{BASE}-S-FBA': 60})
+        self.assertEqual(([], []), (res['styles'], res['held']))
+        self.assertEqual('Amazon has 3200 (about 300 days)', res['skipped'][0]['reason'])
+
+    def test_a_few_in_processing_still_leave_the_size_short(self):
+        stock = [P.StockRow(BASE, 3600, 0), P.StockRow(S_ROW, 720, 0)]
+        res = P.plan_shipment(self.processing(6), stock, lambda b: SLIM, None, best_month={f'{BASE}-S-FBA': 60})
+        (st,) = res['styles']
+        (line,) = st['lines']
+        self.assertEqual(('S', 6), (line['size'], line['at_amazon']))      # counted, still nearly out
+        self.assertEqual(13, line['cartons'])                   # 8 months at 60 a month is 480, less the 6
+
+    def test_an_inactive_size_with_units_in_processing_is_left_alone(self):
+        x = P.Listing(f'{BASE}-S-FBA', 'B0ZZS', 'B0ZZPARENT', 0, 0, 20, False, 300)
+        self.assertIsNone(P._pick_listing([x]))
+        empty = x._replace(processing=0)
+        self.assertEqual((empty, True), P._pick_listing([empty]))     # truly out: restocked as before
+
+
 class SizeHoleAuditTests(unittest.TestCase):
     """Dec 2 2026 audit: a sold-out size is filled when its style is just under target too, and a size
     out all month is judged on its best month when there is one."""

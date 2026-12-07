@@ -6,7 +6,11 @@ the planner's Listing rows.
         listings  [[seller SKU exactly as listed, ASIN, status, channel, title]]
                   from the All Listings report (every listing, inactive and zero stock included:
                   MRP's export drops sizes with no stock and no sales, which made sizes look unlisted)
-        fba       {seller SKU: [available, inbound, reserved, unfulfillable]} from FBA inventory
+        fba       {seller SKU: [available, inbound, reserved, unfulfillable, processing]} from FBA
+                  inventory. processing = the part of reserved that Amazon is still processing (FC
+                  processing) or moving between its warehouses (FC transfer): not sellable yet, but
+                  no shipment is needed for it either, so it counts as at Amazon. Units reserved for
+                  customer orders are sold already and stay out (Dec 7 2026).
         sold      {seller SKU: units ordered in the last `days` days}, cancelled lines left out
         at, days, counts, problems
     listings_from(snapshot) -> [amazon_planner.Listing]
@@ -39,14 +43,26 @@ def _fba_rows(summaries):
         d = s.get('inventoryDetails') or {}
         inbound = (_int(d.get('inboundWorkingQuantity')) + _int(d.get('inboundShippedQuantity'))
                    + _int(d.get('inboundReceivingQuantity')))
-        reserved = _int((d.get('reservedQuantity') or {}).get('totalReservedQuantity'))
+        res = d.get('reservedQuantity') or {}
+        reserved = _int(res.get('totalReservedQuantity'))
+        # Dec 7 2026: hundreds of units of one size sat in FC processing with 0 available and
+        # 0 inbound, so the planner read the size as out and asked for more cartons. Those units
+        # need no shipment: they count as at Amazon. Customer-order reservations are sales.
+        processing = _int(res.get('fcProcessingQuantity')) + _int(res.get('pendingTransshipmentQuantity'))
         unsellable = _int((d.get('unfulfillableQuantity') or {}).get('totalUnfulfillableQuantity'))
-        row = out.setdefault(sku, [0, 0, 0, 0])
+        row = out.setdefault(sku, [0, 0, 0, 0, 0])
         row[0] += _int(d.get('fulfillableQuantity'))
         row[1] += inbound
         row[2] += reserved
         row[3] += unsellable
+        row[4] += processing
     return out
+
+
+def processing_of(row):
+    """Units of one fba row that Amazon is processing or moving between warehouses (0 for a
+    snapshot taken before Dec 7 2026, whose rows had four numbers)."""
+    return _int(row[4]) if row and len(row) > 4 else 0
 
 
 def _listing_rows(rows):
@@ -152,7 +168,8 @@ def monthly_sales(client, months, now=None, poll_every=20.0, timeout=2400.0, on_
 
 def listings_from(snapshot):
     """Planner rows: one per seller SKU in the All Listings report, plus any FBA SKU it lacks.
-    Only an 'Active' listing can receive a shipment."""
+    Only an 'Active' listing can receive a shipment. Units Amazon is still processing or moving
+    between its warehouses ride along as `processing` and count as at Amazon."""
     fba = snapshot.get('fba') or {}
     sold = snapshot.get('sold') or {}
     out, seen = [], set()
@@ -160,12 +177,13 @@ def listings_from(snapshot):
         if sku in seen:
             continue
         seen.add(sku)
-        f = fba.get(sku) or [0, 0, 0, 0]
-        out.append(Listing(sku, asin, None, f[0], f[1], sold.get(sku, 0), status.lower() == 'active'))
+        f = fba.get(sku) or [0, 0, 0, 0, 0]
+        out.append(Listing(sku, asin, None, f[0], f[1], sold.get(sku, 0), status.lower() == 'active',
+                           processing_of(f)))
     for sku, f in fba.items():
         if sku not in seen:
             seen.add(sku)
-            out.append(Listing(sku, '', None, f[0], f[1], sold.get(sku, 0), False))
+            out.append(Listing(sku, '', None, f[0], f[1], sold.get(sku, 0), False, processing_of(f)))
     return out
 
 

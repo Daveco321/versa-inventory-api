@@ -749,9 +749,11 @@ class Agent:
         parents = self._asin_parents(client, [a for _s, a in rows if a], problems)
         listings = []
         for sku, asin in rows:
-            f = fba.get(sku) or [0, 0, 0, 0]
+            f = fba.get(sku) or [0, 0, 0, 0, 0]
+            # units Amazon is processing or moving between warehouses are at Amazon (Dec 7 2026);
+            # 'sellable' stays what customers can buy today, so a size out of it still reads as out
             listings.append({'sku': sku, 'asin': asin, 'parent': parents.get(str(asin).upper()) or '', 'sellable': f[0],
-                             'inbound': f[1], 'sold30': sold.get(sku, 0),
+                             'inbound': f[1] + Y.processing_of(f), 'sold30': sold.get(sku, 0),
                              'months': {m: v[sku] for m, v in months.items() if sku in v}})
         wh_rows, lots, ratio_of = self.d['warehouse_rows'](), self.d['production_lots'](), self.d['prepack_resolver']()
         # Amazon or the platform not fully read: never a "full" check (Dec 2 2026 audit: a month Amazon

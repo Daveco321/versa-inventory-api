@@ -939,6 +939,21 @@ class ProductionCheckTests(unittest.TestCase):
         # 902SLS's run is a whole 6-month cycle (1,094 of its 180 a month), more than 8 months needs
         self.assertEqual([['AMZZSU901SLS', 1584, 44], ['AMZZSU902SLS', 1116, 31]], out['more'])
 
+    def test_units_amazon_is_still_processing_count_as_at_amazon(self):
+        # Dec 7 2026: hundreds of a size sat in FC processing with nothing sellable; they are at Amazon
+        snap = snapshot()
+        for sku in snap['fba']:
+            if sku.startswith('AMZZSU901SLS'):
+                snap['fba'][sku] = [5, 0, 0, 0, 100]                 # 600 of the style in processing
+        self.h.agent.pull = lambda client: snap
+        out = self.h.agent.production_report(NOW, dry_run=True)
+        # the same ask as if those 600 were inbound (1,476, was 1,584 with them read as none)
+        self.assertEqual([['AMZZSU901SLS', 1476, 41], ['AMZZSU902SLS', 1116, 31]], out['more'])
+        for sku in snap['fba']:
+            if sku.startswith('AMZZSU901SLS'):
+                snap['fba'][sku] = [5, 0, 100, 0]                   # reserved for customer orders: sold
+        self.assertEqual(['AMZZSU901SLS', 1584, 44], self.h.agent.production_report(NOW, dry_run=True)['more'][0])
+
     def test_production_placed_in_versa_docs_is_not_asked_for_again_and_a_repeat_says_so(self):
         self.h.agent.production_report(NOW)
         self.h.incoming = {'AMZZSU901SLS': 1584}            # placed: Versa Docs now has it coming

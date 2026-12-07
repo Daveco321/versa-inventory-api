@@ -7,8 +7,10 @@ Pure: every input is passed in, so the same code runs on live SP-API data, an MR
 or a test fixture.
 
     plan_shipment(listings, stock, prepack_for, settings=None) -> dict
-        listings     [Listing(sku, asin, parent, available, inbound, sold30, active=True)]
-                     one per Amazon seller SKU (FBA and FBM twins included)
+        listings     [Listing(sku, asin, parent, available, inbound, sold30, active=True, processing=0)]
+                     one per Amazon seller SKU (FBA and FBM twins included); at Amazon =
+                     available + inbound + processing (units Amazon is still processing or
+                     moving between its warehouses, Dec 7 2026)
         stock        [StockRow(sku, transcal, hold)] AM warehouse rows; transcal = units
                      available at Transcal, hold = units promised to anyone but Amazon
                      (open orders in A2000 plus other customers' APO allocations)
@@ -79,8 +81,8 @@ from collections import Counter, namedtuple
 import amazon_skus as K
 from amazon_pick_ticket import Carton
 
-Listing = namedtuple('Listing', 'sku asin parent available inbound sold30 active')
-Listing.__new__.__defaults__ = (True,)
+Listing = namedtuple('Listing', 'sku asin parent available inbound sold30 active processing')
+Listing.__new__.__defaults__ = (True, 0)
 StockRow = namedtuple('StockRow', 'sku transcal hold')
 
 DEFAULTS = {
@@ -251,11 +253,17 @@ def _pick_listing(listings, prefer_marker='FBA'):
     live = [x for x in fba if x.active]
     if live:
         return sorted(live, key=lambda x: (-int(x.sold30 or 0), K.split_sku(x.sku).marker != 'FBA', x.sku))[0], False
-    out = [x for x in fba if not int(x.available or 0) and not int(x.inbound or 0)]
+    out = [x for x in fba if not _at_amazon(x)]
     if out:
         return sorted(out, key=lambda x: (-int(x.sold30 or 0), K.split_sku(x.sku).marker != prefer_marker,
                                           K.split_sku(x.sku).marker != 'FBA', x.sku))[0], True
     return None
+
+
+def _at_amazon(x):
+    """One listing's units at Amazon: sellable, inbound, and what Amazon is still processing or
+    moving between its warehouses (Dec 7 2026: units in FC processing were read as none)."""
+    return int(x.available or 0) + int(x.inbound or 0) + int(getattr(x, 'processing', 0) or 0)
 
 
 def _days(units, sold30):
@@ -347,8 +355,8 @@ def plan_shipment(listings, stock, prepack_for, settings=None, best_month=None):
             continue
         fit = K.fit_code(base)
         sold = {s: sum(int(x.sold30 or 0) for x in xs) for s, xs in sizes.items()}
-        at_amz = {s: sum(int(x.available or 0) + int(x.inbound or 0) for x in xs
-                         if K.split_sku(x.sku).marker != 'FBM') for s, xs in sizes.items()}
+        at_amz = {s: sum(_at_amazon(x) for x in xs if K.split_sku(x.sku).marker != 'FBM')
+                  for s, xs in sizes.items()}
         velocity = sum(sold.values())
         at_amazon = sum(at_amz.values())
         target, tier = _tier(velocity, cfg['tiers'])
