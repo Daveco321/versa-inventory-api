@@ -493,19 +493,33 @@ class Agent:
     def _create(self, client, s, plan, which, name, spec, ready, notes, **kw):
         """(draft or None, plan) for one part of the plan ('cartons' = the $0 shipment, 'leftovers').
         When Amazon will not take some seller SKUs at all (a closed listing, not just one that ran
-        out), their cartons are left out, the email says so, and Amazon is asked again."""
-        last = None
+        out), their cartons are left out, the email says so, and Amazon is asked again. When the
+        shipment would go past the account's storage limit for its storage type (FBA_INB_0132,
+        Seller Central's Capacity monitor), the slowest sellers wait for the next shipment and
+        Amazon is asked again with about 15% less each time (Dec 14 2026: a 20,268 unit plan
+        against the apparel limit): the best sellers and the launches David set go first."""
         snap = self.d['store_get'](SNAPSHOT) or {}
         asins = {str(r[0]): str(r[1]) for r in snap.get('listings') or [] if len(r) > 1 and r[1]}
-        for _ in range(5):
+        refusals = shrinks = 0
+        waiting = []                                # styles the storage limit left for a later shipment
+        while True:
             part = plan.get(which) or []
             if not part:
                 return None, plan
             try:
-                return self.inbound.create_draft(client, name, s['source_address'], part, spec, ready,
-                                                 asins=asins, **kw), plan
+                draft = self.inbound.create_draft(client, name, s['source_address'], part, spec, ready,
+                                                  asins=asins, **kw)
+                if waiting:
+                    units = sum(u for _b, u in waiting)
+                    notes.append("Amazon's storage limit for this kind of product is nearly full (Seller Central, "
+                                 'Capacity monitor), so the slowest sellers wait for the next shipment: '
+                                 f"{', '.join(b for b, _u in waiting)} ({units:,} units). The best sellers and the "
+                                 'launch quantities you set went first.')
+                return draft, plan
             except _inbound_module.RefusedSkus as e:
-                last = e
+                refusals += 1
+                if refusals >= 5:
+                    raise
                 skus, why = set(e.skus), M.amazon_reason(e)
                 if not skus and e.high_supply:      # Amazon did not say which: the most days of supply goes
                     skus, style, size, days = _most_supplied(plan, which)
@@ -517,7 +531,16 @@ class Agent:
                     notes.append(f"Amazon would not take {', '.join(sorted(skus))}, so those cartons were left out. "
                                  f'Amazon said: {why}')
                 plan = _without_skus(plan, skus, only='leftovers' if which == 'leftovers' else None)
-        raise last
+            except _inbound_module.InboundError as e:
+                # over the storage limit: only the first part is trimmed (the $0 draft already exists
+                # when the leftovers are set up; their failure leaves the $0 shipment going)
+                if which != 'cartons' or not _STORAGE_FULL.search(str(e)) or shrinks >= 4:
+                    raise
+                shrinks += 1
+                plan, dropped = _shrink(plan, 0.85)
+                if not dropped:
+                    raise
+                waiting += dropped
 
     def _proposal_email(self, s, plan, now, ref, drafts, note=None):
         """The proposal email from a plan and its unconfirmed Amazon drafts (none: a preview)."""
@@ -1957,6 +1980,30 @@ def _transcal_body(kinds, single_facility=False, ups_to_follow=None, signature=N
 def _ticket_label(ships):
     """The pick ticket's name: the Amazon warehouse when there is one, else how many FBA shipments."""
     return ships[0].fc if len(ships) == 1 else f'{len(ships)} FBA Shipments'
+
+
+_STORAGE_FULL = re.compile(r'FBA_INB_0132|exceeds the allowed volume', re.I)
+
+
+def _shrink(plan, keep_share):
+    """(plan, [(style, units)]): the plan without its slowest sellers, so it holds about keep_share of
+    its units, when Amazon's storage limit for the storage type is full (Dec 14 2026). Slowest by
+    what each sells a month (its pace in stock when it was out at Amazon); the launch quantities
+    David set go last. Whole styles wait, so every carton type left keeps its 5+ cartons."""
+    def pace(st):
+        return float(st.get('in_stock_pace') or st.get('est_velocity') or st.get('velocity') or 0)
+    order = sorted(plan['styles'], key=lambda st: (st.get('tier') == 'LAUNCH', pace(st), st['base']))
+    target = plan['totals']['units'] * keep_share
+    left, dropped = plan['totals']['units'], []
+    for st in order:
+        if left <= target or len(dropped) == len(order) - 1:
+            break
+        dropped.append((st['base'], st['units']))
+        left -= st['units']
+    if not dropped:
+        return plan, []
+    new, _kept, _moved = _trim(plan, {b for b, _u in dropped}, {})
+    return new, dropped
 
 
 def _subject_of(prop):

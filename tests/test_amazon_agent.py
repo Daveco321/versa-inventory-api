@@ -62,6 +62,7 @@ class FakeInbound:
         self.accepted = set()                   # plans Amazon confirmed
         self.files_fail = set()                 # plans whose labels fail once, after Amazon confirmed
         self.voided = set()                     # plans cancelled at Amazon
+        self.max_cartons = None                 # Amazon's storage limit, as a carton count (Dec 14 2026)
 
     def verify_draft(self, client, draft, now=None):
         pid = draft['inbound_plan_id']
@@ -86,6 +87,10 @@ class FakeInbound:
                 'placement options', 'Amazon refused')
         if self.fail_leftovers and not free_only:
             raise I.InboundError('placement options', 'Amazon refused the small one')
+        if self.max_cartons is not None and len(cartons) > self.max_cartons:
+            raise I.InboundError('create the plan', 'FBA_INB_0132: ERROR: This product exceeds the allowed volume for '
+                                                    'APPAREL storage. Click on the Storage Volume monitor to view the '
+                                                    'maximum shipment volume for APPAREL storage.')
         named = sorted({m for c in cartons for m in c.contents} & self.refuse)
         if named:
             raise I.RefusedSkus('create the plan', f'ERROR: {named[0]} is closed', named)
@@ -210,6 +215,23 @@ class RunTests(unittest.TestCase):
         self.assertEqual(['wf1'], h.inbound.cancelled)
         self.assertEqual('expired', h.store['state']['proposals']['A1123a']['status'])
         self.assertEqual('proposed', h.agent.run(NOW + timedelta(days=7))['status'])      # the next Monday
+
+    def test_over_amazons_storage_limit_the_slowest_sellers_wait_and_it_asks_again(self):
+        # Dec 14 2026: FBA_INB_0132 on a 20,268 unit plan. The slowest style waits, the rest goes
+        h = Harness()
+        h.inbound.max_cartons = 12
+        out = h.agent.run(NOW)
+        self.assertEqual('proposed', out['status'])
+        self.assertEqual(1, len(h.inbound.created))                   # only the plan that fit was made
+        self.assertTrue(all(w.startswith('AMZZSU901SLS') for w in h.inbound.created[0]))   # 40 a month per size
+        mail = h.sent[0]
+        self.assertIn("storage limit for this kind of product is nearly full", mail['html'])
+        self.assertIn('wait for the next shipment: AMZZSU902SLS (360 units)', mail['html'])
+        # nothing fits even after trimming: reported, nothing waits
+        h = Harness()
+        h.inbound.max_cartons = 0
+        self.assertEqual('draft_failed', h.agent.run(NOW)['status'])
+        self.assertIsNone(h.store['state']['current'])
 
     def test_one_shipment_a_week_on_monday_unless_an_admin_runs_it(self):
         # David, Dec 14 2026: combine shipments, fewer pick tickets for Transcal
