@@ -46,6 +46,7 @@ import math
 import re
 from datetime import date
 
+import amazon_planner as PL
 import amazon_skus as K
 
 CARTON = 36
@@ -168,6 +169,7 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
     today = today if isinstance(today, date) else today.date()
     ahead8, ahead12, q4 = months_ahead(today, 8), months_ahead(today, 12), last_q4(today)
     year_back = [add_months(ym(today), -i) for i in range(1, 13)]
+    two_years = [add_months(ym(today), -i) for i in range(1, 25)]   # the sales history read (Dec 14 2026)
     recent = year_back[:max(1, int(s['rate_months']))]   # the full months the rate averages
     scale = s['target_days'] / 240.0                     # 8 calendar months = 243 days
     reorder, cycle_m = float(s['reorder_months']), float(s['cycle_months'])
@@ -254,6 +256,7 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
             skipped.append({'base': base, 'why': why})
             continue
         mine = {sz: c for (b, sz), c in kids.items() if b == base}
+        short_sleeve = K.fit_code(base) in _SHORT_SLEEVE_FITS
         w = wh.get(base) or {'pool_on': 0, 'pool_inc': 0, 'size_on': {}, 'size_inc': {}, 'unknown': [], 'held': 0}
         style_lots = sorted(lots_by.get(base, []), key=lambda x: (x.get('arrival') or x.get('etd') or date.max))
         if not mine:
@@ -292,19 +295,25 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
             fba = (c['sellable'] + c['inbound']) if c else 0
             avg = sum(c['months'].get(m, 0) for m in window) / float(len(window)) if c else 0.0
             # a size nearly out at Amazon takes its best of those months: the days it had nothing to
-            # sell hold its average down
+            # sell hold its average down; and what it sold in stock over its last 2 years when that is
+            # higher, so a size that sold out is made for what it sells, not for the months it had
+            # nothing to sell (David, Dec 14 2026: "it should reflect on this when giving me
+            # production orders to submit to my factory")
             best = max([c['months'].get(m, 0) for m in window] or [0]) if c else 0
-            base_rate = (max(avg, best) if c['sellable'] < s['nearly_out'] else avg) if c else 0.0
+            if c and c['sellable'] < s['nearly_out']:
+                base_rate = max(avg, best, PL.pace_of_series(c['months'], ym(today), short_sleeve, seasonal=False))
+            else:
+                base_rate = avg if c else 0.0
             ly = [c['months'].get(add_months(m, -12), 0) for m in ahead8] if c else [0] * 8
             whs = w['size_on'].get(sz, 0) + pool_on.get(sz, 0)
             prs = w['size_inc'].get(sz, 0) + pool_inc.get(sz, 0)
             rates = [max(base_rate, x) if s['seasonal'] else base_rate for x in ly]
             target = sum(rates) * scale
             size_rate = sum(rates) / 8.0
-            sold_year = sum(c['months'].get(m, 0) for m in year_back) if c else 0
+            sold_year = sum(c['months'].get(m, 0) for m in two_years) if c else 0
             floored = False
             if c and fba == 0 and (c['sold30'] or sold_year) and target < s['zero_floor']:
-                # a size at zero that sold in the last year gets the floor; a listing that never
+                # a size at zero that sold in the last 2 years gets the floor; a listing that never
                 # sold does not (MRP hid those; the All Listings report shows every one)
                 target, floored = s['zero_floor'], True
             supply = fba + whs + prs
@@ -333,10 +342,10 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
                                     (base_rate * 3 < q4_units / 9.0 and len(zero) * 2 >= len(listed)))
         floor = min(s['max_floor'], max(s['min_style'], round36(q4_units * 8 / 3.0))) if starved else 0
         gap = max(0, round(max(style_target, floor) - supply))
-        history = sum(c['months'].get(m, 0) for c in mine.values() for m in year_back)
-        if history == 0 and sold30 == 0 and q4_units == 0:     # no sign of demand in a year: nothing to plan
+        history = sum(c['months'].get(m, 0) for c in mine.values() for m in two_years)
+        if history == 0 and sold30 == 0 and q4_units == 0:     # no sign of demand in 2 years: nothing to plan
             if sum(r['coming'] for r in rows):
-                no_sales.append({'base': base, 'why': 'listed, no Amazon sales in a year',
+                no_sales.append({'base': base, 'why': 'listed, no Amazon sales in 2 years',
                                  'coming': sum(r['coming'] for r in rows), 'lots': style_lots})
             continue
         # the monthly rate the evidence shows (the last 3 months, last year's same months, or for a
@@ -484,13 +493,23 @@ def months_needed(today):
     return sorted(m for m in want if m < ym(today))
 
 
+def history_months(today):
+    """The older months of the 2-year sales history (Dec 14 2026: a size that sold out is judged on
+    what it sold in stock over its last 2 years): the 24 full months before this one that
+    months_needed does not read. Read best effort: a month Amazon cannot give holds nothing back."""
+    today = today if isinstance(today, date) else today.date()
+    need = set(months_needed(today))
+    return sorted(m for m in (add_months(ym(today), -i) for i in range(1, 25)) if m not in need)
+
+
 # ── brands and sizes as David reads them ─────────────────────────────────────
 BRAND_NAMES = {'NA': 'Nautica', 'US': 'U.S. Polo Assn.', 'DK': 'DKNY', 'EB': 'Eddie Bauer', 'VC': 'Vince Camuto',
                'KL': 'Karl Lagerfeld', 'VD': 'Von Dutch'}
 _NECKS = {'S': '14-14.5', 'M': '15-15.5', 'L': '16-16.5', 'XL': '17-17.5', 'XXL': '18-18.5', 'XXXL': '19-19.5'}
 _SHORT_SLEEVE_FITS = ('SS', 'SR', 'SB', 'ST', 'TB')    # the platform's short-sleeve fit codes
 RULES_TEXT = ("Each style sells at its average of the last 3 full months (a size nearly sold out at Amazon takes "
-              "its best of those months, and a month ahead takes last year's same month when that was higher). "
+              "its best of those months, or what it sold while in stock over its last 2 years when that is higher, "
+              "and a month ahead takes last year's same month when that was higher). "
               "A style gets a run when it has under 6 months on hand and coming. Each production cycle (production "
               "not shipped yet plus the new run) is at least 6 months of sales and brings the style to 8 months.")
 

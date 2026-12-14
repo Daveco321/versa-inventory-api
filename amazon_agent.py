@@ -782,6 +782,10 @@ class Agent:
             self._save(st)
         snap = self.pull(client)
         months, problems = self._sales_months(client, AP.months_needed(now), now)
+        # the older months of the 2-year sales history (Dec 14 2026: a size that sold out is judged on
+        # what it sold in stock): best effort, a month Amazon cannot give never holds the check back
+        older, older_problems = self._sales_months(client, AP.history_months(now), now)
+        months = dict(older, **months)
         problems = list(snap.get('problems') or []) + list(problems)
         fba, sold = snap.get('fba') or {}, snap.get('sold') or {}
         rows, seen = [], set()
@@ -846,6 +850,9 @@ class Agent:
         notes = []
         if problems:
             notes.append('Not everything could be read, so some numbers may be wrong: ' + '; '.join(problems[:3]))
+        if older_problems:
+            notes.append(f'{len(older_problems)} of the older months of sales (more than a year back) could not be read '
+                         'from Amazon, so sizes that sold out are judged on the months that were.')
         subject, html = AP.email(result, _ny(now), meta_for, notes, replaces=replaces)
         # a swatch for every style in the sheet (the platform's own photo) and each size in letter
         # and dress-shirt sizing from its prepack rule (David, Dec 2 2026)
@@ -1157,13 +1164,13 @@ class Agent:
         return out
 
     def _history(self, now):
-        """{seller SKU: {'YYYY-MM': units}} for the last 12 full months, from the monthly sales the
-        production check keeps (encrypted, in the store): the shipment planner judges a size out at
-        Amazon on what it sold in stock (Dec 14 2026). Empty when none are kept yet."""
+        """{seller SKU: {'YYYY-MM': units}} for the last 24 full months, from the monthly sales the
+        production check keeps (encrypted, in the store): the shipment planner judges a size that
+        sold out on what it sold in stock over 2 years (Dec 14 2026). Empty when none are kept yet."""
         months = (self.d['store_get'](SALES_MONTHS) or {}).get('months') or {}
         this = AP.ym(_ny(now).date())
         out = {}
-        for m in (AP.add_months(this, -k) for k in range(1, 13)):
+        for m in (AP.add_months(this, -k) for k in range(1, 25)):
             for sku, units in (months.get(m) or {}).items():
                 if int(units or 0):
                     out.setdefault(sku, {})[m] = int(units)

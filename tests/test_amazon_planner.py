@@ -364,10 +364,23 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(13, line['cartons'])                   # 8 months at 60 a month is 480, less the 6
 
     def test_an_inactive_size_with_units_in_processing_is_left_alone(self):
+        # Dec 14 2026: units only processing or inbound do not make an Inactive listing suspect: it
+        # has nothing to sell, so it is the one to restock (300 processing still leaves it covered, see
+        # test_a_size_whose_units_are_in_processing_is_not_restocked); sellable units on an Inactive
+        # listing do: it is inactive for another reason and never gets more
         x = P.Listing(f'{BASE}-S-FBA', 'B0ZZS', 'B0ZZPARENT', 0, 0, 20, False, 300)
-        self.assertIsNone(P._pick_listing([x]))
+        self.assertEqual((x, True), P._pick_listing([x]))
+        self.assertIsNone(P._pick_listing([x._replace(available=7)]))
         empty = x._replace(processing=0)
         self.assertEqual((empty, True), P._pick_listing([empty]))     # truly out: restocked as before
+
+    def test_a_sku_with_no_asin_is_never_used(self):
+        # Dec 14 2026: the -M-FBA listing had 1 unit processing, so the plain -M twin (no ASIN) was
+        # picked and Amazon said "The following MSKUs are not valid"
+        fba = P.Listing(f'{BASE}-M-FBA', 'B0ZZM', 'B0ZZPARENT', 0, 0, 0, False, 1)
+        plain = P.Listing(f'{BASE}-M', '', '', 0, 0, 0, False, 0)
+        self.assertEqual((fba, True), P._pick_listing([fba, plain]))
+        self.assertIsNone(P._pick_listing([plain]))
 
 
 class SizeHoleAuditTests(unittest.TestCase):
@@ -411,9 +424,9 @@ class OutOfStockTests(unittest.TestCase):
     def test_in_stock_pace_is_last_years_same_months_or_its_best_months(self):
         h = {'X-M-FBA': {'2025-12': 30, '2026-01': 20, '2026-02': 10, '2026-04': 50, '2026-05': 45, '2026-06': 40},
              'X-M': {'2026-05': 3}}
-        self.assertEqual(45.0, P.in_stock_pace(['X-M-FBA'], h, self.MONTH))                    # best 3: 50, 45, 40
+        self.assertEqual(45.0, P.in_stock_pace(['X-M-FBA'], h, self.MONTH))                    # middle of the best 3: 50, 45, 40
         self.assertEqual(20.0, P.in_stock_pace(['X-M-FBA'], h, self.MONTH, short_sleeve=True))  # Dec-Feb: 30, 20, 10
-        self.assertEqual(46.0, P.in_stock_pace(['X-M-FBA', 'X-M'], h, self.MONTH))              # twins add up
+        self.assertEqual(48.0, P.in_stock_pace(['X-M-FBA', 'X-M'], h, self.MONTH))              # twins add up: 50, 48, 40
         self.assertEqual(0.0, P.in_stock_pace(['X-M-FBA'], {}, self.MONTH))
         self.assertEqual(('2025-12', '2027-01'), (P.add_months(self.MONTH, -12), P.add_months(self.MONTH, 1)))
 
@@ -437,6 +450,43 @@ class OutOfStockTests(unittest.TestCase):
         self.assertEqual([], winter['styles'])
         spring = P.plan_shipment(self.dark(base, ratio), stock, lambda b: ratio, None, history=summer, month='2027-06')
         self.assertEqual(['AMZZSU905SSS'], [st['base'] for st in spring['styles']])
+
+    def test_two_years_of_sales_the_season_and_the_year_before_when_last_year_was_out(self):
+        m = self.MONTH
+        steady = {f'2026-{k:02d}': 40 for k in range(1, 12)}
+        self.assertEqual(40.0, P.pace_of_series(steady, m))
+        # out most of the last year (best 3 there: 5, 4, 3), selling 90 a month the year before
+        out_last_year = {'2025-02': 90, '2025-03': 85, '2025-04': 95, '2026-03': 5, '2026-06': 4, '2026-09': 3}
+        self.assertEqual(90.0, P.pace_of_series(out_last_year, m))
+        # a style that slowed down while in stock keeps its recent pace (30 is over half of 50)
+        slower = {'2025-02': 50, '2025-03': 50, '2025-04': 50, '2026-05': 30, '2026-06': 30, '2026-07': 30}
+        self.assertEqual(30.0, P.pace_of_series(slower, m))
+        # its season two years back counts when last year's was empty; a short sleeve takes only that
+        season = {'2024-12': 60, '2025-01': 60, '2025-02': 60, '2026-06': 20}
+        self.assertEqual(60.0, P.pace_of_series(season, m))
+        self.assertEqual(60.0, P.pace_of_series(season, m, short_sleeve=True))
+        self.assertEqual(0.0, P.pace_of_series({'2026-07': 40}, m, short_sleeve=True))
+        self.assertEqual(0.0, P.pace_of_series({}, m))
+        # one holiday spike is not its pace; without the season (the production check) it is 10 a month
+        spike = dict({f'2026-{k:02d}': 10 for k in range(1, 12)}, **{'2025-12': 100})
+        self.assertEqual(10.0, P.pace_of_series(spike, m, seasonal=False))
+        self.assertEqual(40.0, P.pace_of_series(spike, m))              # Dec-Feb last year: (100 + 10 + 10) / 3
+        self.assertEqual(0.0, P.pace_of_series(season, m, short_sleeve=True, seasonal=False))
+
+    def test_a_style_that_just_landed_after_selling_out_is_sent_on_its_history(self):
+        # David, Dec 14 2026: 0 sold in 30 days with stock just in at the warehouse "there's a good
+        # chance that style was a hot seller and we just sold out". 100 already inbound to Amazon
+        # sells nothing yet, so the sizes still count as out
+        lst = [P.Listing(f'{BASE}-{sz}-FBA', f'B0ZZ{sz}', 'B0ZZPARENT', 0, 20 if sz in ('M', 'LT') else 10, 0, False)
+               for sz in SLIM]
+        hist = self.history({'S': 15, 'M': 50, 'MT': 25, 'L': 25, 'LT': 50, 'XL': 45})   # 210 a month in stock
+        stock = [P.StockRow(BASE, 36 * 40, 0)]
+        self.assertIn('sold only 0', plan(lst, stock)['skipped'][0]['reason'])          # 30 days alone: nothing
+        res = P.plan_shipment(lst, stock, lambda b: SLIM, None, history=hist, month=self.MONTH)
+        (st,) = res['styles']
+        self.assertEqual(('STRONG', 210, 80), (st['tier'], st['in_stock_pace'], st['at_amazon']))
+        self.assertEqual(26, st['cartons'])                     # to the 1,008 target, less the 80 on the way
+        self.assertIn('little or nothing to sell', st['why'])
 
     def test_sizes_out_at_amazon_take_their_share_from_their_sales_in_stock(self):
         # S still sells 11 a month with 9 left; the other sizes ran out and sold 15 to 30 a month in stock

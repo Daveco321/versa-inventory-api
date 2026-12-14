@@ -80,14 +80,25 @@ class MoreTests(unittest.TestCase):
     def test_a_style_sold_out_at_amazon_is_planned_on_last_q4(self):
         q4 = {'2025-10': 20, '2025-11': 20, '2025-12': 10}                  # 50 a size, 300 for the style
         (x,) = run(listings('AMZZSU903SLS', sold30=0, sellable=0, months=q4))['more']
-        self.assertTrue(x['starved'] and x['q4_drives'])
-        self.assertEqual((300, 792, 792, 22), (x['q4'], x['floor'], x['units'], x['cartons']))
-        self.assertEqual((7.9, False), (x['months_after'], x['your_call']))      # at last Q4's 100 a month
+        # Dec 14 2026: out at Amazon, each size is made for what it sold in stock over 2 years (the
+        # middle of its best 3 months: 20, so 120 a month for the style), above last Q4's 100
+        self.assertTrue(x['starved'] and not x['q4_drives'])
+        self.assertEqual((300, 792, 120.0), (x['q4'], x['floor'], x['base_rate']))
+        self.assertEqual((972, 27, 8.1, False), (x['units'], x['cartons'], x['months_after'], x['your_call']))
         # sold out after a small Q4: the 540 minimum is about 13 months at that pace: in, with a note
         small = {'2025-10': 7, '2025-11': 7, '2025-12': 7}                  # 126 for the style
         (y,) = run(listings('AMZZSU903SLS', sold30=0, sellable=0, months=small))['more']
         self.assertEqual((540, 12.9, False), (y['units'], y['months_after'], y['your_call']))
         self.assertEqual('slow seller: the 540 minimum is 12.9 months of sales', y['notes'][0])
+
+    def test_a_size_that_sold_out_is_made_for_its_two_years_in_stock(self):
+        # David, Dec 14 2026: 0 sold lately because it sold out; the history over 2 years says 40 a
+        # month a size in stock (Mar-May 2025), so that is its rate, not the empty last 3 months
+        months = {'2025-03': 40, '2025-04': 45, '2025-05': 40, '2026-02': 3}
+        x = run(listings('AMZZSU912SLS', sold30=0, sellable=0, months=months))['more'][0]
+        self.assertEqual(240.0, x['base_rate'])                       # 40 a size x 6 sizes
+        y = run(listings('AMZZSU912SLS', sold30=0, sellable=40, months=months))
+        self.assertEqual([], [r for r in y['more'] if r['base'] == 'AMZZSU912SLS' and r['base_rate'] >= 240])
 
     def test_last_years_same_months_count_when_they_were_bigger(self):
         months = dict(steady(10), **{'2025-12': 100})                        # a size: 100 last December

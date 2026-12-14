@@ -55,15 +55,17 @@ How a style is judged (David's team model, the Sep 2026 Q4 replens):
                  of it would be over 8 months: it goes with what 8 months allow rather than stay out.
                  Anything else short of 5 (a slow size, a style nearly at its target) waits for
                  a later shipment, and plan['held'] says why.
-    out of stock a size with nothing at Amazon sold little or nothing in the last 30 days because it
-                 had nothing to sell, so with the agent's monthly sales (history) it is judged on
-                 what it sold in stock: the higher of last year's same 3 months and its best 3
-                 months of the last 12; a short sleeve on last year's same months only, so a summer
-                 style is not restocked in winter at its summer pace. That pace sets the style's
-                 tier, its size split and its 8 months, so a style out at Amazon for months is
-                 restocked from the stock that landed for it (David, Dec 14 2026: "make sure the
-                 agent sends all the new stuff that just landed that hasnt been in stock at Amazon
-                 in a while")
+    out of stock a size with little or nothing to sell at Amazon (under nearly_out sellable; inbound
+                 and processing units sell nothing yet) sold little in the last 30 days because it
+                 had little to sell, so with the agent's monthly sales (history, 2 years) it is
+                 judged on what it sold in stock (pace_of_series: its season last year or the year
+                 before, and its best 3 months of the last 12, or of the 12 before when it was out
+                 most of last year); a short sleeve on its season only, so a summer style is not
+                 restocked in winter at its summer pace. That pace sets the style's tier, its size
+                 split and its 8 months, so a style that sold out is restocked from the stock that
+                 landed for it (David, Dec 14 2026: "make sure the agent sends all the new stuff
+                 that just landed that hasnt been in stock at Amazon in a while"; "track each
+                 ASIN/style # individually over the last 2 years")
     8 months     after a shipment, a style never holds more than max_cover_days (240) of its sales
                  at Amazon, and single-size cartons never take one size past 240 days of that size's
                  sales (David, Dec 1 2026: the tier target alone pushed slow USPA PC styles to 11 to 18
@@ -73,7 +75,9 @@ How a style is judged (David's team model, the Sep 2026 Q4 replens):
                  listing is restocked through an Inactive one that has nothing at Amazon (the style's
                  usual SKU form first); plan['restocks'] names them. Such a size sold nothing because
                  it was out, so its share of the target comes from the prepack ratio, not its zero.
-                 An Inactive listing that still holds units at Amazon never gets more.
+                 An Inactive listing that still has sellable units at Amazon never gets more (units
+                 only inbound or processing do not count), and a SKU with no ASIN is never used:
+                 Amazon refuses it (Dec 14 2026).
     size holes   a style that is full as a whole (240+ days, at its target, or at 8 months) still
                  gets single-size cartons for a size with under a month at Amazon, up to the months
                  the rest of the style holds and never past 8 months of that size's sales; no
@@ -261,14 +265,18 @@ def _round_up(minimum, free, room, cover_cap, room_why, cover_why):
 def _pick_listing(listings, prefer_marker='FBA'):
     """(listing, restock) for one size, or None. An Active listing when there is one (never the
     FBM twin; the best seller first, then the -FBA program SKU). Amazon marks an FBA listing
-    Inactive once it runs out, so with no Active one an Inactive listing with nothing at Amazon
-    is restocked (restock True; the style's usual SKU form first). An Inactive listing that still
-    holds units at Amazon is inactive for another reason and never gets more (David, Dec 1 2026)."""
-    fba = [x for x in listings if K.split_sku(x.sku).marker != 'FBM']
+    Inactive once it runs out, so with no Active one an Inactive listing with nothing to sell at
+    Amazon is restocked (restock True; the style's usual SKU form first). An Inactive listing that
+    still has SELLABLE units is inactive for another reason and never gets more (David, Dec 1
+    2026); units only inbound or still processing do not count for that (Dec 14 2026: 1 unit in
+    processing sent the M cartons of a style to a dead SKU). A SKU with no ASIN is not a live
+    listing and Amazon refuses it (Dec 14 2026: "The following MSKUs are not valid"), so it is
+    never used."""
+    fba = [x for x in listings if K.split_sku(x.sku).marker != 'FBM' and str(x.asin or '').strip()]
     live = [x for x in fba if x.active]
     if live:
         return sorted(live, key=lambda x: (-int(x.sold30 or 0), K.split_sku(x.sku).marker != 'FBA', x.sku))[0], False
-    out = [x for x in fba if not _at_amazon(x)]
+    out = [x for x in fba if not int(x.available or 0)]
     if out:
         return sorted(out, key=lambda x: (-int(x.sold30 or 0), K.split_sku(x.sku).marker != prefer_marker,
                                           K.split_sku(x.sku).marker != 'FBA', x.sku))[0], True
@@ -299,29 +307,54 @@ def add_months(month, n):
     return f'{t // 12:04d}-{t % 12 + 1:02d}'
 
 
+def pace_of_series(series, month, short_sleeve=False, seasonal=True):
+    """Units a month one size sold while it was in stock, from its monthly sales over the last 2
+    years ({'YYYY-MM': units}, this month not included), so a size that sold out is not judged on
+    the months it had nothing to sell (David, Dec 14 2026: "the agent needs to be looking at overall
+    sales history and track each ASIN/style # individually over the last 2 years"):
+      - its pace: the middle of its best 3 months of the last 12 (one holiday spike does not make
+        it), or of the 12 before when the last 12 are under half of that (it was out most of last
+        year)
+      - its season (seasonal): the same 3 months (this month and the next two) last year, or the
+        year before when that was higher (it may have been out last year)
+    The higher of the two. A short sleeve takes its season only (none without seasonal): in winter
+    its summer months would restock it at a summer pace. seasonal False: the production check,
+    which adds last year's months ahead on its own."""
+    series = series or {}
+    if not month or not any(series.values()):
+        return 0.0
+
+    def units(m):
+        return max(0, int(series.get(m, 0) or 0))
+
+    def middle_of_best3(ks):
+        return float(sorted((units(add_months(month, -k)) for k in ks), reverse=True)[1])
+    season = 0.0
+    if seasonal:
+        season = max(sum(units(add_months(month, k - 12)) for k in range(3)) / 3.0,
+                     sum(units(add_months(month, k - 24)) for k in range(3)) / 3.0)
+    if short_sleeve:
+        return season
+    recent, before = middle_of_best3(range(1, 13)), middle_of_best3(range(13, 25))
+    return max(season, recent if recent >= 0.5 * before else before)
+
+
 def in_stock_pace(skus, history, month, short_sleeve=False):
-    """Units a month that one size (these seller SKUs) sold while it was in stock, from the agent's
-    monthly sales: the higher of last year's same 3 months (this month and the next two, a year
-    back) and its best 3 months of the last 12 full months. A short sleeve takes last year's same
-    months only: in winter its summer months would restock it at a summer pace (Dec 14 2026)."""
+    """pace_of_series for one size from the agent's monthly sales per seller SKU (its FBA, FBM and
+    plain SKUs added up: the size's ASIN)."""
     series = {}
     for sku in skus:
         for m, q in ((history or {}).get(sku) or {}).items():
             series[m] = series.get(m, 0) + max(0, int(q or 0))
-    if not series or not month:
-        return 0.0
-    same = sum(series.get(add_months(month, k - 12), 0) for k in range(3)) / 3.0
-    if short_sleeve:
-        return same
-    best = sorted((series.get(add_months(month, -k), 0) for k in range(1, 13)), reverse=True)[:3]
-    return max(same, sum(best) / 3.0)
+    return pace_of_series(series, month, short_sleeve)
 
 
 def plan_shipment(listings, stock, prepack_for, settings=None, best_month=None, history=None, month=None):
     """best_month: {seller SKU: units in its best month of the last 3 full months} (optional): a size
     nearly out at Amazon is judged on what it sold while in stock, not on its held-down 30 days.
-    history: {seller SKU: {'YYYY-MM': units}} the agent's monthly sales, and month: 'YYYY-MM' of
-    this run (optional): a size with nothing at Amazon is judged on its in_stock_pace (Dec 14 2026)."""
+    history: {seller SKU: {'YYYY-MM': units}} the agent's monthly sales (2 years), and month:
+    'YYYY-MM' of this run (optional): a size with little or nothing to sell at Amazon is judged on
+    its in_stock_pace (Dec 14 2026)."""
     cfg = dict(DEFAULTS)
     cfg.update(settings or {})
     excluded = {K.norm_sku(b) for b in cfg['excluded_bases']}
@@ -401,13 +434,17 @@ def plan_shipment(listings, stock, prepack_for, settings=None, best_month=None, 
                   for s, xs in sizes.items()}
         velocity = sum(sold.values())
         at_amazon = sum(at_amz.values())
-        # A size with nothing at Amazon sold little or nothing in 30 days because it had nothing to
-        # sell: its pace in stock (monthly history) counts instead (David, Dec 14 2026)
+        # A size with little or nothing to sell at Amazon (under nearly_out sellable; what is inbound
+        # or still processing sells nothing yet) sold little in 30 days because it had little to sell:
+        # its pace in stock over 2 years of monthly sales counts instead (David, Dec 14 2026: "if
+        # inventory for a style is showing no sales in the last 30 days but inventory just hit our
+        # WH, theres a good chance that style was a hot seller and we just sold out to quickly")
         pace = {}
         if history and month:
             short_sleeve = fit in tuple(cfg.get('short_sleeve_fits') or ())
             for s, xs in sizes.items():
-                if s and not at_amz.get(s, 0):
+                sellable = sum(int(x.available or 0) for x in xs if K.split_sku(x.sku).marker != 'FBM')
+                if s and sellable < int(cfg.get('nearly_out') or 0):
                     p = in_stock_pace([x.sku for x in xs], history, month, short_sleeve)
                     if p > sold.get(s, 0):
                         pace[s] = p
@@ -629,8 +666,9 @@ def plan_shipment(listings, stock, prepack_for, settings=None, best_month=None, 
         why = why_text(velocity, at_amazon, days, tier, target)
         if pace:
             outs = sorted(pace, key=K.size_rank)
-            why += (f" Amazon is out of {'size' if len(outs) == 1 else 'sizes'} {', '.join(outs)}, so its 30 days are held "
-                    f'down: in stock it sold about {round(tier_velocity):,} a month (last year and its best months).')
+            why += (f" Amazon has little or nothing to sell in {'size' if len(outs) == 1 else 'sizes'} {', '.join(outs)}, "
+                    f'so its 30 days are held down: in stock it sold about {round(tier_velocity):,} a month (its last '
+                    '2 years of sales).')
         if True:                                       # full or not: a style just under its target can hold one too
             hole_days = float(cfg.get('size_hole_days') or 0)
             style_days = at_amazon / (est_velocity / 30.0) if est_velocity else 0.0

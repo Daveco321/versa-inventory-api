@@ -1040,10 +1040,26 @@ class ProductionCheckTests(unittest.TestCase):
         kept = self.h.agent.production_preview()['inputs']                               # the plan's inputs too
         self.assertEqual(({'listings', 'warehouse', 'lots', 'ratios'}, False), (set(kept), 'inputs' in out))
         json.dumps(kept)
-        self.assertEqual(13, len(self.h.store[A.SALES_MONTHS]['months']))               # kept month by month
+        self.assertEqual(24, len(self.h.store[A.SALES_MONTHS]['months']))               # kept month by month
         self.assertEqual(13, len(self.h.asked[0]))          # Oct 2025 to Oct 2026, the first time
+        self.assertEqual(11, len(self.h.asked[1]))          # then the older months of 2 years (Dec 14 2026)
+        self.assertEqual(('2024-11', '2025-09'), (self.h.asked[1][0], self.h.asked[1][-1]))
         self.h.agent.production_report(NOW, dry_run=True)
-        self.assertEqual(['2026-09', '2026-10'], self.h.asked[1])   # then only the last two are asked again
+        self.assertEqual(['2026-09', '2026-10'], self.h.asked[2])   # then only the last two are asked again
+        self.assertEqual(3, len(self.h.asked))                      # the older months are kept: not asked again
+
+    def test_older_months_amazon_cannot_give_never_hold_the_check_back(self):
+        real = self.h._months
+
+        def months(client, ms, now, on_month=None):
+            if ms and ms[0] < '2025-10':                 # the older months of the 2-year history
+                return {}, [f'orders report {m}: too old' for m in ms]
+            return real(client, ms, now, on_month)
+        self.h.agent.d['monthly_sales'] = months
+        out = self.h.agent.production_report(NOW, dry_run=True)
+        self.assertEqual('dry_run', out['status'])
+        self.assertEqual([], out['problems'])
+        self.assertIn('older months of sales (more than a year back) could not be read', out['html'])
 
     def test_the_shipment_planner_gets_each_skus_best_month_of_the_last_3(self):
         # Nov 23 2026: the last 3 full months are Aug, Sep and Oct; July no longer counts
@@ -1053,11 +1069,13 @@ class ProductionCheckTests(unittest.TestCase):
         self.h.store.pop(A.SALES_MONTHS)
         self.assertEqual({}, self.h.agent._best_months(NOW))
 
-    def test_the_shipment_planner_gets_the_last_12_months_for_sizes_out_at_amazon(self):
-        # Dec 14 2026: a style out at Amazon is judged on what it sold in stock, from the kept months
-        self.h.store[A.SALES_MONTHS] = {'months': {'2025-10': {'X-S-FBA': 7}, '2025-11': {'X-S-FBA': 40},
+    def test_the_shipment_planner_gets_the_last_24_months_for_sizes_out_at_amazon(self):
+        # Dec 14 2026: a style that sold out is judged on what it sold in stock over 2 years
+        self.h.store[A.SALES_MONTHS] = {'months': {'2024-10': {'X-S-FBA': 99}, '2024-11': {'X-S-FBA': 7},
+                                                   '2025-11': {'X-S-FBA': 40},
                                                    '2026-10': {'X-S-FBA': 0, 'X-M-FBA': 5}}}
-        self.assertEqual({'X-S-FBA': {'2025-11': 40}, 'X-M-FBA': {'2026-10': 5}}, self.h.agent._history(NOW))
+        self.assertEqual({'X-S-FBA': {'2024-11': 7, '2025-11': 40}, 'X-M-FBA': {'2026-10': 5}},
+                         self.h.agent._history(NOW))
         seen = {}
         real = P.plan_shipment
 
@@ -1066,7 +1084,7 @@ class ProductionCheckTests(unittest.TestCase):
             return real(*a, **kw)
         with mock.patch.object(P, 'plan_shipment', spy):
             self.h.agent.run(NOW, dry_run=True)
-        self.assertEqual(('2026-11', {'X-S-FBA': {'2025-11': 40}, 'X-M-FBA': {'2026-10': 5}}),
+        self.assertEqual(('2026-11', {'X-S-FBA': {'2024-11': 7, '2025-11': 40}, 'X-M-FBA': {'2026-10': 5}}),
                          (seen['month'], seen['history']))
 
     def test_the_sheet_asks_for_a_swatch_for_every_style_in_it(self):
