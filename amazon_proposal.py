@@ -274,6 +274,13 @@ def _heads_up(plan, meta_for):
     """Styles about to run out at Amazon that this shipment cannot fill: every free carton at
     Transcal is already on it. The sizes it brings back come first."""
     out = [x for x in (restock_line(plan),) if x]
+    # styles back after being out at Amazon: their 30 days say nothing, so what they sold in stock
+    # sized them (Dec 14 2026)
+    back = [st for st in plan.get('styles') or [] if st.get('in_stock_pace')]
+    if back:
+        out.append('Back after being out at Amazon, sent on what each sold a month in stock: ' + '; '.join(
+            f"{st['base']} about {int(st['in_stock_pace']):,}"
+            + (f" (out of {', '.join(st.get('out_sizes') or [])})" if st.get('at_amazon') else '') for st in back) + '.')
     # a style that is full at Amazon but sends a size that ran out says why (Dec 2 2026)
     out += [f"{st['base']}: {st['why']}" for st in plan.get('styles') or [] if st.get('size_hole') and st.get('why')]
     for st in plan.get('styles') or []:
@@ -371,8 +378,9 @@ def proposal_email(plan, when=None, parts=None, ref=None, extra=None, notes=None
     """(subject, html, text) for the confirmation email.
     parts: one per unconfirmed Amazon draft, the $0 shipment first: {'kind': 'free' | 'leftovers',
     'fcs': [{'fc', 'city', 'state', 'cartons', 'units'}], 'placement_fee', 'shipping'}. None for a
-    preview (no warehouses or costs yet). UPS only and a $0 placement fee; the leftovers are the
-    cartons Transcal has fewer than 5 of, so they go apart and pay the fee (David, Dec 1 2026).
+    preview (no warehouses or costs yet). UPS only and a $0 placement fee; the leftovers are sizes
+    out or about to run out at Amazon that cannot go as 5 identical cartons, so they go apart and pay
+    the fee (David, Dec 1 and Dec 14 2026). Transcal gets both on one pick ticket (Dec 14 2026).
     ref: the proposal reference a reply is matched on. extra: sentences that go first (what
     changed). notes: Amazon's warnings in plain words. expires: when an unanswered draft is cancelled."""
     d = _d(when)
@@ -398,7 +406,8 @@ def proposal_email(plan, when=None, parts=None, ref=None, extra=None, notes=None
         c = sum(st['cartons'] for st in styles)
         u = sum(st['units'] for st in styles)
         why = ('' if kind == 'free' else
-               f' Transcal has fewer than {minimum} cartons of each of these, so Amazon charges a placement fee.')
+               ' These sizes are out or about to run out at Amazon, and there are not '
+               f'{minimum} identical cartons of each to send, so Amazon charges a placement fee.')
         if two:
             label = f'Shipment {i}'
             what = f'{_plural(c, "carton")}, {u:,} units.' + (' No placement fee.' if kind == 'free' else why)
@@ -422,7 +431,8 @@ def proposal_email(plan, when=None, parts=None, ref=None, extra=None, notes=None
             meta = (meta_for(st['base']) if meta_for else None) or {}
             look = ', '.join(x for x in (meta.get('brand'), meta.get('color')) if x)
             days = st.get('days_left')
-            days_txt = '' if days is None else ('out' if not days and st.get('velocity') else str(days))
+            days_txt = '' if days is None else ('out' if not days and (st.get('velocity') or not st.get('at_amazon'))
+                                                else str(days))
             sold, at_amz = st.get('velocity', 0), st.get('at_amazon', 0)
             if st.get('size_hole'):
                 # a size that ran out on a style that is full: the numbers of the sizes it sends,
@@ -439,15 +449,16 @@ def proposal_email(plan, when=None, parts=None, ref=None, extra=None, notes=None
     heads = _heads_up(plan, meta_for)
     waiting = waiting_lines(plan)
     drop_ex, cap_ex = _examples(plan)
-    answer = [('YES', ('to send both shipments. The agent confirms them at Amazon and sends Transcal one pick ticket '
-                       'with all the box labels.') if two else
+    answer = [('YES', ('to send both shipments. The agent confirms them at Amazon and sends Transcal one email with '
+                       'one pick ticket and all the box labels.') if two else
                       'to send it. The agent confirms it at Amazon and sends Transcal the pick ticket and box labels.'),
               ('NO', 'to cancel it. Nothing ships.')]
     if two:
         answer.append(('NO LEFTOVERS', 'to send only shipment 1, with no placement fee.'))
     answer.append(('Or say what to change,', f'for example {drop_ex} or {cap_ex}.'))
-    after = ('Attached: the Amazon SKU list and the Transcal pick ticket for each shipment. Transcal gets one email '
-             'per shipment. The FBA shipment numbers fill in after your YES.')
+    after = ('Attached: the Amazon SKU list and the Transcal pick ticket'
+             + (', both shipments on one ticket, as Transcal will get it.' if two else '.')
+             + ' The FBA shipment numbers fill in after your YES.')
     expiry = (f'If there is no answer by {expires:%A, %B} {expires.day}, the draft is cancelled and nothing ships.'
               if expires else '')
 

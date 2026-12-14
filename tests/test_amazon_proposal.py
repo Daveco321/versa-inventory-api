@@ -122,8 +122,8 @@ class EmailTests(unittest.TestCase):
         _s, body, text = self.email(single_m=144, parts=parts)      # only 4 single M cartons free
         for part in ('Total: 14 cartons, 504 units, 1 style, from Transcal, in 2 shipments',
                      'Shipment 1: 10 cartons, 360 units. No placement fee.',
-                     'Shipment 2: 4 cartons, 144 units. Transcal has fewer than 5 cartons of each of these, so Amazon '
-                     'charges a placement fee.',
+                     'Shipment 2: 4 cartons, 144 units. These sizes are out or about to run out at Amazon, and there '
+                     'are not 5 identical cartons of each to send, so Amazon charges a placement fee.',
                      'Cost: UPS $10.00 + placement fee $25.00 = $35.00, $0.24 a unit.',
                      'Amazon warehouse: TST2 in Otherton, NV: 4 cartons',
                      'Shipment 2: leftovers, with a placement fee:\n'

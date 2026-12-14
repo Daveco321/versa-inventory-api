@@ -27094,14 +27094,15 @@ try:
 
     _amz_job = {'thread': None, 'last': None}
 
-    def _amz_start(dry_run, preview=False):
+    def _amz_start(dry_run, preview=False, force=False, note=None, replaces=None):
         if _amz_job['thread'] is not None and _amz_job['thread'].is_alive():
             return False
 
         def work():
             try:
                 _amz_job['last'] = {'dry_run': dry_run,
-                                    'result': _amazon_agent.run(dry_run=dry_run, preview=bool(preview and dry_run)),
+                                    'result': _amazon_agent.run(dry_run=dry_run, preview=bool(preview and dry_run),
+                                                                force=force, note=note, replaces=replaces),
                                     'at': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')}
             except Exception as e:
                 _amz_job['last'] = {'dry_run': dry_run, 'error': f'{type(e).__name__}: {e}'[:400]}
@@ -27167,7 +27168,8 @@ try:
     @app.route('/admin/amazon/run', methods=['POST', 'OPTIONS'])
     def admin_amazon_run():
         """Start a run in the background. A dry run (the default) plans only: no Amazon draft,
-        no email. A real run does what the morning job does."""
+        no email. A real run does what the morning job does, on any day of the week (the morning
+        job only plans a shipment on the agent's ship_days, Mondays since Dec 14 2026)."""
         if request.method == 'OPTIONS':
             return '', 204
         if not _amz_allowed(admin=True):
@@ -27175,7 +27177,8 @@ try:
         body = request.get_json(silent=True) or {}
         dry = body.get('dry_run', True) is not False
         preview = bool(body.get('preview')) and dry          # a preview builds the email, never sends it
-        if not _amz_start(dry, preview):
+        if not _amz_start(dry, preview, force=not dry, note=body.get('note') if not dry else None,
+                          replaces=body.get('replaces') if not dry else None):
             return jsonify({'ok': False, 'detail': 'a run is already going'}), 409
         return jsonify({'ok': True, 'started': True, 'dry_run': dry, 'preview': preview}), 202
 

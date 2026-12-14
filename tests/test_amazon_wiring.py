@@ -16,7 +16,7 @@ BOX = 'agent-box@example.test'
 
 class FakeAgent:
     def __init__(self):
-        self.runs, self.updates, self.previews, self.cancels = [], [], [], 0
+        self.runs, self.updates, self.previews, self.cancels, self.forced = [], [], [], 0, []
 
     def settings(self):
         return {'approvers': [APPROVER]}
@@ -24,9 +24,10 @@ class FakeAgent:
     def status(self):
         return {'connected_to_amazon': False, 'ready': False, 'missing_settings': ['transcal_to']}
 
-    def run(self, now=None, dry_run=False, preview=False):
+    def run(self, now=None, dry_run=False, preview=False, force=False, note=None, replaces=None):
         self.runs.append(dry_run)
         self.previews.append(preview)
+        self.forced.append(force)
         return {'status': 'dry_run' if dry_run else 'proposed'}
 
     def cancel_current(self, now=None):
@@ -117,6 +118,7 @@ class RouteTests(unittest.TestCase):
                 break
             time.sleep(0.02)
         self.assertEqual([True, False], self.agent.runs)
+        self.assertEqual([False, True], self.agent.forced)      # an admin's real run goes any day (Dec 14 2026)
 
     def test_a_preview_is_always_a_dry_run(self):
         for body, want in (({'preview': True}, (True, True)), ({'dry_run': False, 'preview': True}, (False, False))):

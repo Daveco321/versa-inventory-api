@@ -205,10 +205,29 @@ class RunTests(unittest.TestCase):
     def test_unanswered_proposal_expires_and_a_new_one_goes_out(self):
         h = Harness()
         h.agent.run(NOW)
-        out = h.agent.run(NOW + timedelta(days=4))
-        self.assertEqual('proposed', out['status'])
+        out = h.agent.run(NOW + timedelta(days=4))                  # Friday: cancelled, and not a ship day
+        self.assertEqual(('not_a_ship_day', 'shipments are planned on Mondays'), (out['status'], out['detail']))
         self.assertEqual(['wf1'], h.inbound.cancelled)
         self.assertEqual('expired', h.store['state']['proposals']['A1123a']['status'])
+        self.assertEqual('proposed', h.agent.run(NOW + timedelta(days=7))['status'])      # the next Monday
+
+    def test_one_shipment_a_week_on_monday_unless_an_admin_runs_it(self):
+        # David, Dec 14 2026: combine shipments, fewer pick tickets for Transcal
+        h = Harness()
+        tuesday = NOW + timedelta(days=1)
+        self.assertEqual('not_a_ship_day', h.agent.run(tuesday)['status'])
+        self.assertEqual(([], []), (h.sent, h.inbound.created))
+        self.assertEqual('dry_run', h.agent.run(tuesday, dry_run=True)['status'])      # a dry run plans any day
+        self.assertEqual('proposed', h.agent.run(tuesday, force=True)['status'])       # an admin's run goes
+        h = Harness()
+        h.agent.update_settings({'ship_days': [0, 3]})
+        self.assertEqual('proposed', h.agent.run(NOW + timedelta(days=3))['status'])   # Thursday too
+        self.assertEqual('Mondays and Thursdays', A._ship_days_text({'ship_days': ['0', '3']}))
+        h = Harness()
+        h.agent.run(NOW + timedelta(days=1), force=True, note='This replaces A0000z.', replaces='A0000z')
+        self.assertIn('This replaces A0000z.', h.sent[0]['html'])
+        self.assertEqual('A0000z', h.store['state']['proposals'][h.ref()]['replaces'])
+        self.assertEqual('weekdays', A._ship_days_text({'ship_days': []}))
 
     def test_amazon_refusing_the_draft_is_reported_and_nothing_waits(self):
         h = Harness(fail_create=True)
@@ -391,9 +410,9 @@ class ReplyTests(unittest.TestCase):
         done = self.h.agent.finish('A1123b')
         self.assertEqual('sent', done['status'])
         self.assertEqual(['wf2', 'wf2', 'wf3'], self.h.inbound.confirmed)               # wf2 only read again
-        free, left, note = self.h.sent
-        self.assertEqual(['FBATESTZZZZ.csv', 'FBATESTZZZZ.pdf', 'Transcal Pick Ticket 11.23 - SWF2.xlsx'], free['files'])
-        self.assertEqual(['FBATESTLEFT.csv', 'FBATESTLEFT.pdf', 'Transcal Pick Ticket 11.23 - RDU2.xlsx'], left['files'])
+        to_transcal, note = self.h.sent                                  # one Transcal email for both (Dec 14 2026)
+        self.assertEqual(['FBATESTZZZZ.csv', 'FBATESTZZZZ.pdf', 'FBATESTLEFT.csv', 'FBATESTLEFT.pdf',
+                          'Transcal Pick Ticket 11.23 - 2 FBA Shipments.xlsx'], to_transcal['files'])
         self.assertTrue(note['html'].startswith('<p>The box labels downloaded this time, so this finishes your YES.</p>'))
         self.assertIn('Amazon shipment for your OK', note['subject'])
         self.assertIn('[ref A1123b]', note['subject'])
@@ -615,28 +634,33 @@ class SwitchAndPreviewTests(unittest.TestCase):
                      'RDU2 in Smithfield, NC: 3 cartons'):
             self.assertIn(part, mail['html'])
         import openpyxl
-        self.assertEqual(['Amazon SKU List 11.23.xlsx', 'Transcal Pick Ticket 11.23 - SWF2 - draft A1123a.xlsx',
-                          'Transcal Pick Ticket 11.23 - RDU2 - draft A1123a.xlsx'], mail['files'])
-        for i, ref in ((1, 'PENDING-SWF2-A'), (2, 'PENDING-RDU2-A')):         # one ticket per Amazon plan
-            ticket = base64.b64decode(mail['attachments'][i]['content'])
-            refs = {c.value for c in openpyxl.load_workbook(io.BytesIO(ticket))['Order Import Template']['A'] if c.value}
-            self.assertIn(ref, refs)
+        # one pick ticket for both Amazon plans, as Transcal will get it (David, Dec 14 2026: fewer pick tickets)
+        self.assertEqual(['Amazon SKU List 11.23.xlsx', 'Transcal Pick Ticket 11.23 - 2 FBA Shipments - draft A1123a.xlsx'],
+                         mail['files'])
+        ticket = base64.b64decode(mail['attachments'][1]['content'])
+        refs = {c.value for c in openpyxl.load_workbook(io.BytesIO(ticket))['Order Import Template']['A'] if c.value}
+        self.assertTrue({'PENDING-SWF2-A', 'PENDING-RDU2-B'} <= refs)
+        self.assertIn('both shipments on one ticket', mail['html'])
         subject = 'Re: ' + mail['subject']
         h.sent.clear()
         out = h.agent.handle_reply(DAVID, subject, 'YES')
         self.assertEqual('sent', out['status'])
         self.assertEqual(['wf1', 'wf2'], h.inbound.confirmed)
-        free_mail, left_mail, to_david = h.sent                              # 2 Transcal emails, then David's note
-        self.assertEqual('Original Brands - Amazon Shipment 720 pieces', free_mail['subject'])
-        self.assertEqual(['FBATESTZZZZ.csv', 'FBATESTZZZZ.pdf', 'Transcal Pick Ticket 11.23 - SWF2.xlsx'], free_mail['files'])
-        self.assertIn('Please note this shipment is only prepacked units.', free_mail['html'])
-        self.assertEqual('Original Brands - Amazon Shipment 108 pieces', left_mail['subject'])
-        self.assertEqual(['FBATESTLEFT.csv', 'FBATESTLEFT.pdf', 'Transcal Pick Ticket 11.23 - RDU2.xlsx'], left_mail['files'])
-        self.assertIn('Please note this shipment is only units packed by size.', left_mail['html'])
-        self.assertIn('This shipment is going to a single facility.', left_mail['html'])
+        to_transcal, to_david = h.sent                                       # ONE Transcal email, then David's note
+        self.assertEqual('Original Brands - Amazon Shipment 828 pieces', to_transcal['subject'])
+        self.assertEqual(['FBATESTZZZZ.csv', 'FBATESTZZZZ.pdf', 'FBATESTLEFT.csv', 'FBATESTLEFT.pdf',
+                          'Transcal Pick Ticket 11.23 - 2 FBA Shipments.xlsx'], to_transcal['files'])
+        self.assertIn('Please note this shipment includes units in prepacks as well as units packed by size.',
+                      to_transcal['html'])
+        self.assertNotIn('single facility', to_transcal['html'])
+        ticket = base64.b64decode(to_transcal['attachments'][-1]['content'])
+        refs = {c.value for c in openpyxl.load_workbook(io.BytesIO(ticket))['Order Import Template']['A'] if c.value}
+        self.assertTrue({'FBATESTZZZZ-A', 'FBATESTLEFT-B'} <= refs)
+        entry, = h.store['state']['proposals']['A1123a']['transcal_mails']   # tracked as one email
+        self.assertEqual((828, ['FBATESTZZZZ', 'FBATESTLEFT']), (entry['units'], entry['fba_ids']))
         self.assertEqual(DAVID, to_david['to'])
-        self.assertIn('Transcal got one email for each', to_david['html'])
-        self.assertEqual(['Transcal Pick Ticket 11.23 - SWF2.xlsx', 'Transcal Pick Ticket 11.23 - RDU2.xlsx'], to_david['files'])
+        self.assertIn('Transcal got one email with one pick ticket for both', to_david['html'])
+        self.assertEqual(['Transcal Pick Ticket 11.23 - 2 FBA Shipments.xlsx'], to_david['files'])
 
     def test_no_leftovers_sends_only_the_free_shipment(self):
         h = Harness(stock=[P.StockRow('AMZZSU901SLS', 360, 0), P.StockRow('AMZZSU901SLS-1515.53233', 144, 0),
@@ -1006,6 +1030,22 @@ class ProductionCheckTests(unittest.TestCase):
         self.assertEqual({'X-S-FBA': 60, 'X-M-FBA': 5}, self.h.agent._best_months(NOW))
         self.h.store.pop(A.SALES_MONTHS)
         self.assertEqual({}, self.h.agent._best_months(NOW))
+
+    def test_the_shipment_planner_gets_the_last_12_months_for_sizes_out_at_amazon(self):
+        # Dec 14 2026: a style out at Amazon is judged on what it sold in stock, from the kept months
+        self.h.store[A.SALES_MONTHS] = {'months': {'2025-10': {'X-S-FBA': 7}, '2025-11': {'X-S-FBA': 40},
+                                                   '2026-10': {'X-S-FBA': 0, 'X-M-FBA': 5}}}
+        self.assertEqual({'X-S-FBA': {'2025-11': 40}, 'X-M-FBA': {'2026-10': 5}}, self.h.agent._history(NOW))
+        seen = {}
+        real = P.plan_shipment
+
+        def spy(*a, **kw):
+            seen.update(history=kw.get('history'), month=kw.get('month'))
+            return real(*a, **kw)
+        with mock.patch.object(P, 'plan_shipment', spy):
+            self.h.agent.run(NOW, dry_run=True)
+        self.assertEqual(('2026-11', {'X-S-FBA': {'2025-11': 40}, 'X-M-FBA': {'2026-10': 5}}),
+                         (seen['month'], seen['history']))
 
     def test_the_sheet_asks_for_a_swatch_for_every_style_in_it(self):
         asked = []
