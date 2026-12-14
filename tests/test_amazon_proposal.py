@@ -107,6 +107,19 @@ class EmailTests(unittest.TestCase):
         self.assertIn(f'- {BASE}: The style has about 242 days at Amazon, but size S (out at Amazon, about 60 a month '
                       'in stock) ran low: sent up to about 8 months of its sales.', text)
 
+    def test_a_style_back_from_out_of_stock_says_what_it_sold_in_stock(self):
+        # Dec 14 2026: its 30 days are 0 while it was out, so the email uses its pace in stock
+        from tests.test_amazon_planner import BASE as B
+        hist = {f'{B}-{s}-FBA': {m: q for m in ('2025-12', '2026-01', '2026-02')}
+                for s, q in {'S': 8, 'M': 30, 'MT': 15, 'L': 15, 'LT': 30, 'XL': 30}.items()}
+        dark = [P.Listing(f'{B}-{s}-FBA', f'B0ZZ{s}', 'B0ZZPARENT', 0, 0, 0, False) for s in SLIM]
+        plan = P.plan_shipment(dark, [P.StockRow(B, 36 * 10, 0)], lambda b: SLIM, None, history=hist, month='2026-12')
+        _s, _b, text = M.proposal_email(plan, date(2026, 12, 14), meta_for=lambda b: {})
+        self.assertIn(f'{B} sold about 128 a month in stock and is out at Amazon. This sends every free carton at '
+                      'Transcal (10). Nothing more is on order.', text)
+        self.assertIn(f'Back after being out at Amazon, sent on what each sold a month in stock: {B} about 128.', text)
+        self.assertIn('0 at Amazon, out of stock.', text)
+
     def test_heads_up_when_every_free_carton_is_already_going(self):
         _s, _b, text = self.email()
         self.assertIn(f'{BASE} sells about 320 a month and has about 6 days left at Amazon. '

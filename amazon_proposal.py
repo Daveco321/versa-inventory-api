@@ -294,8 +294,10 @@ def _heads_up(plan, meta_for):
             continue
         meta = (meta_for(st['base']) if meta_for else None) or {}
         when = 'is out at Amazon' if not days else f'has about {_plural(days, "day")} left at Amazon'
-        txt = (f"{st['base']} sells about {st.get('velocity', 0):,} a month and {when}. This sends every free carton "
-               f"at Transcal ({st['cartons']}).")
+        pace = int(st.get('in_stock_pace') or 0)          # out at Amazon: its 30 days say little (Dec 14 2026)
+        sells = (f'sold about {pace:,} a month in stock' if pace > int(st.get('velocity') or 0)
+                 else f"sells about {st.get('velocity', 0):,} a month")
+        txt = f"{st['base']} {sells} and {when}. This sends every free carton at Transcal ({st['cartons']})."
         if meta.get('next_arrival') and meta.get('next_units'):
             txt += f" The next {int(meta['next_units']):,} arrive {_nice_date(meta['next_arrival'])}."
         elif meta.get('incoming'):
