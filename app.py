@@ -10280,8 +10280,35 @@ def load_apo_from_dropbox():
         style_idx = find_col(['style', 'sku', 'item #', 'item#', 'style #', 'style#', 'part'], 4)  # col E
         qty_idx   = find_col(['qty', 'quantity', 'units', 'allocated', 'open qty', 'openqty'], -1)
         po_idx    = find_col(['po', 'order', 'po #', 'po#', 'order #'], -1)
+        # Ship window (York's shipStart / shipEnd columns, Dec 2026). Only some
+        # allocations carry it; a line without dates keeps '' and shows no window.
+        start_idx = find_col(['shipstart', 'ship start', 'start ship', 'start date'], -1)
+        end_idx   = find_col(['shipend', 'ship end', 'cancel', 'end date'], -1)
 
-        print(f"  📋 APO cols → cust:{cust_idx} style:{style_idx} qty:{qty_idx} po:{po_idx}")
+        print(f"  📋 APO cols → cust:{cust_idx} style:{style_idx} qty:{qty_idx} po:{po_idx} "
+              f"start:{start_idx} end:{end_idx}")
+
+        def _apo_date(cols, idx):
+            """'YYYY-MM-DD' from a shipStart/shipEnd cell (ISO or M/D/YY[YY]); '' if blank or unreadable."""
+            if idx < 0 or len(cols) <= idx:
+                return ''
+            raw = (cols[idx] or '').strip()
+            if not raw:
+                return ''
+            m = re.match(r'^(\d{4})-(\d{1,2})-(\d{1,2})', raw)
+            if m:
+                y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            else:
+                m = re.match(r'^(\d{1,2})/(\d{1,2})/(\d{2}|\d{4})(?:\s|$)', raw)
+                if not m:
+                    return ''
+                mo, d, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                if y < 100:
+                    y += 2000
+            try:
+                return datetime(y, mo, d).strftime('%Y-%m-%d')
+            except ValueError:
+                return ''
 
         results = []
         for cols in rows[1:]:
@@ -10309,7 +10336,9 @@ def load_apo_from_dropbox():
                 'customer': customer,
                 'style': style,
                 'qty': qty,
-                'po': po
+                'po': po,
+                'shipStart': _apo_date(cols, start_idx),
+                'shipEnd': _apo_date(cols, end_idx),
             })
 
         print(f"  📋 APO sample styles: {list(set(r['style'] for r in results[:10]))}")
@@ -17531,11 +17560,14 @@ def factory_view():
         if style not in sku_set:
             continue
         # 'po' is intentionally not served — the page never displays an APO's
-        # internal booking reference to a factory.
+        # internal booking reference to a factory. The ship window is served
+        # (David, Dec 16 2026): APO.csv shipStart/shipEnd, '' when the line has none.
         apo.append({
             'style': style,
             'customer': row.get('customer', ''),
             'qty': row.get('qty', 0),
+            'startDate': row.get('shipStart', '') or '',
+            'cancelDate': row.get('shipEnd', '') or '',
         })
 
     # ── VW allocations (S3 sheet + manual entries — same merge as /allocations) ──
