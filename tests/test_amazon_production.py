@@ -80,16 +80,68 @@ class MoreTests(unittest.TestCase):
     def test_a_style_sold_out_at_amazon_is_planned_on_last_q4(self):
         q4 = {'2025-10': 20, '2025-11': 20, '2025-12': 10}                  # 50 a size, 300 for the style
         (x,) = run(listings('AMZZSU903SLS', sold30=0, sellable=0, months=q4))['more']
-        # Dec 14 2026: out at Amazon, each size is made for what it sold in stock over 2 years (the
-        # middle of its best 3 months: 20, so 120 a month for the style), above last Q4's 100
+        # Dec 14 2026: out at Amazon, each size is made for what it sold in stock over 2 years. Dec 21
+        # 2026: that is its average over the months it had stock (20, 20, 10: 16.7 a size, 100 for
+        # the style), not the middle of its best 3 months (20 a size, 120), which made 972
         self.assertTrue(x['starved'] and not x['q4_drives'])
-        self.assertEqual((300, 792, 120.0), (x['q4'], x['floor'], x['base_rate']))
-        self.assertEqual((972, 27, 8.1, False), (x['units'], x['cartons'], x['months_after'], x['your_call']))
+        self.assertEqual((300, 792, 100.0), (x['q4'], x['floor'], x['base_rate']))
+        self.assertEqual((828, 23, 8.3, False), (x['units'], x['cartons'], x['months_after'], x['your_call']))
+        (old,) = run(listings('AMZZSU903SLS', sold30=0, sellable=0, months=q4), overrides={'stock_average': False})['more']
+        self.assertEqual((120.0, 972), (old['base_rate'], old['units']))
         # sold out after a small Q4: the 540 minimum is about 13 months at that pace: in, with a note
         small = {'2025-10': 7, '2025-11': 7, '2025-12': 7}                  # 126 for the style
         (y,) = run(listings('AMZZSU903SLS', sold30=0, sellable=0, months=small))['more']
         self.assertEqual((540, 12.9, False), (y['units'], y['months_after'], y['your_call']))
         self.assertEqual('slow seller: the 540 minimum is 12.9 months of sales', y['notes'][0])
+
+    def test_a_print_that_launched_in_the_holidays_is_not_made_for_8_months_of_them(self):
+        # David, Dec 21 2026: launched in October, sold through the holidays (30, 30, 60, 30 a size),
+        # ran down to 15 a month and sold out. Its 7 months in stock average 27.9 a size, 167 for
+        # the style; the middle of its best 3 months is 30 (180), and last Q4 was 240 a month.
+        launch = {'2025-10': 30, '2025-11': 30, '2025-12': 60, '2026-01': 30, '2026-02': 15, '2026-03': 15,
+                  '2026-04': 15}
+        (x,) = run(listings('AMZZSU913SLS', sold30=0, sellable=0, months=launch))['more']
+        self.assertEqual((167.1, 167, 7), (x['base_rate'], x['stock_avg'], x['stock_months']))
+        self.assertEqual((1584, 44, 8.2), (x['units'], x['cartons'], x['months_after']))
+        (old,) = run(listings('AMZZSU913SLS', sold30=0, sellable=0, months=launch),
+                     overrides={'stock_average': False})['more']
+        self.assertEqual((180.0, 1656, 240.0), (old['base_rate'], old['units'], old['rate']))
+        # a small one: the 540 minimum, and its note counts the months at the average, not at last Q4
+        small = {m: q // 5 for m, q in launch.items()}
+        (y,) = run(listings('AMZZSU913SLS', sold30=0, sellable=0, months=small))['more']
+        self.assertEqual((540, 33, 'slow seller: the 540 minimum is 14.0 months of sales'),
+                         (y['units'], y['stock_avg'], y['notes'][0]))
+        book = AP.workbook(run(listings('AMZZSU913SLS', sold30=0, sellable=0, months=small)), TODAY)
+        import openpyxl
+        text = ' '.join(str(c.value) for ws in openpyxl.load_workbook(io.BytesIO(book)).worksheets
+                        for row in ws.iter_rows() for c in row if c.value)
+        self.assertIn('sold out at Amazon: planned on the 33 a month it averaged over its 7 months in stock', text)
+
+    def test_the_average_only_ever_brings_a_figure_down(self):
+        # last year weaker than the year before, but over half of it: the pace is last year's best
+        # months (24 a size); the 2-year average of its months in stock (32) does not raise it
+        months = {'2025-03': 40, '2025-04': 40, '2025-05': 40, '2026-03': 24, '2026-04': 24, '2026-05': 24}
+        new = run(listings('AMZZSU914SLS', sold30=0, sellable=0, months=months))['more'][0]
+        old = run(listings('AMZZSU914SLS', sold30=0, sellable=0, months=months), overrides={'stock_average': False})['more'][0]
+        self.assertEqual((144.0, old['units']), (new['base_rate'], new['units']))
+
+    def test_units_another_customer_holds_are_named(self):
+        # Dec 21 2026: three lots coming in showed as 0 because another customer's allocation held
+        # them, and the sheet did not say so
+        wh = [{'sku': 'AMZZSU901SLS', 'on': 360, 'incoming': 720, 'committed': 360, 'allocated': -720, 'amazon_apo': 0,
+               'held_by': {'ZZ STORES': 720, 'ZZ MART': 360}}]
+        (x,) = run(listings('AMZZSU901SLS', months=steady(30)), wh)['more']
+        self.assertEqual((0, 0, 1404), (x['warehouse'], x['coming'], x['units']))       # none of it counts
+        self.assertEqual('held for ZZ STORES, ZZ MART, not counted: 360 at the warehouse and 720 coming in',
+                         x['notes'][-1])
+        nameless = [dict(wh[0], held_by={})]
+        (y,) = run(listings('AMZZSU901SLS', months=steady(30)), nameless)['more']
+        self.assertEqual('held for other customers, not counted: 360 at the warehouse and 720 coming in', y['notes'][-1])
+        free = run(listings('AMZZSU901SLS', months=steady(30)))['more'][0]
+        self.assertFalse(any('held for' in n for n in free['notes']))
+        self.assertEqual('', AP.holders_note(0, 0, {'ZZ STORES': 5}))
+        self.assertEqual('held for A, B, C, D and others, not counted: 10 at the warehouse',
+                         AP.holders_note(10, 0, {'B': 5, 'A': 9, 'C': 2, 'D': 1, 'E': 1}))
 
     def test_a_size_that_sold_out_is_made_for_its_two_years_in_stock(self):
         # David, Dec 14 2026: 0 sold lately because it sold out; the history over 2 years says 40 a

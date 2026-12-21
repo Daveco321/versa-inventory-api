@@ -15,8 +15,11 @@ Production already in Versa Docs is supply, so a style that was placed is never 
 Production cycles (David, Dec 2 2026: "3 month avg is a good referance point... but i need enough
 inventory each production cycle to last 6-8 months ideally"):
     - a size sells at its average of the last 3 full months; a size nearly out at Amazon (under 12)
-      takes its best of those months; a listing that started selling inside them is averaged over
-      the months it sold; each month ahead takes the higher of that and the same month last year
+      takes its best of those months, or its average over the months it clearly had stock in its
+      last 2 years when that is higher (amazon_planner.stock_months, never more than the middle of
+      its best 3 months, the rule before: David, Dec 21 2026, a print that launched in October and
+      sold out was made for 8 months of its holiday pace); a listing that started selling inside them is averaged over the months it
+      sold; each month ahead takes the higher of that and the same month last year
     - a style needs a run when what is on hand and coming covers under 6 months. The next production
       cycle (production not shipped yet plus the run) is at least 6 months of sales, and the run
       brings everything to 8 months (243 days)
@@ -28,7 +31,12 @@ The rest are David's rules from his Sep 9, Oct 2 and Oct 14 2026 production plan
     - held units (committed + other customers' allocations) come off the warehouse first, then off
       production; Amazon's own APO is Amazon's supply, never a hold
     - a listed child at zero at Amazon that sold in the last year gets 180 or more
-    - a style out at Amazon that really sold last Q4 gets a floor of last Q4 x 8/3, from 540 to 1,512
+    - a style out at Amazon that really sold last Q4 gets a floor of last Q4 x 8/3, or of 8 months at
+      its average over the months it had stock when that is lower (Dec 21 2026: last Q4 is the
+      holiday pace), from 540 to 1,512
+    - units other customers hold (allocations, open orders) never count, and a style that needs
+      production says who holds them and how many (Dec 21 2026: lots coming in read as "not
+      counted" when another customer's allocation had them)
     - prepack styles: cartons = max(ceil(run / 36), 15) in the platform's prepack spec; the main
       Nautica listing (parent B0DV8CLJ9F) is made BY SIZE: each size under 6 months gets its own
       cycle in whole cartons, then one carton at a time to the size with the least cover against its
@@ -65,6 +73,7 @@ DEFAULTS = {
     'excluded_styles': [],         # David's list lives in the agent settings (production_rules)
     'excluded_prefixes': [],       # AM-prefixed programs that are not Amazon's (settings too)
     'seasonal': True,
+    'stock_average': True,         # sold out: its average over the months it had stock, not its best months (Dec 21 2026)
 }
 # the platform's own bottoms rule (app.py _py_is_bottom): a P##X serial is dress pants for every
 # brand, and these fabric codes are sportswear bottoms. SR is a regular-fit SHORT SLEEVE shirt and
@@ -217,8 +226,12 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
         if held > held_wh + held_os:                     # more held than this row has: the style's other rows
             spill[p.base] = spill.get(p.base, 0) + held - held_wh - held_os
         w = wh.setdefault(p.base, {'pool_on': 0, 'pool_inc': 0, 'size_on': {}, 'size_inc': {}, 'unknown': [],
-                                   'held': 0})
+                                   'held': 0, 'held_on': 0, 'held_inc': 0, 'holders': {}})
         w['held'] += held
+        w['held_on'] += held_wh
+        w['held_inc'] += held_os
+        if r.get('held_by'):                             # {customer: units}, the same on every row of a style
+            w['holders'] = dict(r['held_by'])
         if not p.size:
             w['pool_on'] += on - held_wh
             w['pool_inc'] += inc - held_os
@@ -236,10 +249,12 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
         for kind in ('on', 'inc'):
             take = min(extra, w['pool_' + kind])
             w['pool_' + kind] -= take
+            w['held_' + kind] += take
             extra -= take
             for sz in sorted(w['size_' + kind], key=lambda z: (-w['size_' + kind][z], K.size_rank(z))):
                 take = min(extra, w['size_' + kind][sz])
                 w['size_' + kind][sz] -= take
+                w['held_' + kind] += take
                 extra -= take
 
     lots_by = {}
@@ -257,7 +272,8 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
             continue
         mine = {sz: c for (b, sz), c in kids.items() if b == base}
         short_sleeve = K.fit_code(base) in _SHORT_SLEEVE_FITS
-        w = wh.get(base) or {'pool_on': 0, 'pool_inc': 0, 'size_on': {}, 'size_inc': {}, 'unknown': [], 'held': 0}
+        w = wh.get(base) or {'pool_on': 0, 'pool_inc': 0, 'size_on': {}, 'size_inc': {}, 'unknown': [], 'held': 0,
+                             'held_on': 0, 'held_inc': 0, 'holders': {}}
         style_lots = sorted(lots_by.get(base, []), key=lambda x: (x.get('arrival') or x.get('etd') or date.max))
         if not mine:
             if w['pool_inc'] or any(w['size_inc'].values()):
@@ -299,9 +315,18 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
             # higher, so a size that sold out is made for what it sells, not for the months it had
             # nothing to sell (David, Dec 14 2026: "it should reflect on this when giving me
             # production orders to submit to my factory")
+            # ... and that is its average over the months it clearly had stock, not its best months: a
+            # print that launched in October and sold out is not made for 8 months of its holiday pace
+            # (David, Dec 21 2026, after the same fix on the shipment side: "Update it"). Never more
+            # than its best-months pace, which was the rule before: the average only brings a figure
+            # down. A short sleeve takes no year-round figure (its pace without the season is 0): its
+            # summer months would set its winter ones.
             best = max([c['months'].get(m, 0) for m in window] or [0]) if c else 0
             if c and c['sellable'] < s['nearly_out']:
-                base_rate = max(avg, best, PL.pace_of_series(c['months'], ym(today), short_sleeve, seasonal=False))
+                in_stock = PL.pace_of_series(c['months'], ym(today), short_sleeve, seasonal=False)
+                if s['stock_average'] and in_stock:
+                    in_stock = min(in_stock, PL.stock_months(c['months'], ym(today))[0])
+                base_rate = max(avg, best, in_stock)
             else:
                 base_rate = avg if c else 0.0
             ly = [c['months'].get(add_months(m, -12), 0) for m in ahead8] if c else [0] * 8
@@ -340,7 +365,16 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
         zero = [r['size'] for r in listed if r['at_amazon'] == 0]
         starved = q4_units > 0 and (at_amz == 0 or base_rate == 0 or
                                     (base_rate * 3 < q4_units / 9.0 and len(zero) * 2 >= len(listed)))
-        floor = min(s['max_floor'], max(s['min_style'], round36(q4_units * 8 / 3.0))) if starved else 0
+        # what a sold-out style sells a month: its average over the months it had stock in its last 2
+        # years (Dec 21 2026); before that, last Q4's pace, which was the holiday pace for 8 months
+        series = {}
+        for c in mine.values():
+            for m, u in c['months'].items():
+                series[m] = series.get(m, 0) + int(u or 0)
+        stock_avg, stock_n = PL.stock_months(series, ym(today)) if s['stock_average'] else (0.0, 0)
+        by_average = bool(starved and stock_n and stock_avg < q4_units / 3.0)   # only ever brings it down
+        out_rate = (stock_avg if by_average else q4_units / 3.0) if starved else 0.0
+        floor = min(s['max_floor'], max(s['min_style'], round36(out_rate * 8))) if starved else 0
         gap = max(0, round(max(style_target, floor) - supply))
         history = sum(c['months'].get(m, 0) for c in mine.values() for m in two_years)
         if history == 0 and sold30 == 0 and q4_units == 0:     # no sign of demand in 2 years: nothing to plan
@@ -352,18 +386,23 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
         # style sold out at Amazon last Q4's pace), for the months of stock; the 540 floor is a
         # minimum, not a rate
         ev = style_target / (8 * scale)
-        rate = max(ev, (q4_units / 3.0) if starved else 0)
-        raw_floor = min(s['max_floor'], round36(q4_units * 8 / 3.0)) if starved else 0
+        rate = max(ev, out_rate)
+        raw_floor = min(s['max_floor'], round36(out_rate * 8)) if starved else 0
         cycle_full = round(cycle_m * ev * scale)          # 6 months of sales: the least a cycle is
         cycle = max(0, cycle_full - open_units)           # what a run adds to production not shipped yet
         low = rate > 0 and supply < reorder * rate * scale
-        q4_drives = starved and ((q4_units / 3.0) > ev or floor > style_target)
+        q4_drives = starved and (out_rate > ev or floor > style_target)
         style = {'base': base, 'brand': base[2:4], 'fit': K.fit_code(base), 'parents': parents, 'bysize': bysize,
                  'ratio': ratio, 'rows': rows, 'sold30': sold30, 'base_rate': round(base_rate, 1), 'supply': supply,
                  'at_amazon': at_amz, 'warehouse': sum(r['warehouse'] for r in rows),
                  'coming': sum(r['coming'] for r in rows), 'last_year_8': sum(ly_months),
                  'target': round(max(style_target, floor)), 'starved': starved, 'q4_drives': q4_drives,
-                 'floor': floor, 'q4': q4_units, 'lots': style_lots, 'factories': sorted({x.get('factory') for x in style_lots if x.get('factory')}),
+                 'floor': floor, 'q4': q4_units,
+                 # sold out: what it averaged a month over how many months in stock (None: last Q4's pace)
+                 'stock_avg': int(round(stock_avg)) if by_average else None,
+                 'stock_months': stock_n if by_average else None,
+                 'held_on': w.get('held_on', 0), 'held_inc': w.get('held_inc', 0), 'holders': dict(w.get('holders') or {}),
+                 'lots': style_lots, 'factories': sorted({x.get('factory') for x in style_lots if x.get('factory')}),
                  'unshipped': unshipped, 'open_units': open_units,
                  'unknown_wh': w['unknown'], 'held': w['held'], 'notes': [], 'rate': round(rate, 1),
                  # the last 3 full months' average, next to the 30 days (a holiday month runs high)
@@ -422,6 +461,9 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
             needed = max(ceil36(max(need_raw, cycle)) if style_run else 0, sum(size_runs.values()))
             style.update(produce=produce, units=units, cartons=units // CARTON, gap=gap, run=run,
                          months_after=after, run_months=run_months, your_call=False)
+            held_note = holders_note(style['held_on'], style['held_inc'], style['holders'])
+            if held_note:
+                style['notes'].append(held_note)
             slow = units > needed and (run_months is None or run_months > s['less_months'])
             if slow:
                 style['notes'].insert(0, f"slow seller: the {s['min_style']:,} minimum is "
@@ -435,7 +477,7 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
         # what is not shipped is cut only down to the larger of 6 months of sales, what 8 months
         # needs and the 540 minimum; all of it could go when the stock without it covers 8 months.
         ly12 = [sum(mine[r['size']]['months'].get(add_months(m, -12), 0) for r in listed) for m in ahead12]
-        pace = max(base_rate, (q4_units / 3.0) if starved else 0.0)
+        pace = max(base_rate, out_rate)
         demand12 = sum(max(pace, x) if s['seasonal'] else pace for x in ly12)
         if open_units and supply > demand12:
             rest = supply - open_units
@@ -476,6 +518,24 @@ def plan(listings, warehouse, lots, ratio_of, today, overrides=None):
                        'less_units': sum(x['cut'] for x in less), 'covered': len(covered)}}
 
 
+def holders_note(held_on, held_inc, holders):
+    """'' or the note that says other customers hold part of a style's stock or production, so a
+    reader sees why units the platform shows are not counted (Dec 21 2026: three lots coming in
+    showed as 0 because another customer's allocation held them, and read as a miss twice).
+    holders: {customer: units}, the largest first; with no names it says 'other customers'."""
+    parts = []
+    if held_on:
+        parts.append(f'{int(held_on):,} at the warehouse')
+    if held_inc:
+        parts.append(f'{int(held_inc):,} coming in')
+    if not parts:
+        return ''
+    names = [str(k).strip() for k, _v in sorted((holders or {}).items(), key=lambda kv: (-abs(int(kv[1] or 0)), str(kv[0])))
+             if str(k).strip()]
+    who = ', '.join(names[:4]) + (' and others' if len(names) > 4 else '') if names else 'other customers'
+    return f"held for {who}, not counted: {' and '.join(parts)}"
+
+
 def inputs_json(listings, warehouse, lots, ratio_of):
     """plan()'s inputs as plain JSON (a dry run keeps them, encrypted, to check a rule change on)."""
     bases = {K.split_sku(x['sku']).base for x in listings} | {K.split_sku(K.norm_sku(r['sku'])).base for r in warehouse}
@@ -508,7 +568,8 @@ BRAND_NAMES = {'NA': 'Nautica', 'US': 'U.S. Polo Assn.', 'DK': 'DKNY', 'EB': 'Ed
 _NECKS = {'S': '14-14.5', 'M': '15-15.5', 'L': '16-16.5', 'XL': '17-17.5', 'XXL': '18-18.5', 'XXXL': '19-19.5'}
 _SHORT_SLEEVE_FITS = ('SS', 'SR', 'SB', 'ST', 'TB')    # the platform's short-sleeve fit codes
 RULES_TEXT = ("Each style sells at its average of the last 3 full months (a size nearly sold out at Amazon takes "
-              "its best of those months, or what it sold while in stock over its last 2 years when that is higher, "
+              "its best of those months, or its average over the months it had stock in its last 2 years when that is "
+              "higher, "
               "and a month ahead takes last year's same month when that was higher). "
               "A style gets a run when it has under 6 months on hand and coming. Each production cycle (production "
               "not shipped yet plus the new run) is at least 6 months of sales and brings the style to 8 months.")
@@ -811,7 +872,11 @@ def workbook(result, when, meta_for=None, photos=None, labels_for=None):
 
     def notes_of(x):
         out = list(x['notes'])
-        if x.get('q4_drives'):
+        if x.get('q4_drives') and x.get('stock_avg'):
+            n = int(x.get('stock_months') or 0)
+            out.insert(0, f"sold out at Amazon: planned on the {x['stock_avg']:,} a month it averaged over its {n} "
+                          f"month{'' if n == 1 else 's'} in stock")
+        elif x.get('q4_drives'):
             out.insert(0, f"sold out at Amazon: planned on last Q4 ({x['q4']:,} sold)")
         if x.get('repeat_since'):
             out.insert(0, f"also on the {x['repeat_since']} list, not in Versa Docs yet")

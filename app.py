@@ -26920,15 +26920,56 @@ try:
         return _send_reply(to, subject, html, attachments, {'always_cc': [], 'reply_to': reply_to or AMAZON_MAILBOX},
                            cc=list(cc or []), sender=AMAZON_AGENT_FROM)
 
+    def _amz_holders():
+        """{AM style: {customer: units}}: who besides Amazon holds units of an AM style (APO
+        allocations, the virtual-warehouse sheet, manual allocations, open orders). Names for the
+        production sheet's note only; how much is held comes from the feed's own columns (Dec 21
+        2026: lots coming in that another customer's allocation held read as not counted)."""
+        out = {}
+
+        def add(style, customer, qty):
+            base = _amz_skus.base_of(_amz_skus.norm_sku(style))
+            name = str(customer or '').strip()
+            units = abs(_amz_int(qty))
+            if base.startswith(_amz_skus.AMAZON_PREFIX) and name and units and not _amz_is_amazon_customer(name):
+                out.setdefault(base, {})
+                out[base][name] = out[base].get(name, 0) + units
+        with _apo_lock:
+            apo = list(_apo_data or [])
+        for a in apo:
+            add(a.get('style'), a.get('customer'), a.get('qty'))
+        try:
+            sheet = list(load_allocation_from_s3() or [])
+        except Exception:
+            sheet = []
+        with _manual_alloc_lock:
+            manual = list(_manual_allocations)
+        for a in sheet + manual:
+            add((a or {}).get('sku'), (a or {}).get('customer'), (a or {}).get('qty'))
+        try:
+            orders, ok = _fetch_all_open_orders()
+        except Exception:
+            orders, ok = [], False
+        for o in (orders if ok else []):
+            add(o.get('style') or o.get('baseStyle'), o.get('customerFull') or o.get('customer'),
+                _amz_int(o.get('openQty')) + _amz_int(o.get('pickQty')))
+        return out
+
     def _amz_warehouse_rows():
         """Every exact AM row for the weekly production check (Dec 1 2026): on hand in every
         warehouse, incoming (production in Versa Docs not landed yet: the platform's own number),
         committed (with the virtual-warehouse sheet and manual allocations for other customers,
-        Dec 3 2026), allocated, and Amazon's own APO (supply, never a hold)."""
+        Dec 3 2026), allocated, Amazon's own APO (supply, never a hold), and who holds the style's
+        units (held_by, names for the sheet's note, the same on every row of a style)."""
         merged, extra, amazon_apo = _amz_am_rows()
+        try:
+            holders = _amz_holders()
+        except Exception:
+            holders = {}
         return [{'sku': sku, 'on': r['total_warehouse'], 'incoming': r['incoming'],
                  'committed': abs(r['committed']) + extra.get(sku, 0), 'allocated': r['allocated'],
-                 'amazon_apo': amazon_apo.get(sku, 0)} for sku, r in merged.items()]
+                 'amazon_apo': amazon_apo.get(sku, 0),
+                 'held_by': holders.get(_amz_skus.base_of(sku), {})} for sku, r in merged.items()]
 
     def _amz_production_lots():
         """Open production lots of AM styles from the served ledger (Versa Docs drives it): style,
