@@ -115,9 +115,11 @@ class EmailTests(unittest.TestCase):
         dark = [P.Listing(f'{B}-{s}-FBA', f'B0ZZ{s}', 'B0ZZPARENT', 0, 0, 0, False) for s in SLIM]
         plan = P.plan_shipment(dark, [P.StockRow(B, 36 * 10, 0)], lambda b: SLIM, None, history=hist, month='2026-12')
         _s, _b, text = M.proposal_email(plan, date(2026, 12, 14), meta_for=lambda b: {})
-        self.assertIn(f'{B} sold about 128 a month in stock and is out at Amazon. This sends every free carton at '
+        # (Dec 21 2026: seen in stock for 3 months, so it is sized on that average, and the email says so)
+        self.assertIn(f'{B} averaged about 128 a month in stock and is out at Amazon. This sends every free carton at '
                       'Transcal (10). Nothing more is on order.', text)
-        self.assertIn(f'Back after being out at Amazon, sent on what each sold a month in stock: {B} about 128.', text)
+        self.assertIn(f'Back after being out at Amazon, sent on what each sold a month in stock: {B} about 128 '
+                      '(its average over 3 months in stock).', text)
         self.assertIn('0 at Amazon, out of stock.', text)
 
     def test_heads_up_when_every_free_carton_is_already_going(self):

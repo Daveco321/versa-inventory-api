@@ -276,11 +276,19 @@ def _heads_up(plan, meta_for):
     out = [x for x in (restock_line(plan),) if x]
     # styles back after being out at Amazon: their 30 days say nothing, so what they sold in stock
     # sized them (Dec 14 2026)
+    # (Dec 21 2026: a style that gets fewer than 8 months of its best pace shows the average of the
+    # months it had stock, which is what sized it)
     back = [st for st in plan.get('styles') or [] if st.get('in_stock_pace')]
     if back:
-        out.append('Back after being out at Amazon, sent on what each sold a month in stock: ' + '; '.join(
-            f"{st['base']} about {int(st['in_stock_pace']):,}"
-            + (f" (out of {', '.join(st.get('out_sizes') or [])})" if st.get('at_amazon') else '') for st in back) + '.')
+        def sold_in_stock(st):
+            if st.get('stock_average') and st.get('stock_months'):
+                n = int(st['stock_months'])
+                return (f"{st['base']} about {int(st['stock_average']):,} (its average over {n} "
+                        f"month{'' if n == 1 else 's'} in stock)")
+            return (f"{st['base']} about {int(st['in_stock_pace']):,}"
+                    + (f" (out of {', '.join(st.get('out_sizes') or [])})" if st.get('at_amazon') else ''))
+        out.append('Back after being out at Amazon, sent on what each sold a month in stock: '
+                   + '; '.join(sold_in_stock(st) for st in back) + '.')
     # a style that is full at Amazon but sends a size that ran out says why (Dec 2 2026)
     out += [f"{st['base']}: {st['why']}" for st in plan.get('styles') or [] if st.get('size_hole') and st.get('why')]
     for st in plan.get('styles') or []:
@@ -295,7 +303,9 @@ def _heads_up(plan, meta_for):
         meta = (meta_for(st['base']) if meta_for else None) or {}
         when = 'is out at Amazon' if not days else f'has about {_plural(days, "day")} left at Amazon'
         pace = int(st.get('in_stock_pace') or 0)          # out at Amazon: its 30 days say little (Dec 14 2026)
-        sells = (f'sold about {pace:,} a month in stock' if pace > int(st.get('velocity') or 0)
+        average = int(st.get('stock_average') or 0)       # what it averaged over its months in stock (Dec 21 2026)
+        sells = (f'averaged about {average:,} a month in stock' if average and pace > int(st.get('velocity') or 0)
+                 else f'sold about {pace:,} a month in stock' if pace > int(st.get('velocity') or 0)
                  else f"sells about {st.get('velocity', 0):,} a month")
         txt = f"{st['base']} {sells} and {when}. This sends every free carton at Transcal ({st['cartons']})."
         if meta.get('next_arrival') and meta.get('next_units'):

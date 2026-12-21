@@ -317,14 +317,21 @@ class SizeHoleTests(unittest.TestCase):
         self.assertEqual({S_ROW}, {c.warehouse_sku for c in res['cartons']})
 
     def test_without_its_months_a_size_is_judged_on_its_30_days(self):
-        # 20 a month: 5 cartons would be over 8 months of S. S is out at Amazon, so the 4 cartons 8
-        # months allow go in the shipment with a fee rather than leave it out (Dec 14 2026)
+        # 20 a month: 5 cartons would be over 8 months of S. S is out at Amazon and Transcal has 20
+        # cartons of it, so 5 go with no placement fee (9 months) rather than 4 with one (Dec 21 2026)
         res = plan(by_size(self.FULL), [P.StockRow(S_ROW, 720, 0)])
+        (st,) = res['styles']
+        self.assertEqual((5, [], []), (len(res['cartons']), res['leftovers'], res['held']))
+        self.assertIn('size S sent as 5 cartons, the fewest that ship with no placement fee: about 9 months of its sales',
+                      st['notes'])
+        # without that rule: the 4 cartons 8 months allow go in the shipment with a fee rather than
+        # leave it out (Dec 14 2026)
+        res = plan(by_size(self.FULL), [P.StockRow(S_ROW, 720, 0)], free_five_days=0)
         (st,) = res['styles']
         self.assertEqual(([], 4, []), (res['cartons'], len(res['leftovers']), res['held']))
         self.assertEqual({'S': 4}, {ln['size']: ln['cartons'] for ln in st['lines']})
-        # with no fee shipment it waits and says why, as before
-        held = plan(by_size(self.FULL), [P.StockRow(S_ROW, 720, 0)], leftover_shipment=False)
+        # with no fee shipment either it waits and says why, as before
+        held = plan(by_size(self.FULL), [P.StockRow(S_ROW, 720, 0)], leftover_shipment=False, free_five_days=0)
         self.assertEqual([], held['styles'])
         self.assertEqual([{'base': BASE, 'what': 'S', 'cartons': 4, 'why': '5 cartons would be over 8 months of its sales'}],
                          held['held'])
@@ -418,7 +425,9 @@ class OutOfStockTests(unittest.TestCase):
     def dark(self, base=BASE, sizes=SLIM):
         return [P.Listing(f'{base}-{s}-FBA', f'B0ZZ{s}', 'B0ZZPARENT', 0, 0, 0, False) for s in sizes]
 
-    def history(self, per_size, months=('2025-12', '2026-01', '2026-02'), base=BASE):
+    YEAR = tuple(P.add_months('2026-12', -k) for k in range(1, 13))       # in stock all of the last year
+
+    def history(self, per_size, months=YEAR, base=BASE):
         return {f'{base}-{s}-FBA': {m: q for m in months} for s, q in per_size.items()}
 
     def test_in_stock_pace_is_last_years_same_months_or_its_best_months(self):
@@ -431,7 +440,7 @@ class OutOfStockTests(unittest.TestCase):
         self.assertEqual(('2025-12', '2027-01'), (P.add_months(self.MONTH, -12), P.add_months(self.MONTH, 1)))
 
     def test_a_style_out_for_months_is_restocked_on_what_it_sold_in_stock(self):
-        stock = [P.StockRow(BASE, 36 * 30, 0)]                 # 30 prepacks landed at Transcal
+        stock = [P.StockRow(BASE, 36 * 40, 0)]                 # 40 prepacks landed at Transcal
         self.assertIn('sold only 0', plan(self.dark(), stock)['skipped'][0]['reason'])     # no history: as before
         hist = self.history({'S': 8, 'M': 30, 'MT': 15, 'L': 15, 'LT': 30, 'XL': 30})       # 128 a month in stock
         res = P.plan_shipment(self.dark(), stock, lambda b: SLIM, None, history=hist, month=self.MONTH)
@@ -505,6 +514,102 @@ class OutOfStockTests(unittest.TestCase):
         # allow fewer than 5 of goes with the fee; S never past 8 months of its 11 a month
         self.assertEqual(({'LT': 6, 'M': 5, 'XL': 5}, {'MT': 3, 'L': 3, 'S': 2}), (free, left))
         self.assertEqual([], res['held'])
+
+
+class YearRoundTests(unittest.TestCase):
+    """Dec 21 2026 (David, after Mark's review of that Monday's shipment: "update the agent so its
+    smarter"). A style back from sold out was sized on its best months for all 8 months: seven
+    Nautica prints that launched in October and sold out got 7 to 9 cartons at their holiday pace,
+    where the ones that still had stock in February to April sold about half of it. David approved
+    5 cartons of each, kept all 13 of a style Transcal would otherwise be left 2 cartons of, and
+    dropped 2 prepacks that paid a placement fee to bring 8 pieces of one size."""
+    MONTH = '2026-12'
+
+    def dark(self, sizes=SLIM):
+        return [P.Listing(f'{BASE}-{s}-FBA', f'B0ZZ{s}', 'B0ZZPARENT', 0, 0, 0, False) for s in sizes]
+
+    def history(self, by_month, ratio=SLIM):
+        """{seller SKU: {month: units}} from {month: prepacks' worth sold} (36 a prepack)."""
+        return {f'{BASE}-{s}-FBA': {m: int(round(q * k)) for m, k in by_month.items()} for s, q in ratio.items()}
+
+    def run_plan(self, hist, cartons, lst=None, **settings):
+        return P.plan_shipment(lst or self.dark(), [P.StockRow(BASE, 36 * cartons, 0)], lambda b: SLIM,
+                               settings or None, history=hist, month=self.MONTH)
+
+    def test_stock_months_leaves_out_the_months_it_sat_sold_out(self):
+        # launched in October, sold out by spring: the 1s and 0s after it are not its pace
+        launch = {'2025-10': 39, '2025-11': 35, '2025-12': 65, '2026-01': 34, '2026-02': 12, '2026-03': 16,
+                  '2026-04': 11, '2026-05': 1, '2026-06': 1, '2026-07': 1}
+        self.assertEqual((33.5, 6), P.stock_months(launch, self.MONTH))      # 39, 35, 65, 34, 12, 16: a third of its pace (34) or more
+        self.assertEqual(37, round(P.pace_of_series(launch, self.MONTH)))    # its season, Dec to Feb: how it sells now
+        # steady all year: every month counts
+        self.assertEqual((20.0, 11), P.stock_months({f'2026-{k:02d}': 20 for k in range(1, 12)}, self.MONTH))
+        self.assertEqual((0.0, 0), P.stock_months({}, self.MONTH))
+        self.assertEqual((0.0, 0), P.stock_months({'2026-05': 9}, ''))
+
+    def test_a_style_back_from_sold_out_gets_the_months_it_was_seen_selling_at_its_average(self):
+        # 5 months in stock (36, 36, 72, 36, then 12 as it ran out): 38 a month, where its Dec to Feb
+        # season says 40. 8 months at 40 was 8 cartons; 5 months at 38 is 5.
+        hist = self.history({'2025-10': 1, '2025-11': 1, '2025-12': 2, '2026-01': 1})
+        for s, q in {'S': 1, 'M': 3, 'MT': 1, 'L': 1, 'LT': 3, 'XL': 3}.items():
+            hist[f'{BASE}-{s}-FBA']['2026-02'] = q
+        (st,) = self.run_plan(hist, 13)['styles']
+        self.assertEqual(('MODERATE', 40, 5, 0), (st['tier'], st['in_stock_pace'], st['cartons'], st['leftover_cartons']))
+        self.assertEqual((38, 5, 5), (st['stock_average'], st['stock_months'], st['cover_months']))
+        self.assertIn('held to 5 cartons so Amazon has no more than 5 months of the 38 a month it averaged over its '
+                      '5 months in stock', st['notes'])
+        self.assertIn('Over its 5 months in stock it averaged about 38 a month, so it gets up to 5 months of that.',
+                      st['why'])
+        # the old rule, 8 months of its best pace
+        (old,) = self.run_plan(hist, 13, restock_min_months=8, stock_month_floor=1.0)['styles']
+        self.assertEqual(8, old['cartons'])
+
+    def test_five_free_cartons_rather_than_fewer_with_a_fee(self):
+        # 18 a month all year: 8 months is 4 cartons, and 12 sit at Transcal. 5 go with no placement
+        # fee (10 months), not 4 with one.
+        hist = self.history({f'2026-{k:02d}': 0.5 for k in range(1, 12)})
+        res = self.run_plan(hist, 12)
+        (st,) = res['styles']
+        self.assertEqual((5, 0), (len(res['cartons']), len(res['leftovers'])))
+        self.assertIn('sent as 5 cartons, the fewest that ship with no placement fee: about 10 months of its sales',
+                      st['notes'])
+        old = self.run_plan(hist, 12, free_five_days=0)
+        self.assertEqual((0, 4), (len(old['cartons']), len(old['leftovers'])))
+        # 9 a month: 5 cartons would be 20 months, so it is what 8 months allow, with the fee, as before
+        slow = self.run_plan(self.history({f'2026-{k:02d}': 0.25 for k in range(1, 12)}), 12, tiers=((5, 504, 'SLOW'),))
+        self.assertEqual((0, 2), (len(slow['cartons']), len(slow['leftovers'])))
+
+    def test_the_last_cartons_at_transcal_go_too_when_fewer_than_five_would_be_left(self):
+        # 54 a month all year: 8 months is 12 cartons. Of 13 at Transcal the 13th goes too (under 10
+        # months); it could never ship with no fee on its own.
+        hist = self.history({f'2026-{k:02d}': 1.5 for k in range(1, 12)})
+        (st,) = self.run_plan(hist, 13)['styles']
+        self.assertEqual((13, 0), (st['cartons'], st['leftover_cartons']))
+        self.assertEqual(['the last 1 carton at Transcal goes too: fewer than 5 could only ship later with a placement fee'],
+                         st['notes'])
+        # 16 at Transcal: all 16 would be over 10 months, so it stays at its 8 months
+        (st,) = self.run_plan(hist, 16)['styles']
+        self.assertEqual(12, st['cartons'])
+        self.assertTrue(st['notes'][0].startswith('held to 12 cartons'))
+        # 17 at Transcal: 5 are left, which can ship with no fee later
+        self.assertEqual(12, self.run_plan(hist, 17)['styles'][0]['cartons'])
+
+    def test_prepacks_do_not_pay_the_fee_for_one_small_size(self):
+        # every size has stock at Amazon but S, which is 4 of the 36 in a carton; Transcal has 2
+        # cartons. 2 cartons with a placement fee would bring 8 pieces of S: they wait.
+        sold = {s: 12 for s in SLIM}
+        have = {s: (0 if s == 'S' else 60) for s in SLIM}
+        res = plan(by_size(have, sold=sold), [P.StockRow(BASE, 72, 0)])
+        self.assertEqual(([], []), (res['cartons'], res['leftovers']))
+        self.assertIn('so it waits rather than pay a placement fee', res['held'][0]['why'])
+        # M and LT out as well (20 of the 36): the cartons go, with the fee
+        have = {s: (0 if s in ('S', 'M', 'LT') else 60) for s in SLIM}
+        res = plan(by_size(have, sold=sold), [P.StockRow(BASE, 72, 0)])
+        self.assertEqual((0, 2), (len(res['cartons']), len(res['leftovers'])))
+        # the old rule: any size about to run out sent the prepacks with the fee
+        have = {s: (0 if s == 'S' else 60) for s in SLIM}
+        res = plan(by_size(have, sold=sold), [P.StockRow(BASE, 72, 0)], fee_prepack_share=0)
+        self.assertEqual(2, len(res['leftovers']))
 
 
 class RuleTests(unittest.TestCase):
