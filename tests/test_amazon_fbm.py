@@ -271,22 +271,29 @@ class WritingTests(unittest.TestCase):
         rows = FB.apply(amazon, SELLER, self.rows([fbm(B_1, 3)], [(B_1, 22)]))
         self.assertEqual(([], 'already', 0), (amazon.patches, rows[0]['result'], rows[0]['change']))
 
-    def test_a_sale_since_the_report_comes_off_the_new_number(self):
-        # report: Amazon 10, NJ 22. One sold while the reports were built: NJ still counts it.
+    def test_the_planned_number_is_written_whatever_amazon_shows(self):
+        # planned from Amazon 10 and NJ 22; Amazon shows 9 at the write. A sale is already off the plan
+        # through the orders report, so 22 is written, not 21
         amazon = FakeAmazon({B_1: 9})
         rows = FB.apply(amazon, SELLER, self.rows([fbm(B_1, 10)], [(B_1, 22)]))
-        self.assertEqual([(B_1, 'SHIRT', 21, False)], amazon.patches)
-        self.assertEqual((21, 9), (rows[0]['target'], rows[0]['amazon']))
-
-    def test_right_after_its_own_update_a_lower_number_is_not_read_as_a_sale(self):
-        # the agent set 163 minutes ago; Amazon's report still says 172 and its live number is 163
+        self.assertEqual([(B_1, 'SHIRT', 22, False)], amazon.patches)
+        self.assertEqual((22, 9, 13), (rows[0]['target'], rows[0]['amazon'], rows[0]['change']))
+        # the agent set 163 minutes ago and an old number of 172 is still around: nothing comes off twice
         amazon = FakeAmazon({B_1: 163})
-        rows = FB.apply(amazon, SELLER, self.rows([fbm(B_1, 172)], [(B_1, 163)]), settled=False)
+        rows = FB.apply(amazon, SELLER, self.rows([fbm(B_1, 172)], [(B_1, 163)]))
         self.assertEqual(([], 'already', 163), (amazon.patches, rows[0]['result'], rows[0]['target']))
-        # and a listing that still needs the change gets the planned number, nothing taken off twice
-        amazon = FakeAmazon({B_1: 170})
-        rows = FB.apply(amazon, SELLER, self.rows([fbm(B_1, 172)], [(B_1, 163)]), settled=False)
-        self.assertEqual([(B_1, 'SHIRT', 163, False)], amazon.patches)
+
+    def test_amazons_live_quantity_replaces_the_reports(self):
+        # the report is behind: it says 172 and 0, Amazon itself shows 163 and 5
+        amazon = FakeAmazon({B_1: 163, B_2: 5}, broken={'AMBEZZ902SLP-16-34'})
+        listings = [fbm(B_1, 172), fbm(B_2, 0, 'Inactive'), fbm('AMBEZZ902SLP-16-34', 7),
+                    fbm('Parent listing', 0, 'Incomplete'), fbm(N_M, 3)]
+        self.assertEqual((4, 1), FB.read_live(amazon, SELLER, listings))       # the parent is not asked for
+        self.assertEqual([163, 5, 7, 0, 3], [l['quantity'] for l in listings])  # N_M has no merchant quantity
+        self.assertEqual([None, None, True, None, None], [l.get('unread') for l in listings])
+        self.assertNotIn((SELLER, 'Parent listing'), amazon.reads)
+        rows = FB.plan(listings[:2], FB.nj_index([(B_1, 163), (B_2, 5)]))['rows']
+        self.assertEqual([0, 0], [r['change'] for r in rows])                   # nothing to write after all
 
     def test_one_refusal_does_not_stop_the_rest(self):
         amazon = FakeAmazon({B_1: 3, B_2: 50}, refuse={B_1: 'The quantity is not valid'},
@@ -468,15 +475,23 @@ class AgentTests(unittest.TestCase):
         self.agent.fbm_update(NOW, dry_run=True)
         self.assertIsNone(self.since)
 
-    def test_a_second_update_within_the_hour_does_not_take_its_own_change_off_as_sales(self):
+    def test_a_second_update_minutes_later_changes_nothing_although_the_report_is_behind(self):
         self.listings = [fbm(B_1, 50), fbm(B_2, 41), fbm(N_M, 4)]
         self.amazon.live = {B_1: 50, B_2: 41, N_M: 4}
         self.assertEqual('updated', self.agent.fbm_update(NOW)['status'])     # 50 -> 22
-        self.assertEqual('2026-12-23T15:30:00Z', self.store['state']['fbm']['wrote'])
-        # ten minutes later Amazon's report still shows 50; its live number is the 22 the agent set
+        # ten minutes later Amazon's report still shows 50; Amazon itself shows the 22 the agent set
         out = self.agent.fbm_update(NOW + timedelta(minutes=10), force=True)
-        self.assertEqual(('updated', 22), (out['status'], self.amazon.live[B_1]))
+        self.assertEqual(('updated', 22, 3), (out['status'], self.amazon.live[B_1], out['counts']['same']))
         self.assertEqual(1, len([p for p in self.amazon.patches if p[0] == B_1]))
+        self.assertEqual(1, len(self.sent))                                   # nothing changed: no second email
+
+    def test_the_update_is_held_when_amazon_will_not_show_the_listings(self):
+        self.amazon.broken = {B_1, B_2, N_M}
+        self.listings += [fbm(f'AMBEZZ90{i}SLP-14-32', 1) for i in range(3, 6)]
+        self.amazon.broken |= {l['sku'] for l in self.listings}
+        out = self.agent.fbm_update(NOW)
+        self.assertEqual(('held', []), (out['status'], self.amazon.patches))
+        self.assertIn('would not show 6 of 6 listings', out['detail'])
 
     def test_it_is_off_until_switched_on(self):
         self.assertIs(False, A.DEFAULT_SETTINGS['fbm_daily'])
@@ -517,7 +532,8 @@ class AgentTests(unittest.TestCase):
         self.listings = [fbm(B_1, 22), fbm(B_2, 41), fbm(N_M, 4)]
         out = self.agent.fbm_update(NOW)
         self.assertEqual(('updated', 3), (out['status'], out['counts']['same']))
-        self.assertEqual(([], [], []), (self.amazon.reads, self.amazon.patches, self.sent))
+        self.assertEqual(([], []), (self.amazon.patches, self.sent))
+        self.assertEqual(3, len(self.amazon.reads))                           # each listing asked for once
         self.assertEqual('2026-12-23', self.store['state']['fbm']['day'])
 
     def test_nothing_is_written_while_the_agent_is_paused_or_has_no_seller_id(self):

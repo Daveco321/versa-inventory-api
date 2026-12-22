@@ -6,8 +6,12 @@ more errors").
 FBM (merchant fulfilled) orders ship from the NJ warehouse, so the quantity an FBM listing shows on
 Amazon should be what NJ holds for that size. Every morning the agent reads
 
-    the FBM listings    Amazon's All Listings report, fulfillment channel DEFAULT, with the quantity
-                        each one shows now. FBA listings are never read here and never touched.
+    the FBM listings    Amazon's All Listings report, fulfillment channel DEFAULT: which listings
+                        there are. FBA listings are never read here and never touched.
+    Amazon's quantity   each of those listings asked for one by one, live. The report's own number
+                        can be half an hour or more behind, and it stays behind the agent's own
+                        changes (seen Dec 22 2026: the report still showed the old numbers half an
+                        hour after Amazon's pages showed the new ones).
     NJ stock            the NJ warehouse's own nightly count, item by item (what it has free: on
                         hand less its own open orders), and when that count was taken
     Amazon orders       merchant-fulfilled order lines the count does not show as gone: lines not
@@ -38,6 +42,7 @@ The agent's own care:
     mornings only, so a copy can be a day or a weekend old while looking fresh.
 
     read_amazon(client, now, days, since) -> (fbm listings, {SKU core: order units}, problems)
+    read_live(client, seller_id, listings) -> Amazon's live quantity on every listing
     nj_index(rows)                        -> NJ units by SKU, tags and size spellings set aside
     plan(listings, index, open, rules)    -> every FBM listing with what it should show and why
     hold_reasons(plan, stock, last, ...)  -> why nothing may be written today ([] = go)
@@ -198,6 +203,28 @@ def read_amazon(client, now=None, days=14, since=None):
     return listings, open_by, problems
 
 
+def read_live(client, seller_id, listings):
+    """Put Amazon's live quantity on every FBM listing, asked for one listing at a time: the
+    report read_amazon uses says which listings exist, but its quantities can be half an hour or
+    more old. A listing that cannot be read keeps the report's number and is marked 'unread'.
+    Parent and other Incomplete listings are not asked for: they hold no stock. Returns
+    (listings asked for, listings that could not be read)."""
+    asked = missed = 0
+    for l in listings or []:
+        if str(l.get('status') or '').strip().lower() == 'incomplete':
+            continue
+        asked += 1
+        try:
+            live = client.listing(seller_id, l['sku'])
+        except S.SpApiError:
+            l['unread'] = True
+            missed += 1
+            continue
+        if live.get('quantity') is not None:
+            l['quantity'] = max(0, _int(live['quantity']))
+    return asked, missed
+
+
 def nj_index(rows):
     """NJ stock ready for matching, from (SKU, NJ units) rows of the platform's inventory.
     Rows of one SKU core add up (a plain row and its -FBA row are the same shirts). A negative
@@ -349,24 +376,19 @@ def _age_hours(stamp, now):
 # ─────────────────────────────────────────────────────────────────────────────
 # Writing
 # ─────────────────────────────────────────────────────────────────────────────
-def apply(client, seller_id, rows, settled=True):
+def apply(client, seller_id, rows):
     """Write every row whose quantity must change, one listing at a time. The listing is read
-    first: the report is minutes old and a sale since then already lowered Amazon's count, and the
-    product type comes from Amazon instead of being guessed. settled False: the agent itself
-    changed quantities a short while ago and Amazon's report may not show them yet, so a listing
-    under the report's number is not read as a sale (it would be taken off twice). Each row gets
-    'result': 'set', 'already' (Amazon shows the target now) or 'failed' (with 'error'). Never
-    raises for one SKU."""
+    first: Amazon may show the right number by now, and the product type comes from Amazon instead
+    of being guessed. The number written is the planned one, whatever Amazon shows: a sale is
+    already off it through the orders report, and taking the difference to Amazon's number off as
+    well would count that sale twice. Each row gets 'result': 'set', 'already' (Amazon shows the
+    target now) or 'failed' (with 'error'). Never raises for one SKU."""
     for row in rows:
         if not row.get('change'):
             continue
         try:
             live = client.listing(seller_id, row['sku'])
             if live['quantity'] is not None:
-                # units sold in the minutes since the report are in neither number yet: NJ still
-                # counts them and the orders report was read before them, so they come off here
-                sold_since = max(0, row['amazon'] - live['quantity']) if settled else 0
-                row['target'] = max(0, row['target'] - sold_since)
                 row['amazon'] = live['quantity']
                 row['change'] = row['target'] - live['quantity']
                 if not row['change']:

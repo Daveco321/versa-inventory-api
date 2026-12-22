@@ -1219,6 +1219,11 @@ class Agent:
         except (TypeError, ValueError):
             pass
         listings, open_by, problems = self.d.get('fbm_read', FB.read_amazon)(client, now, rules['order_days'], since)
+        if seller and listings and not problems:
+            # Amazon's report says which listings exist; its quantities can be half an hour old
+            asked, missed = FB.read_live(client, seller, listings)
+            if missed > max(3, asked // 10):
+                problems.append(f'Amazon would not show {missed} of {asked} listings')
         result = FB.plan(listings, FB.nj_index(stock.get('rows') or []), open_by, rules)
         result['counted_at'] = stock.get('synced_at')
         held = FB.hold_reasons(result, stock, last, rules, now, problems)
@@ -1248,13 +1253,7 @@ class Agent:
             if tell and s.get('david'):
                 self._notify(s, s['david'], subject, html)
             return dict(out, status='held', detail='; '.join(held[:3]))
-        # quantities the agent set within the hour may not be in Amazon's report yet
-        settled = True
-        try:
-            settled = now - _parse(last.get('wrote')) > timedelta(minutes=60)
-        except (TypeError, ValueError):
-            pass
-        FB.apply(client, seller, result['rows'], settled=settled)
+        FB.apply(client, seller, result['rows'])
         result['counts'] = FB.counts(result['rows'])
         done = [x for x in result['rows'] if x.get('result') == 'set']
         failed = [x for x in result['rows'] if x.get('result') == 'failed']
@@ -1266,8 +1265,6 @@ class Agent:
             st = self._state()
             fb = st.setdefault('fbm', {})
             fb['tried'] = _iso(now)
-            if done:
-                fb['wrote'] = _iso(now)
             # a listing Amazon would not take is tried again within the hour, three times a day at most
             fb['fails'] = (int(fb.get('fails') or 0) + 1 if fb.get('fail_day') == today else 1) if failed else 0
             fb['fail_day'] = today if failed else None
