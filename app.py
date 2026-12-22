@@ -8504,11 +8504,22 @@ def export_tjx_ats():
 # landing there, no Amazon styles, no by-size rows), for every brand and customer prefix.
 # This API keeps no history: the caller (open-orders-api's 'atsRacks' report) posts the
 # rack list its last report saved and stores the new one after its email goes out.
+#
+# Photos: about 1,900 styles, each a download of the full photo from its source. A request
+# that fetched them all ran past five minutes and was cut off (Dec 22 2026). So the card-size
+# copies are kept on the shared disk (both workers read them) for a few days, a request
+# fetches for at most _ATS_RACKS_FETCH_BUDGET seconds, and while photos are still missing it
+# answers 202 {"warming": true} for the caller to ask again: every call picks up where the
+# last one stopped.
 _ATS_RACKS_THUMB_PX = int(os.environ.get('ATS_RACKS_THUMB_PX', '230'))
 _ATS_RACKS_THUMB_Q = int(os.environ.get('ATS_RACKS_THUMB_Q', '70'))
-_ATS_RACKS_THUMB_TTL = 1800
+_ATS_RACKS_DIR = os.environ.get('ATS_RACKS_DIR', '/var/data/ats_racks')
+_ATS_RACKS_THUMB_TTL = 5 * 24 * 3600     # a card photo is fetched again after 5 days (weekly report)
+_ATS_RACKS_MISS_TTL = 1800               # a style with no photo (or a failed fetch) is tried again after 30 min
+_ATS_RACKS_FETCH_BUDGET = int(os.environ.get('ATS_RACKS_FETCH_BUDGET', '150'))
+_ATS_RACKS_POOL = int(os.environ.get('ATS_RACKS_POOL', '32'))
 _ATS_RACKS_THUMB_MAX = 5000
-_ats_racks_thumbs = {}
+_ats_racks_thumbs = {}                   # the fallback when the disk cannot be written (local runs, tests)
 _ats_racks_thumb_lock = threading.Lock()
 
 
@@ -8560,28 +8571,89 @@ def build_ats_racks(baseline=None, now=None):
             'snapshot': ats_racks.snapshot(racks, day, as_of)}
 
 
-def _ats_racks_photo(sku, brand):
-    """A card-size JPEG of the style's photo (the deck's own photo source), cached a while
-    so a retry or a preview right after a build does not decode 1,900 photos again."""
-    key = (sku, str(brand or ''))
+def _ats_racks_thumb_path(key):
+    name = hashlib.sha1(f'{key[0]}|{key[1]}|{_ATS_RACKS_THUMB_PX}|{_ATS_RACKS_THUMB_Q}'.encode('utf-8')).hexdigest()
+    return os.path.join(_ATS_RACKS_DIR, 'thumbs', name[:2], name + '.jpg')
+
+
+def _ats_racks_thumb_read(key):
+    """('hit', jpeg) | ('miss', None): no photo, checked recently | ('none', None): not fetched."""
     now = time.time()
+    try:
+        path = _ats_racks_thumb_path(key)
+        st = os.stat(path)
+        age = now - st.st_mtime
+        if st.st_size == 0:
+            return ('miss', None) if age < _ATS_RACKS_MISS_TTL else ('none', None)
+        if age < _ATS_RACKS_THUMB_TTL:
+            with open(path, 'rb') as f:
+                return 'hit', f.read()
+        return 'none', None
+    except OSError:
+        pass
     with _ats_racks_thumb_lock:
         hit = _ats_racks_thumbs.get(key)
-    if hit and now - hit[0] < (_ATS_RACKS_THUMB_TTL if hit[1] else _PRES_PHOTO_MISS_TTL):
-        return hit[1]
+    if hit and now - hit[0] < (_ATS_RACKS_THUMB_TTL if hit[1] else _ATS_RACKS_MISS_TTL):
+        return ('hit' if hit[1] else 'miss'), hit[1]
+    return 'none', None
+
+
+def _ats_racks_thumb_fetch(key):
+    """Fetch one style's photo (the deck's own source), shrink it to card size and keep it:
+    on the shared disk, or in this worker's memory when the disk cannot be written. An empty
+    file marks a style with no photo."""
     data = None
     try:
-        raw = _pres_photo_raw(sku, brand)
+        raw = _pres_photo_raw(key[0], key[1])
         if raw:
             data = _off_loop(_pres_photo_shrink, raw, _ATS_RACKS_THUMB_PX, _ATS_RACKS_THUMB_Q)
     except Exception:
         data = None
-    with _ats_racks_thumb_lock:
-        if len(_ats_racks_thumbs) >= _ATS_RACKS_THUMB_MAX:
-            for k in sorted(_ats_racks_thumbs, key=lambda k: _ats_racks_thumbs[k][0])[:500]:
-                _ats_racks_thumbs.pop(k, None)
-        _ats_racks_thumbs[key] = (now, data)
+    try:
+        path = _ats_racks_thumb_path(key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f'{path}.{os.getpid()}.{threading.get_ident()}.tmp'
+        with open(tmp, 'wb') as f:
+            f.write(data or b'')
+        os.replace(tmp, path)
+    except OSError:
+        with _ats_racks_thumb_lock:
+            if len(_ats_racks_thumbs) >= _ATS_RACKS_THUMB_MAX:
+                for k in sorted(_ats_racks_thumbs, key=lambda k: _ats_racks_thumbs[k][0])[:500]:
+                    _ats_racks_thumbs.pop(k, None)
+            _ats_racks_thumbs[key] = (time.time(), data)
     return data
+
+
+def _ats_racks_photos(res, budget=None):
+    """({(sku, brand): jpeg or None}, photos still to fetch) for every card of the report.
+    Fetches for at most `budget` seconds; what is left waits for the caller's next request."""
+    budget = _ATS_RACKS_FETCH_BUDGET if budget is None else budget
+    cards = []
+    for rack in ('warehouse', 'overseas'):
+        for kind in ('added', 'removed'):
+            cards += ((res['changes'].get(rack) or {}).get(kind) or [])
+        cards += res['racks'][rack]
+    store, todo, seen = {}, [], set()
+    for c in cards:
+        k = (c['sku'], str(c.get('brand') or ''))
+        if k in seen:
+            continue
+        seen.add(k)
+        state, data = _ats_racks_thumb_read(k)
+        if state == 'none':
+            todo.append(k)
+        else:
+            store[k] = data
+    deadline = time.time() + budget
+    done = 0
+    step = max(1, _ATS_RACKS_POOL * 2)
+    while done < len(todo) and time.time() < deadline:
+        chunk = todo[done:done + step]
+        for k, data in zip(chunk, _pres_parallel(_ats_racks_thumb_fetch, chunk, size=_ATS_RACKS_POOL)):
+            store[k] = data
+        done += len(chunk)
+    return store, len(todo) - done
 
 
 def _ats_racks_label(iso, with_time=False):
@@ -8596,22 +8668,10 @@ def _ats_racks_label(iso, with_time=False):
     return out
 
 
-def render_ats_racks_pdf(res):
-    """(pdf bytes, pages, photos found, photos missing) for build_ats_racks' result."""
+def render_ats_racks_pdf(res, store):
+    """(pdf bytes, pages, photos found, photos missing) for build_ats_racks' result and the
+    card photos _ats_racks_photos gathered."""
     import ats_racks_pdf
-    cards = []
-    for rack in ('warehouse', 'overseas'):
-        for kind in ('added', 'removed'):
-            cards += ((res['changes'].get(rack) or {}).get(kind) or [])
-        cards += res['racks'][rack]
-    want, seen = [], set()
-    for c in cards:
-        k = (c['sku'], c.get('brand') or '')
-        if k not in seen:
-            seen.add(k)
-            want.append(k)
-    got = _pres_parallel(lambda k: _ats_racks_photo(k[0], k[1]), want)
-    store = dict(zip(want, got))
     logos = {}
 
     def logo(key):
@@ -8632,7 +8692,8 @@ def render_ats_racks_pdf(res):
               'since_label': _ats_racks_label(res.get('baseline_day')) if res.get('has_baseline') else '',
               'min_units': res['min_units'], 'racks': res['racks'], 'changes': res['changes'],
               'summary': res['summary'], 'has_baseline': res.get('has_baseline')}
-    pdf, pages = ats_racks_pdf.render(report, lambda sku, brand: store.get((sku, brand)), logo=logo, tick=tick)
+    pdf, pages = ats_racks_pdf.render(report, lambda sku, brand: store.get((sku, str(brand or ''))),
+                                      logo=logo, tick=tick)
     found = sum(1 for v in store.values() if v)
     return pdf, pages, found, len(store) - found
 
@@ -8645,7 +8706,10 @@ def export_ats_racks():
     POST {"baseline": <snapshot the last report saved, or null>, "pdf": true}: the summary,
          the styles added to and removed from each rack, the snapshot to save for the next
          report and, with pdf, the PDF (base64). A baseline that cannot be read is treated as
-         none: the reply says has_baseline false."""
+         none: the reply says has_baseline false.
+         With pdf, while card photos are still being fetched the answer is 202
+         {"warming": true, "photos_ready", "photos_left"}: ask again, each call goes on from
+         where the last one stopped."""
     if request.method == 'OPTIONS':
         return '', 204
     body = (request.get_json(silent=True) or {}) if request.method == 'POST' else {}
@@ -8666,7 +8730,17 @@ def export_ats_racks():
     out['snapshot'] = res['snapshot']
     if body.get('pdf'):
         try:
-            pdf, pages, found, missing = render_ats_racks_pdf(res)
+            store, left = _ats_racks_photos(res)
+        except Exception as e:
+            import traceback
+            print(f'[ATS Racks] photos failed: {e}', flush=True)
+            return jsonify({'error': f'photos: {e}', 'trace': traceback.format_exc()}), 500
+        if left > 0:
+            print(f'[ATS Racks] photos: {len(store)} ready, {left} to fetch', flush=True)
+            return jsonify({'warming': True, 'photos_ready': len(store), 'photos_left': left,
+                            'asOf': res['asOf']}), 202
+        try:
+            pdf, pages, found, missing = render_ats_racks_pdf(res, store)
         except Exception as e:
             import traceback
             print(f'[ATS Racks] PDF failed: {e}', flush=True)

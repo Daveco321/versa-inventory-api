@@ -161,5 +161,103 @@ class Pdf(unittest.TestCase):
                 self.assertNotIn('—', f.read())
 
 
+class Route(unittest.TestCase):
+    """The real /export-ats-racks route with a synthetic builder and photo source."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from _support import load_app
+        cls.app = load_app()
+
+    def setUp(self):
+        import tempfile
+        from io import BytesIO
+        from PIL import Image
+        a = self.app
+        buf = BytesIO()
+        Image.new('RGB', (400, 500), (200, 210, 230)).save(buf, 'JPEG')
+        self.jpeg = buf.getvalue()
+        self.fetched = []
+        self.tmp = tempfile.TemporaryDirectory()
+        display = TjxDisplay({}, {}, [], catalog_customers=[])
+        b = TjxAtsBuilder([inv('ZZDKPK901SLS', jtw=500), inv('ZZDKPK908SLS', jtw=300),
+                           inv('ZZDKPK907SLS', incoming=300)],
+                          [lot('ZZDKPK907SLS', 300, '2027-03-01')], [], [], [], {}, [], [], display, NOW)
+
+        def raw(sku, brand):
+            self.fetched.append(sku)
+            return None if sku == 'ZZDKPK908SLS' else self.jpeg       # one style has no photo
+        self.saved = {n: getattr(a, n) for n in ('_ats_racks_builder', '_pres_photo_raw', '_pres_logo_png',
+                                                 '_ATS_RACKS_DIR', '_ATS_RACKS_FETCH_BUDGET', 'AUTH_MODE')}
+        a._ats_racks_builder = lambda now=None: (b, True, NOW)
+        a._pres_photo_raw = raw
+        a._pres_logo_png = lambda key: None
+        a._ATS_RACKS_DIR = self.tmp.name
+        a.AUTH_MODE = 'off'
+        with a._ats_racks_thumb_lock:
+            a._ats_racks_thumbs.clear()
+
+    def tearDown(self):
+        for n, v in self.saved.items():
+            setattr(self.app, n, v)
+        self.tmp.cleanup()
+
+    def post(self, **body):
+        with self.app.app.test_client() as c:
+            return c.post('/export-ats-racks', json=body)
+
+    def test_get_is_the_summary_only(self):
+        with self.app.app.test_client() as c:
+            d = c.get('/export-ats-racks').get_json()
+        self.assertEqual((d['summary']['total']['wh_styles'], d['summary']['total']['os_styles']), (2, 1))
+        self.assertNotIn('changes', d)
+        self.assertNotIn('pdf_b64', d)
+
+    def test_post_answers_changes_snapshot_and_pdf(self):
+        import base64
+        baseline = {'v': 1, 'day': '2026-12-15', 'wh': {'ZZDKPK901SLS': {'a': 500, 'b': 'DKNY', 'n': 'DKNY', 'f': ''},
+                                                         'ZZDKPK902SLS': {'a': 90, 'b': 'DKNY', 'n': 'DKNY', 'f': ''}},
+                    'os': {}, 'g': {}}
+        r = self.post(baseline=baseline, pdf=True)
+        self.assertEqual(r.status_code, 200)
+        d = r.get_json()
+        self.assertTrue(d['has_baseline'])
+        self.assertEqual(d['baseline_day'], '2026-12-15')
+        self.assertEqual([c['sku'] for c in d['changes']['warehouse']['added']], ['ZZDKPK908SLS'])
+        self.assertEqual([c['sku'] for c in d['changes']['warehouse']['removed']], ['ZZDKPK902SLS'])
+        self.assertEqual([c['sku'] for c in d['changes']['overseas']['added']], ['ZZDKPK907SLS'])
+        self.assertEqual(sorted(d['snapshot']['wh']), ['ZZDKPK901SLS', 'ZZDKPK908SLS'])
+        self.assertTrue(base64.b64decode(d['pdf_b64']).startswith(b'%PDF'))
+        # 3 styles on the racks + the removed one (its card is drawn too); only ZZDKPK908SLS has no photo
+        self.assertEqual(d['photos'], {'found': 3, 'missing': 1})
+
+    def test_card_photos_are_kept_and_not_fetched_twice(self):
+        self.assertEqual(self.post(pdf=True).status_code, 200)
+        first = sorted(self.fetched)
+        self.assertEqual(first, ['ZZDKPK901SLS', 'ZZDKPK907SLS', 'ZZDKPK908SLS'])
+        self.assertEqual(self.post(pdf=True).status_code, 200)
+        self.assertEqual(sorted(self.fetched), first)          # the second build read the kept copies
+
+    def test_out_of_time_answers_warming_and_the_next_call_goes_on(self):
+        self.app._ATS_RACKS_FETCH_BUDGET = 0
+        r = self.post(pdf=True)
+        self.assertEqual(r.status_code, 202)
+        self.assertEqual((r.get_json()['warming'], r.get_json()['photos_left']), (True, 3))
+        self.assertEqual(self.fetched, [])
+        self.app._ATS_RACKS_FETCH_BUDGET = 60
+        self.assertEqual(self.post(pdf=True).status_code, 200)
+
+    def test_without_pdf_no_photo_is_fetched(self):
+        r = self.post(baseline=None)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn('pdf_b64', r.get_json())
+        self.assertFalse(r.get_json()['has_baseline'])
+        self.assertEqual(self.fetched, [])
+
+    def test_the_report_key_may_call_it(self):
+        self.assertIn('/export-ats-racks', self.app._AUTHZ_MACHINE_EXTRA)
+
+
 if __name__ == '__main__':
     unittest.main()
