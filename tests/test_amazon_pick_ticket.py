@@ -100,5 +100,48 @@ class WorkbookTests(unittest.TestCase):
         self.assertEqual('Transcal Pick Ticket 1.5 - Amazon.xlsx', T.ticket_filename(date(2027, 1, 5), 'Ama/zon'))
 
 
+class PantsTests(unittest.TestCase):
+    # Dec 22 2026: pants. Transcal holds the style only (prepack cartons, one full size run each);
+    # Amazon's seller SKUs write the waist and inseam as four digits.
+    RUN = {'3028': 2, '3030': 3, '3032': 3, '3228': 2, '3230': 3, '3232': 4, '3428': 2, '3430': 3, '3432': 5,
+           '3628': 1, '3630': 2, '3632': 3, '3830': 1, '3832': 2}
+    STYLE = 'AMZZPPP01SRS'
+
+    def cartons(self, n=5):
+        contents = {f'{self.STYLE}-{code}': q for code, q in reversed(list(self.RUN.items()))}   # any order in
+        return [T.Carton(self.STYLE, contents) for _ in range(n)]
+
+    def test_one_row_for_the_style_with_the_run_spelled_out(self):
+        (row,) = T.ticket_rows([T.Shipment('FBATEST0009', 'TST9', ADDR_1, self.cartons(), expected_units=180)])
+        self.assertEqual((self.STYLE, 180, 'UPS', 'TST9'), (row['X'], row['Y'], row['C'], row['K']))
+        note = row['I']
+        self.assertTrue(note.startswith(f'Amazon SKUs {self.STYLE}-3028 10 / {self.STYLE}-3030 15 / {self.STYLE}-3032 15 / '
+                                        f'{self.STYLE}-3228 10 / '))            # waist, then inseam
+        self.assertTrue(note.endswith(
+            ' - warehouse SKU is the style, packed in 36pc prepack cartons (30/28 2, 30/30 3, 30/32 3, 32/28 2, '
+            '32/30 3, 32/32 4, 34/28 2, 34/30 3, 34/32 5, 36/28 1, 36/30 2, 36/32 3, 38/30 1, 38/32 2) - 5 cartons'))
+        self.assertEqual(14, note.count(f'{self.STYLE}-'))
+        self.assertTrue(all(c.is_prepack and c.units == 36 for c in self.cartons()))
+
+    def test_a_carton_of_one_pants_size_names_it(self):
+        sized = f'{self.STYLE}-3230'
+        (row,) = T.ticket_rows([T.Shipment('FBATEST0009', 'TST9', ADDR_1,
+                                           [T.Carton(sized, {sized: 36}) for _ in range(5)])])
+        self.assertEqual((sized, 180), (row['X'], row['Y']))
+        self.assertEqual(f'Amazon SKU {sized} (size 32/30) - packed by size, 36pc per carton (5 cartons)', row['I'])
+
+    def test_shirt_notes_read_as_before(self):
+        rows = T.ticket_rows(two_shipments())
+        self.assertIn('packed in 36pc prepack cartons (S4/M12/L12/XL8) - 2 cartons', rows[0]['I'])
+        self.assertIn('(S4/M8/MT4/L4/LT8/XL8) - 1 cartons', [r for r in rows if r and r['X'] == 'AMZZST906SLS'][0]['I'])
+
+    def test_the_workbook_takes_a_pants_ticket(self):
+        import openpyxl
+        data = T.build_ticket([T.Shipment('FBATEST0009', 'TST9', ADDR_1, self.cartons(), expected_units=180)])
+        ws = openpyxl.load_workbook(io.BytesIO(data))['Order Import Template']
+        self.assertEqual((self.STYLE, 180), (ws['X3'].value, ws['Y3'].value))
+        self.assertIn('30/28 2, 30/30 3', ws['I3'].value)
+
+
 if __name__ == '__main__':
     unittest.main()

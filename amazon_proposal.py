@@ -69,9 +69,10 @@ def sku_list_filename(when=None):
 
 
 def _ratio_text(st):
-    """'M4 MT8 L4 LT4 XL4 XLT8 XXL4': pieces of each size in one prepack carton."""
-    return ' '.join(f"{ln['size']}{ln['units'] // ln['cartons']}" for ln in st.get('lines') or []
-                    if ln.get('kind') == 'prepack' and ln.get('cartons'))
+    """'M4 MT8 L4 LT4 XL4 XLT8 XXL4': pieces of each size in one prepack carton. Pants sizes end in
+    a digit, so their run reads '30/28 2, 30/30 3, 30/32 3 ...' (Dec 22 2026)."""
+    return K.pack_text((K.show_size(ln['size']), ln['units'] // ln['cartons']) for ln in st.get('lines') or []
+                       if ln.get('kind') == 'prepack' and ln.get('cartons'))
 
 
 def packed_as(st):

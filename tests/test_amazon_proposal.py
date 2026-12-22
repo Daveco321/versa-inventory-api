@@ -235,5 +235,50 @@ class FailureEmailTests(unittest.TestCase):
         self.assertNotIn('placement options:', text)
 
 
+class PantsTests(unittest.TestCase):
+    # Dec 22 2026: pants are sized by waist and inseam and a carton is one full run of 14 sizes
+    RUN_TEXT = ('30/28 2, 30/30 3, 30/32 3, 32/28 2, 32/30 3, 32/32 4, 34/28 2, 34/30 3, 34/32 5, 36/28 1, '
+                '36/30 2, 36/32 3, 38/30 1, 38/32 2')
+
+    def plan(self):
+        from tests.test_amazon_planner import PANTS, PANTS_RUN, pants_listings
+        return P.plan_shipment(pants_listings(), [P.StockRow(PANTS, 2016, 0)], lambda b: PANTS_RUN, {'launch': {PANTS: 5}})
+
+    def test_the_email_spells_out_the_run(self):
+        from tests.test_amazon_planner import PANTS
+        plan = self.plan()
+        self.assertEqual(f'5 prepacks ({self.RUN_TEXT})', M.packed_as(plan['styles'][0]))
+        subject, body, text = M.proposal_email(plan, datetime(2026, 12, 22, 9, 0), ref='PREVIEW',
+                                               meta_for=lambda b: {'brand': 'Testbrand', 'color': 'Black'})
+        self.assertIn('5 cartons, 180 units (12/22)', subject)
+        self.assertIn(f'{PANTS} (Testbrand, Black): 5 prepacks ({self.RUN_TEXT}). 5 cartons, 180 units.', text)
+        self.assertIn(self.RUN_TEXT, body)
+        self.assertNotIn('30282', text + body)                           # never a size with its count glued on
+        self.assertNotIn('\u2014', text + body)
+
+    def test_the_sku_list_has_one_row_per_size(self):
+        import openpyxl
+        from tests.test_amazon_planner import PANTS, PANTS_RUN, pants_sku
+        ws = openpyxl.load_workbook(io.BytesIO(M.sku_list_xlsx(self.plan()))).active
+        col = {name: i for i, name in enumerate(M.COLUMNS)}
+        rows = [[c.value for c in r] for r in ws.iter_rows(min_row=2)]
+        body, total = rows[:-1], rows[-1]
+        self.assertEqual(list(PANTS_RUN), [r[col['Size']] for r in body])            # 14 sizes, waist then inseam
+        self.assertEqual([pants_sku(s) for s in PANTS_RUN], [r[col['Amazon SKU']] for r in body])
+        self.assertEqual([5 * q for q in PANTS_RUN.values()], [r[col['Qty Selected']] for r in body])
+        self.assertEqual((PANTS, f'prepack of 36 ({self.RUN_TEXT})', 5),
+                         (body[0][col['Warehouse SKU']], body[0][col['Packed as']], body[0][col['# of box']]))
+        self.assertTrue(all(r[col['# of box']] is None and r[col['Warehouse SKU']] is None for r in body[1:]))
+        self.assertEqual(['Total', 180, 5], [total[0], total[col['Qty Selected']], total[col['# of box']]])
+
+    def test_waiting_and_restock_lines_name_pants_sizes(self):
+        from tests.test_amazon_planner import PANTS
+        plan = self.plan()
+        self.assertIn(f'{PANTS} 30/28, 30/30, 30/32, 32/28', M.restock_line(plan))
+        held = {'held': [{'base': PANTS, 'what': '32/30', 'cartons': 2, 'why': 'only 2 free at Transcal'},
+                         {'base': PANTS, 'what': '30/28', 'cartons': 1, 'why': 'only 4 free at Transcal'}]}
+        self.assertEqual([f'{PANTS}: only 30/28 4 and 32/30 2 cartons free at Transcal.'], M.waiting_lines(held))
+
+
 if __name__ == '__main__':
     unittest.main()

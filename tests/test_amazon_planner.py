@@ -641,5 +641,132 @@ class RuleTests(unittest.TestCase):
         self.assertIsNone(P.ratio_from_rule(None, 'SL')[0])
 
 
+PANTS = 'AMZZPPP01SRS'
+# every 36-piece pants carton is one full size run (the factory packing list)
+PANTS_RUN = {'30/28': 2, '30/30': 3, '30/32': 3, '32/28': 2, '32/30': 3, '32/32': 4, '34/28': 2, '34/30': 3,
+             '34/32': 5, '36/28': 1, '36/30': 2, '36/32': 3, '38/30': 1, '38/32': 2}
+PANTS_RULE = {'id': 'pd_test_pants', 'label': 'AM Test Dress Pants', 'category': 'pants', 'customers': ['AM'],
+              'master_qty': 36, 'inner_qty': '',
+              'sizes': [[s.replace('/', ' x '), q] for s, q in PANTS_RUN.items()]}
+
+
+def pants_sku(size, base=PANTS):
+    return f"{base}-{size.replace('/', '')}"                     # the seller SKU: style-3028
+
+
+def pants_listings(base=PANTS, available=0, sold=0, active=False):
+    return [P.Listing(pants_sku(s, base), f"B0ZZ{s.replace('/', '')}", 'B0ZZPANTS', available, 0, sold, active)
+            for s in PANTS_RUN]
+
+
+class PantsTests(unittest.TestCase):
+    # Dec 22 2026: the first Amazon pants. Sizes are a waist and an inseam (seller SKU style-3028) and
+    # a carton is one full run of 14 sizes; the planner read no pants size and had no carton mix.
+
+    def test_a_pants_rule_is_a_full_size_run(self):
+        self.assertEqual(14, len(PANTS_RUN))
+        self.assertEqual(36, sum(PANTS_RUN.values()))
+        self.assertEqual((PANTS_RUN, ''), P.ratio_from_rule(PANTS_RULE, 'SR'))
+        for label in ('30 x 28', '30x28', '30X28', '30/28', '3028', '30W x 28L'):
+            self.assertEqual('30/28', P.rule_size(label, 'SR'), label)
+        self.assertIsNone(P.rule_size('38 x Reg', 'SR'))             # a blazer size is no pants size
+        self.assertEqual('MT', P.rule_size('15-15.5 / 34-35', 'SL'))     # shirts read as before
+
+    def test_a_12_piece_pants_rule_is_still_no_amazon_carton(self):
+        generic = {'sizes': [['29 x 29', 1], ['30 x 29', 1], ['30 x 30', 2], ['32 x 30', 2], ['32 x 32', 1],
+                             ['34 x 30', 2], ['34 x 32', 1], ['36 x 30', 1], ['36 x 32', 1]], 'master_qty': 12}
+        ratio, why = P.ratio_from_rule(generic, 'SR')
+        self.assertIsNone(ratio)
+        self.assertIn('36-piece carton', why)
+
+    def test_a_new_pants_listing_launches_as_five_full_runs(self):
+        stock = [P.StockRow(PANTS, 2016, 0)]                             # base SKU only: prepack cartons
+        out = plan(pants_listings(), stock, ratio=PANTS_RUN, launch={PANTS: 5})
+        self.assertEqual({'styles': 1, 'cartons': 5, 'units': 180}, out['totals'])
+        self.assertEqual(([], []), (out['unreadable_sizes'], out['leftovers']))
+        (st,) = out['styles']
+        self.assertEqual(('LAUNCH', 5, 5, 0, 180), (st['tier'], st['cartons'], st['prepack_cartons'],
+                                                    st['single_cartons'], st['units']))
+        self.assertEqual(list(PANTS_RUN), [ln['size'] for ln in st['lines']])       # waist, then inseam
+        self.assertEqual({s: 5 * q for s, q in PANTS_RUN.items()}, {ln['size']: ln['units'] for ln in st['lines']})
+        self.assertEqual({pants_sku(s): 5 * q for s, q in PANTS_RUN.items()},
+                         {ln['amazon_sku']: ln['units'] for ln in st['lines']})
+        self.assertTrue(all(ln['kind'] == 'prepack' and ln['cartons'] == 5 and ln['warehouse_sku'] == PANTS
+                            for ln in st['lines']))
+        self.assertEqual(5, len(out['cartons']))
+        for c in out['cartons']:                                         # five identical cartons: no placement fee
+            self.assertEqual((PANTS, True, 36), (c.warehouse_sku, c.is_prepack, c.units))
+            self.assertEqual({pants_sku(s): q for s, q in PANTS_RUN.items()}, c.contents)
+        self.assertEqual([(dict(out['cartons'][0].contents), 5, PANTS)], P.carton_types(out['cartons']))
+        self.assertIn('Launch quantity David set: 5 cartons (180 units)', st['why'])
+
+    def test_pants_without_a_launch_quantity_or_a_carton_mix_stay_home(self):
+        stock = [P.StockRow(PANTS, 2016, 0)]
+        self.assertIn('sold only 0', plan(pants_listings(), stock, ratio=PANTS_RUN)['skipped'][0]['reason'])
+        out = plan(pants_listings(), stock, ratio=None, launch={PANTS: 5})
+        self.assertEqual(0, out['totals']['cartons'])
+        self.assertIn('no prepack rule matches this style', out['skipped'][0]['reason'])
+
+    def test_pants_held_for_another_customer_never_launch(self):
+        navy, charcoal = 'AMZZPPP06SRS', 'AMZZPPP10SRS'
+        lst = pants_listings() + pants_listings(navy) + pants_listings(charcoal)
+        stock = [P.StockRow(PANTS, 2016, 0), P.StockRow(navy, 1512, 792), P.StockRow(charcoal, 1368, 1368)]
+        out = plan(lst, stock, ratio=PANTS_RUN, launch={PANTS: 5})
+        self.assertEqual([PANTS], [st['base'] for st in out['styles']])       # only the style David launched
+        self.assertEqual({'styles': 1, 'cartons': 5, 'units': 180}, out['totals'])
+        # even with a launch quantity, held units never ship: 720 free of the 1,512, none of the 1,368
+        out = plan(lst, stock, ratio=PANTS_RUN, launch={PANTS: 5, navy: 30, charcoal: 5})
+        got = {st['base']: st['cartons'] for st in out['styles']}
+        self.assertEqual({PANTS: 5, navy: 20}, got)
+
+    def test_one_size_listed_twice_or_missing(self):
+        stock = [P.StockRow(PANTS, 2016, 0)]
+        short = [x for x in pants_listings() if not x.sku.endswith('-3832')]     # no listing for 38/32
+        out = plan(short, stock, ratio=PANTS_RUN, launch={PANTS: 5})
+        self.assertEqual(0, out['totals']['cartons'])
+        self.assertIn('no Amazon listing can take size 38/32', out['skipped'][0]['reason'])
+
+    def test_single_size_pants_cartons_reach_the_four_digit_listing(self):
+        # the platform writes a sized pants row style-32X30; Amazon lists the size as style-3230
+        lst = pants_listings(available=40, sold=10, active=True)
+        lst = [x._replace(available=0, sold30=60) if x.sku.endswith('-3230') else x for x in lst]
+        stock = [P.StockRow(f'{PANTS}-32X30', 36 * 6, 0), P.StockRow(f'{PANTS}-44X30-V', 20, 0)]
+        out = plan(lst, stock, ratio=PANTS_RUN)
+        self.assertEqual([], out['unreadable_sizes'])
+        (st,) = out['styles']
+        (ln,) = st['lines']
+        self.assertEqual(('32/30', 'single', f'{PANTS}-32X30', f'{PANTS}-3230'),
+                         (ln['size'], ln['kind'], ln['warehouse_sku'], ln['amazon_sku']))
+        self.assertGreaterEqual(ln['cartons'], 5)
+        self.assertTrue(all(c.contents == {f'{PANTS}-3230': 36} for c in out['cartons']))
+
+    def test_pants_restock_like_any_prepack_once_they_sell(self):
+        lst = pants_listings(available=2, sold=10, active=True)          # 140 sold in 30 days: STRONG
+        out = plan(lst, [P.StockRow(PANTS, 2016, 0)], ratio=PANTS_RUN)
+        (st,) = out['styles']
+        self.assertEqual(('STRONG', 1008, 140, 28), (st['tier'], st['target'], st['velocity'], st['at_amazon']))
+        self.assertEqual(st['cartons'], st['prepack_cartons'])
+        self.assertGreaterEqual(st['cartons'], 5)
+        self.assertLessEqual(28 + st['units'], 140 * 8)                  # never past 8 months of its sales
+
+    def test_sr_on_pants_is_not_the_short_sleeve_fit(self):
+        # sold through the summer, out since: a short sleeve in the SR fit waits for its season, and
+        # pants (the same two fit letters) are restocked on what they sold in stock
+        month = '2026-12'
+        summer = {'2026-06': 30, '2026-07': 30, '2026-08': 30}
+        shirt = 'AMZZPK903SRS'
+        sizes = {'S': 4, 'M': 12, 'L': 12, 'XL': 8}
+        shirt_lst = [P.Listing(f'{shirt}-{s}', f'B0ZZ903{s}', 'B0ZZPARENT', 0, 0, 0, False) for s in sizes]
+        out = P.plan_shipment(shirt_lst, [P.StockRow(shirt, 2016, 0)], lambda b: sizes, None,
+                              history={x.sku: summer for x in shirt_lst}, month=month)
+        self.assertEqual(0, out['totals']['cartons'])
+        lst = pants_listings()
+        out = P.plan_shipment(lst, [P.StockRow(PANTS, 2016, 0)], lambda b: PANTS_RUN, None,
+                              history={x.sku: summer for x in lst}, month=month)
+        (st,) = out['styles']
+        self.assertEqual(420, st['in_stock_pace'])                       # 14 sizes at 30 a month in stock
+        self.assertGreaterEqual(st['cartons'], 5)
+
+
 if __name__ == '__main__':
     unittest.main()

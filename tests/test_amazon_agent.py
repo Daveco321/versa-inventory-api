@@ -1129,5 +1129,101 @@ class ProductionCheckTests(unittest.TestCase):
         self.assertFalse(self.h.agent.production_due(monday_8am + timedelta(days=7)))
 
 
+class PantsTests(unittest.TestCase):
+    # Dec 22 2026: the first Amazon pants. Seller SKUs carry waist and inseam as four digits
+    # (style-3028), Transcal holds the style only (36-piece cartons, one full run of 14 sizes each)
+    # and the carton is its own size: 17 x 16.5 x 14 in, 36 lb.
+    STYLE, HELD = 'AMZZPPP01SRS', 'AMZZPPP06SRS'
+    RUN = {'30/28': 2, '30/30': 3, '30/32': 3, '32/28': 2, '32/30': 3, '32/32': 4, '34/28': 2, '34/30': 3,
+           '34/32': 5, '36/28': 1, '36/30': 2, '36/32': 3, '38/30': 1, '38/32': 2}
+    RUN_TEXT = ('30/28 2, 30/30 3, 30/32 3, 32/28 2, 32/30 3, 32/32 4, 34/28 2, 34/30 3, 34/32 5, 36/28 1, '
+                '36/30 2, 36/32 3, 38/30 1, 38/32 2')
+
+    def setUp(self):
+        fixed_clock(self)
+        h = self.h = Harness(stock=[P.StockRow(self.STYLE, 2016, 0), P.StockRow(self.HELD, 1512, 792)])
+        codes = [s.replace('/', '') for s in self.RUN]
+        snap = {'listings': [[f'{base}-{code}', 'B0ZZ' + code, 'Inactive', 'AMAZON_NA', 'Test pants']
+                             for base in (self.STYLE, self.HELD) for code in codes]
+                            + [['AMZZPPP-PARENT', 'B0ZZPARENT', 'Inactive', 'AMAZON_NA', 'Test pants']],
+                'sold': {}, 'fba': {}, 'problems': [], 'counts': {}}
+        h.agent.pull = lambda client: snap
+        h.agent.d['prepack_resolver'] = lambda: (lambda base: dict(self.RUN))
+        h.agent.update_settings({
+            'planner': {'launch': {'AMZZPK903SSS': 5, self.STYLE: 5}},
+            'box_spec': {'length': 24, 'width': 18, 'height': 9, 'weight_lb': 22},
+            'box_specs': [{'prefix': 'AMZZPC', 'length': 28, 'width': 18, 'height': 12, 'weight_lb': 22},
+                          {'prefix': 'AMZZPPP', 'length': 17, 'width': 16.5, 'height': 14, 'weight_lb': 36}]})
+
+    def test_the_pants_carton_has_its_own_size(self):
+        spec = A.Agent.box_spec_for(self.h.agent.settings())
+        self.assertEqual({'length': 17, 'width': 16.5, 'height': 14, 'weight_lb': 36}, spec(self.STYLE))
+        self.assertEqual({'length': 17, 'width': 16.5, 'height': 14, 'weight_lb': 36}, spec(f'{self.STYLE}-3230'))
+        self.assertEqual(28, spec('AMZZPC401SLB')['length'])             # the entry that was there stays
+        self.assertEqual({'length': 24, 'width': 18, 'height': 9, 'weight_lb': 22}, spec('AMZZSU901SLS'))
+        # the entry names the pants (fabric PP + a P## serial): a shirt in the PP fabric keeps the shirt carton
+        self.assertEqual(24, spec('AMZZPP152SLB')['length'])
+
+    def test_the_preview_shows_five_full_runs_and_sends_nothing(self):
+        import openpyxl
+        out = self.h.agent.run(NOW, dry_run=True, preview=True)
+        self.assertEqual('dry_run', out['status'])
+        self.assertEqual({'styles': 1, 'cartons': 5, 'units': 180}, out['totals'])       # the held style stays
+        self.assertEqual([self.STYLE], [x['base'] for x in out['styles']])
+        p = out['preview']
+        self.assertIn('5 cartons, 180 units', p['subject'])
+        self.assertIn(f'5 prepacks ({self.RUN_TEXT})', p['html'])
+        self.assertIn('17x16.5x14 in, 36 lb', p['html'])
+        self.assertNotIn('\u2014', p['html'] + p['text'])
+        self.assertEqual(['Original Brands - Amazon Shipment 180 pieces'], [e['subject'] for e in p['transcal_emails']])
+        self.assertIn('Please note this shipment is only prepacked units.', p['transcal_html'])
+        files = {f['filename']: base64.b64decode(f['content']) for f in p['files']}
+        self.assertEqual(['Amazon SKU List 11.23.xlsx', 'Transcal Pick Ticket 11.23 - Free preview.xlsx'], list(files))
+        ws = openpyxl.load_workbook(io.BytesIO(files['Amazon SKU List 11.23.xlsx'])).active
+        rows = [[c.value for c in r] for r in ws.iter_rows(min_row=2)]
+        self.assertEqual(list(self.RUN), [r[2] for r in rows[:-1]])                      # the Size column
+        self.assertEqual([5 * q for q in self.RUN.values()], [r[8] for r in rows[:-1]])  # Qty Selected
+        self.assertEqual(['Total', 180, 5], [rows[-1][0], rows[-1][8], rows[-1][9]])
+        ticket = openpyxl.load_workbook(io.BytesIO(files['Transcal Pick Ticket 11.23 - Free preview.xlsx']))
+        ws = ticket['Order Import Template']
+        self.assertEqual((self.STYLE, 180), (ws['X3'].value, ws['Y3'].value))
+        self.assertIn(f'packed in 36pc prepack cartons ({self.RUN_TEXT}) - 5 cartons', ws['I3'].value)
+        self.assertIsNone(ws['X4'].value)                                                # one row: the style
+        self.assertEqual(([], []), (self.h.inbound.created, self.h.sent))
+
+    def test_a_yes_sends_transcal_one_row_for_the_style(self):
+        import openpyxl
+        self.h.agent.run(NOW)
+        self.assertEqual(([[self.STYLE] * 5], [5]), (self.h.inbound.created, self.h.inbound.minimums))
+        proposal = self.h.sent[0]
+        self.assertIn(f'5 prepacks ({self.RUN_TEXT})', proposal['html'])
+        self.assertIn('17x16.5x14 in, 36 lb', proposal['html'])
+        self.h.sent.clear()
+        out = self.h.agent.handle_reply(DAVID, 'Re: ' + proposal['subject'], 'Yes')
+        self.assertEqual('sent', out['status'])
+        to_transcal = self.h.sent[0]
+        self.assertEqual('Original Brands - Amazon Shipment 180 pieces', to_transcal['subject'])
+        self.assertIn('Please note this shipment is only prepacked units.', to_transcal['html'])
+        ticket = [a for a in to_transcal['attachments'] if a['filename'].startswith('Transcal Pick Ticket')][0]
+        ws = openpyxl.load_workbook(io.BytesIO(base64.b64decode(ticket['content'])))['Order Import Template']
+        self.assertEqual((self.STYLE, 180), (ws['X3'].value, ws['Y3'].value))
+        self.assertIn(f'({self.RUN_TEXT}) - 5 cartons', ws['I3'].value)
+
+    def test_a_cut_keeps_the_pants_sizes_readable(self):
+        self.h.agent.run(NOW)
+        subject = 'Re: ' + self.h.sent[0]['subject']
+        self.h.sent.clear()
+        self.h.agent.update_settings({'planner': {'launch': {self.STYLE: 8}}})
+        self.h.agent.handle_reply(DAVID, subject, 'no')
+        self.h.sent.clear()
+        self.h.agent.run(NOW + timedelta(minutes=5))                     # 8 cartons now
+        subject = 'Re: ' + self.h.sent[0]['subject']
+        self.h.sent.clear()
+        out = self.h.agent.handle_reply(DAVID, subject, f'only 5 cartons of {self.STYLE}')
+        self.assertEqual('proposed', out['status'])
+        self.assertIn(f'5 prepacks ({self.RUN_TEXT})', self.h.sent[-1]['html'])
+        self.assertIn('5 cartons, 180 units', self.h.sent[-1]['subject'])
+
+
 if __name__ == '__main__':
     unittest.main()

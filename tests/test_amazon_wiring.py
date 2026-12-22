@@ -217,6 +217,54 @@ class FeedMathTests(unittest.TestCase):
         self.assertEqual({'S': 4, 'M': 8, 'MT': 4, 'L': 4, 'LT': 8, 'XL': 8}, ratio)
 
 
+class PantsRuleTests(unittest.TestCase):
+    """Dec 22 2026: pants get their carton mix from the platform's pack rules like any style. The
+    stores' 12-piece pants rule is no Amazon carton; a 36-piece rule for Amazon's pants is one full
+    size run, with sizes written waist x inseam."""
+    RUN = {'30/28': 2, '30/30': 3, '30/32': 3, '32/28': 2, '32/30': 3, '32/32': 4, '34/28': 2, '34/30': 3,
+           '34/32': 5, '36/28': 1, '36/30': 2, '36/32': 3, '38/30': 1, '38/32': 2}
+    GENERIC = {'id': 'seed-dress-pants', 'label': 'Dress Pants', 'category': 'pants', 'customers': [], 'brands': [],
+               'fabrics': [], 'fits': [], 'skus': [], 'master_qty': 12, 'inner_qty': '',
+               'sizes': [['29 x 29', 1], ['30 x 29', 1], ['30 x 30', 2], ['32 x 30', 2], ['32 x 32', 1],
+                         ['34 x 30', 2], ['34 x 32', 1], ['36 x 30', 1], ['36 x 32', 1]]}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.a = load_app()
+
+    def setUp(self):
+        a = self.a
+        self.saved_items = a._inventory.get('items')
+        self.saved_fresh = a._fresh_prepack_defaults
+        a._inventory['items'] = [{'sku': 'AMZZPPP01SRS', 'tr': 2016, 'brand_abbr': 'USPA'},
+                                 {'sku': 'AMZZDPP01SRS', 'tr': 0, 'brand_abbr': 'USPA'},
+                                 {'sku': 'AMZZSU901SLS', 'tr': 36, 'brand_abbr': 'USPA'}]
+        self.own = {'id': 'pd_test_am_pants', 'label': 'AM Test Woven Dress Pants', 'category': 'pants',
+                    'customers': ['AM'], 'brands': ['USPA'], 'fabrics': ['PP'], 'fits': [], 'skus': [],
+                    'master_qty': 36, 'inner_qty': '',
+                    'sizes': [[s.replace('/', ' x '), q] for s, q in self.RUN.items()]}
+
+    def tearDown(self):
+        self.a._inventory['items'] = self.saved_items
+        self.a._fresh_prepack_defaults = self.saved_fresh
+
+    def test_the_stores_12_piece_pants_rule_is_no_amazon_carton(self):
+        self.a._fresh_prepack_defaults = lambda: [self.GENERIC]
+        self.assertIsNone(self.a._amz_prepack_resolver()('AMZZPPP01SRS'))
+
+    def test_amazons_pants_rule_gives_the_full_run(self):
+        a = self.a
+        a._fresh_prepack_defaults = lambda: [self.GENERIC, self.own]
+        resolver = a._amz_prepack_resolver()
+        self.assertEqual(self.RUN, resolver('AMZZPPP01SRS'))
+        self.assertEqual(36, sum(resolver('AMZZPPP01SRS').values()))
+        self.assertEqual('30 x 28', resolver.labels('AMZZPPP01SRS')['30/28'])
+        self.assertIsNone(resolver('AMZZDPP01SRS'))          # another fabric: not this rule, so no guess
+        self.assertIsNone(resolver('AMZZSU901SLS'))          # a shirt never takes a pants rule
+        item = a._annotate_items_for_prepack([{'sku': 'ROZZPPP01SRS', 'brand_abbr': 'USPA', 'brand': 'USPA'}])[0]
+        self.assertEqual('seed-dress-pants', a._prepack_rule_match(item, [self.GENERIC, self.own])['id'])   # a store's pants
+
+
 class ReplyAgent(FakeAgent):
     def __init__(self):
         super().__init__()

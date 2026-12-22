@@ -108,6 +108,11 @@ How a style is judged (David's team model, the Sep 2026 Q4 replens):
                  cartons free at Transcal while the style had about 9 months)
     held units   units committed to open orders or allocated to other customers never ship; a hold
                  bigger than its own row's stock comes off the style's other rows (Dec 1 2026).
+    pants        sized by waist and inseam ('30/28'; Amazon's seller SKU writes it AMUSPPP01SRS-3028).
+                 A pants carton is one full size run, so its prepack rule lists up to 14 sizes that
+                 add up to 36 ('30 x 28' 2, '30 x 30' 3 ...), and it is planned like any prepack. Its
+                 fit letters are not a sleeve: SR on pants is not the short sleeve fit, so pants are
+                 never judged on a short sleeve's season (Dec 22 2026)
     never sent   -V partial cartons, store accounts' stock (non-AM), AMNASU201WH1/WH2/WH3,
                  sizes no Amazon listing can take, and the brands in excluded_brands: Ben Sherman
                  (AMBE...) and Chaps (AMCH...) never go to Amazon (David, Dec 1 2026)
@@ -211,9 +216,13 @@ _LETTERS = set(K.SIZE_TOKENS)
 
 
 def rule_size(label, fit=''):
-    """A prepack rule's size label as an Amazon letter size, or None.
-    '15-15.5 / 34-35' (by fit), '15-15.5 (M)', 'S (14-14.5)', 'Medium', 'XL'."""
+    """A prepack rule's size label as the size the style is planned by (an Amazon letter size, or
+    waist/inseam for pants), or None.
+    '15-15.5 / 34-35' (by fit), '15-15.5 (M)', 'S (14-14.5)', 'Medium', 'XL', '30 x 28' (pants)."""
     t = str(label or '').strip().upper()
+    waist = K.waist_size(t)
+    if waist:
+        return waist
     m = re.match(r'^(\d{2})-(\d{2})(?:\.5)?\s*/\s*(\d{2})-(\d{2})$', t)
     if m:
         return K.neck_to_alpha(f'{m.group(1)}{m.group(2)}.5{m.group(3)}{m.group(4)}', fit)
@@ -243,7 +252,7 @@ def ratio_from_rule(rule, fit=''):
             return None, 'prepack rule has an unreadable size line'
         size = rule_size(label, fit)
         if size is None:
-            return None, f'prepack size "{label}" has no Amazon letter size'
+            return None, f'prepack size "{label}" has no Amazon size'
         if qty > 0:
             pairs.append((size, qty))
     per = sum(q for _s, q in pairs)
@@ -494,7 +503,8 @@ def plan_shipment(listings, stock, prepack_for, settings=None, best_month=None, 
         # WH, theres a good chance that style was a hot seller and we just sold out to quickly")
         pace = {}
         if history and month:
-            short_sleeve = fit in tuple(cfg.get('short_sleeve_fits') or ())
+            # pants carry fit letters too (SR), but they are not a sleeve: never a short sleeve's season
+            short_sleeve = fit in tuple(cfg.get('short_sleeve_fits') or ()) and not K.is_pants(base)
             for s, xs in sizes.items():
                 sellable = sum(int(x.available or 0) for x in xs if K.split_sku(x.sku).marker != 'FBM')
                 if s and sellable < int(cfg.get('nearly_out') or 0):

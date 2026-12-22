@@ -336,7 +336,8 @@ def short_types(cartons, minimum):
     out = []
     for contents, n, _spec, wh in _carton_groups(cartons):
         if n < minimum:
-            what = K.base_of(wh) + (f' size {K.split_sku(next(iter(contents))).size}' if len(contents) == 1 else ' prepack')
+            what = K.base_of(wh) + (f' size {K.show_size(K.split_sku(next(iter(contents))).size)}'
+                                    if len(contents) == 1 else ' prepack')
             out.append(f'{what} ({n})')
     return out
 

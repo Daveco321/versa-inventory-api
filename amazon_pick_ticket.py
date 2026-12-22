@@ -102,11 +102,10 @@ def _ordered(skus):
 
 
 def _ratio_label(carton):
-    """'S4/M8/MT4/L4/LT8/XL8' from one prepack carton's contents."""
-    parts = []
-    for sku in _ordered(carton.contents):
-        parts.append(f'{_sized(sku) or sku}{carton.contents[sku]}')
-    return '/'.join(parts)
+    """'S4/M8/MT4/L4/LT8/XL8' from one prepack carton's contents. Pants are sized by waist and
+    inseam (Amazon SKU ...-3028), so a pants carton reads '30/28 2, 30/30 3, 30/32 3 ...'."""
+    return K.pack_text(((K.show_size(_sized(sku)) or sku, carton.contents[sku]) for sku in _ordered(carton.contents)),
+                       '/')
 
 
 def _note(cartons):
@@ -128,7 +127,7 @@ def _note(cartons):
     if len(totals) == 1:
         sku = next(iter(totals))
         parts = K.split_sku(sku)
-        size = parts.size or '?'
+        size = K.show_size(parts.size) or '?'
         differs = '' if parts.base + '-' + parts.size == cartons[0].warehouse_sku else ' - warehouse SKU differs'
         return f'Amazon SKU {sku} (size {size}){differs} - packed by size, {per}pc per carton ({n} cartons)'
     listing = ' / '.join(f'{sku} {totals[sku]}' for sku in _ordered(totals))

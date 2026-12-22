@@ -2159,7 +2159,7 @@ def _trim(plan, drops, caps, minimum=1, no_leftovers=False):
                 for m, q in c.contents.items():
                     key = (c.warehouse_sku, m, leftover)
                     seed = info.get((c.warehouse_sku, m)) or {'warehouse_sku': c.warehouse_sku, 'amazon_sku': m,
-                                                              'size': K.split_sku(m).size,
+                                                              'size': K.show_size(K.split_sku(m).size),
                                                               'kind': 'prepack' if c.is_prepack else 'single'}
                     ln = lines.setdefault(key, dict(seed, units=0, cartons=0, leftover=leftover))
                     ln['units'] += q

@@ -588,5 +588,16 @@ class HelperTests(unittest.TestCase):
         self.assertIn('box labels', addr['line1'])
 
 
+class PantsTests(unittest.TestCase):
+
+    def test_a_short_pants_size_is_named_by_waist_and_inseam(self):
+        style = 'AMZZPPP01SRS'
+        few = [Carton(f'{style}-3230', {f'{style}-3230': 36}) for _ in range(2)]
+        self.assertEqual([f'{style} size 32/30 (2)'], I.short_types(few, 5))
+        run = {f'{style}-3028': 16, f'{style}-3230': 20}
+        self.assertEqual([f'{style} prepack (4)'], I.short_types([Carton(style, run) for _ in range(4)], 5))
+        self.assertEqual([], I.short_types([Carton(style, run) for _ in range(5)], 5))
+
+
 if __name__ == '__main__':
     unittest.main()
