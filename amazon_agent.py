@@ -1164,7 +1164,8 @@ class Agent:
     # ── the daily FBM stock update from NJ (Dec 22 2026) ──
     def fbm_due(self, now=None):
         """True once a day, every day of the week, from the set hour (New York) until 8pm: when the
-        update is on, the agent is not paused, today's has not run and the last try is an hour old."""
+        update is on, the agent is not paused, today's has not run and the last try is an hour old
+        (so a run a server restart cut off, or one that was held, goes again within the hour)."""
         now = _now(now)
         s = self.settings()
         if not s.get('fbm_daily') or s.get('paused') or not s.get('seller_id'):
@@ -1210,12 +1211,20 @@ class Agent:
             self._log(st, now, 'fbm_started', 'dry run' if dry_run else 'to update Amazon')
             self._save(st)
         stock = (self.d.get('nj_stock') or (lambda: {}))() or {}
-        listings, open_by, problems = self.d.get('fbm_read', FB.read_amazon)(client, now, rules['order_days'])
+        # NJ's count is hours old by now: Amazon orders bought since it was taken are not in it,
+        # shipped or not (an order needs a few hours to reach the warehouse, hence the margin)
+        since = None
+        try:
+            since = _parse(stock.get('synced_at')) - timedelta(hours=rules['count_lag_hours'])
+        except (TypeError, ValueError):
+            pass
+        listings, open_by, problems = self.d.get('fbm_read', FB.read_amazon)(client, now, rules['order_days'], since)
         result = FB.plan(listings, FB.nj_index(stock.get('rows') or []), open_by, rules)
+        result['counted_at'] = stock.get('synced_at')
         held = FB.hold_reasons(result, stock, last, rules, now, problems)
         out = {'status': 'dry_run', 'at': _iso(now), 'day': today, 'counts': result['counts'],
-               'nj_units': result['nj_units'], 'nj_read_at': stock.get('synced_at'), 'held_for': held,
-               'problems': problems[:10]}
+               'nj_units': result['nj_units'], 'nj_read_at': stock.get('synced_at'), 'nj_file': stock.get('file'),
+               'held_for': held, 'problems': problems[:10]}
         if dry_run:
             out['access'] = FB.check_access(client, seller, result['rows'])
             subject, html = FB.email(result, now, preview=True)
@@ -1239,7 +1248,13 @@ class Agent:
             if tell and s.get('david'):
                 self._notify(s, s['david'], subject, html)
             return dict(out, status='held', detail='; '.join(held[:3]))
-        FB.apply(client, seller, result['rows'])
+        # quantities the agent set within the hour may not be in Amazon's report yet
+        settled = True
+        try:
+            settled = now - _parse(last.get('wrote')) > timedelta(minutes=60)
+        except (TypeError, ValueError):
+            pass
+        FB.apply(client, seller, result['rows'], settled=settled)
         result['counts'] = FB.counts(result['rows'])
         done = [x for x in result['rows'] if x.get('result') == 'set']
         failed = [x for x in result['rows'] if x.get('result') == 'failed']
@@ -1251,6 +1266,8 @@ class Agent:
             st = self._state()
             fb = st.setdefault('fbm', {})
             fb['tried'] = _iso(now)
+            if done:
+                fb['wrote'] = _iso(now)
             # a listing Amazon would not take is tried again within the hour, three times a day at most
             fb['fails'] = (int(fb.get('fails') or 0) + 1 if fb.get('fail_day') == today else 1) if failed else 0
             fb['fail_day'] = today if failed else None

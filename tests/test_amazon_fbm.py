@@ -30,9 +30,9 @@ def listing(sku, qty, status='Active', channel='DEFAULT', asin='B0ZZ000001', tit
             'quantity': str(qty), 'item-name': title}
 
 
-def order(sku, qty, status='Unshipped', item='Unshipped', channel='Merchant'):
+def order(sku, qty, status='Unshipped', item='Unshipped', channel='Merchant', bought='2026-12-20T14:00:00+00:00'):
     return {'amazon-order-id': '111-0000001-0000001', 'sku': sku, 'quantity': str(qty), 'order-status': status,
-            'item-status': item, 'fulfillment-channel': channel, 'ship-city': 'Testville'}
+            'item-status': item, 'fulfillment-channel': channel, 'ship-city': 'Testville', 'purchase-date': bought}
 
 
 def fbm(sku, qty, status='Active'):
@@ -55,6 +55,32 @@ class ReadingTests(unittest.TestCase):
         got = FB.open_units(rows)
         self.assertEqual({'AMNAZZ901SLS-M': 4}, got)
         self.assertNotIn('Testville', repr(got))
+
+    def test_orders_bought_after_the_nj_count_come_off_even_when_shipped(self):
+        # NJ counted on the evening of Dec 22 (New York); an order bought after that is still in its number
+        counted = datetime(2026, 12, 23, 3, 7, tzinfo=timezone.utc)
+        shipped = dict(status='Shipped', item='Shipped')
+        rows = [order(N_M, 1, bought='2026-12-23T04:00:00+00:00', **shipped),      # after the count, gone already
+                order(N_M, 2, bought='2026-12-23T03:07:00Z', **shipped),           # at the count: taken off too
+                order(N_M, 4, bought='2026-12-22T20:00:00+00:00', **shipped),      # before it: NJ knew
+                order(N_M, 8, bought='not a date', **shipped), order(N_M, 16, bought='', **shipped),
+                order(N_M, 32, bought='2026-12-23T05:00:00+00:00', status='Cancelled'),
+                order(B_1, 1, bought='2026-12-10T10:00:00+00:00'),                 # old and not shipped: still open
+                order(B_1, 2, bought='2026-12-23T09:00:00-05:00', **shipped)]      # 2pm UTC, after the count
+        self.assertEqual({'AMNAZZ901SLS-M': 3, B_1: 3}, FB.open_units(rows, counted))
+        self.assertEqual({B_1: 1}, FB.open_units(rows))                             # no count time: open lines only
+
+    def test_the_count_time_reaches_the_orders_report(self):
+        class Client:
+            def run_report(self, kind, start=None, end=None, options=None):
+                if kind == S.REPORT_ALL_LISTINGS:
+                    return b'seller-sku\tasin1\tstatus\tfulfillment-channel\tquantity\titem-name\n'
+                return ('sku\tquantity\torder-status\titem-status\tfulfillment-channel\tpurchase-date\n'
+                        f'{B_1}\t2\tShipped\tShipped\tMerchant\t2026-12-23T12:00:00+00:00\n').encode()
+
+        since = datetime(2026, 12, 23, 3, 7, tzinfo=timezone.utc)
+        self.assertEqual({B_1: 2}, FB.read_amazon(Client(), NOW, 14, since)[1])
+        self.assertEqual({}, FB.read_amazon(Client(), NOW, 14)[1])
 
     def test_a_report_amazon_cannot_build_is_a_problem_not_a_guess(self):
         class Client:
@@ -180,9 +206,14 @@ class HoldTests(unittest.TestCase):
         for stock in (None, {}, {'rows': [], 'synced_at': SYNCED}, {'rows': [(B_1, 0)], 'synced_at': SYNCED}):
             self.assertIn('not loaded', FB.hold_reasons(self.result, stock, None, None, NOW)[0])
 
+    def test_a_count_that_could_not_be_read_holds_the_update(self):
+        why = FB.hold_reasons(self.result, {'rows': [], 'synced_at': None, 'problem': 'Dropbox list_folder 500'},
+                              None, None, NOW)
+        self.assertEqual(["the NJ warehouse's count could not be read (Dropbox list_folder 500)"], why)
+
     def test_old_nj_stock_holds_the_update(self):
         old = dict(self.stock, synced_at='2026-12-22T08:00:00Z')
-        self.assertIn('31 hours ago', FB.hold_reasons(self.result, old, None, None, NOW)[0])
+        self.assertIn('count is 31 hours old', FB.hold_reasons(self.result, old, None, None, NOW)[0])
         self.assertEqual(1, len(FB.hold_reasons(self.result, dict(self.stock, synced_at=None), None, None, NOW)))
 
     def test_a_sharp_fall_in_nj_holds_the_update(self):
@@ -246,6 +277,16 @@ class WritingTests(unittest.TestCase):
         rows = FB.apply(amazon, SELLER, self.rows([fbm(B_1, 10)], [(B_1, 22)]))
         self.assertEqual([(B_1, 'SHIRT', 21, False)], amazon.patches)
         self.assertEqual((21, 9), (rows[0]['target'], rows[0]['amazon']))
+
+    def test_right_after_its_own_update_a_lower_number_is_not_read_as_a_sale(self):
+        # the agent set 163 minutes ago; Amazon's report still says 172 and its live number is 163
+        amazon = FakeAmazon({B_1: 163})
+        rows = FB.apply(amazon, SELLER, self.rows([fbm(B_1, 172)], [(B_1, 163)]), settled=False)
+        self.assertEqual(([], 'already', 163), (amazon.patches, rows[0]['result'], rows[0]['target']))
+        # and a listing that still needs the change gets the planned number, nothing taken off twice
+        amazon = FakeAmazon({B_1: 170})
+        rows = FB.apply(amazon, SELLER, self.rows([fbm(B_1, 172)], [(B_1, 163)]), settled=False)
+        self.assertEqual([(B_1, 'SHIRT', 163, False)], amazon.patches)
 
     def test_one_refusal_does_not_stop_the_rest(self):
         amazon = FakeAmazon({B_1: 3, B_2: 50}, refuse={B_1: 'The quantity is not valid'},
@@ -412,9 +453,30 @@ class AgentTests(unittest.TestCase):
         self.sent.append({'to': to, 'subject': subject, 'html': html, 'cc': cc})
         return True, 'ok'
 
-    def _read(self, client, now, days):
+    def _read(self, client, now, days, since=None):
         self.reads += 1
+        self.since = since
         return [dict(x) for x in self.listings], dict(self.open), list(self.problems)
+
+    def test_orders_are_read_from_six_hours_before_the_nj_count(self):
+        self.stock['synced_at'] = '2026-12-23T03:07:10Z'                     # the night before, 10:07pm New York
+        out = self.agent.fbm_update(NOW, dry_run=True)
+        self.assertEqual(datetime(2026, 12, 22, 21, 7, 10, tzinfo=timezone.utc), self.since)
+        self.assertEqual('2026-12-23T03:07:10Z', out['nj_read_at'])
+        self.assertIn('(Tuesday, December 22 at 10:07 PM)', self.agent.fbm_last()['html'])
+        self.stock['synced_at'] = None                                       # no count time: open orders only
+        self.agent.fbm_update(NOW, dry_run=True)
+        self.assertIsNone(self.since)
+
+    def test_a_second_update_within_the_hour_does_not_take_its_own_change_off_as_sales(self):
+        self.listings = [fbm(B_1, 50), fbm(B_2, 41), fbm(N_M, 4)]
+        self.amazon.live = {B_1: 50, B_2: 41, N_M: 4}
+        self.assertEqual('updated', self.agent.fbm_update(NOW)['status'])     # 50 -> 22
+        self.assertEqual('2026-12-23T15:30:00Z', self.store['state']['fbm']['wrote'])
+        # ten minutes later Amazon's report still shows 50; its live number is the 22 the agent set
+        out = self.agent.fbm_update(NOW + timedelta(minutes=10), force=True)
+        self.assertEqual(('updated', 22), (out['status'], self.amazon.live[B_1]))
+        self.assertEqual(1, len([p for p in self.amazon.patches if p[0] == B_1]))
 
     def test_it_is_off_until_switched_on(self):
         self.assertIs(False, A.DEFAULT_SETTINGS['fbm_daily'])

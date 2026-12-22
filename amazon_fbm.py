@@ -8,11 +8,13 @@ Amazon should be what NJ holds for that size. Every morning the agent reads
 
     the FBM listings    Amazon's All Listings report, fulfillment channel DEFAULT, with the quantity
                         each one shows now. FBA listings are never read here and never touched.
-    NJ stock            the platform's NJ figure per SKU (the hourly inventory file)
-    open FBM orders     merchant-fulfilled order lines not shipped yet, summed per SKU in memory: NJ
-                        still counts those units and the buyers already own them
+    NJ stock            the NJ warehouse's own nightly count, item by item (what it has free: on
+                        hand less its own open orders), and when that count was taken
+    Amazon orders       merchant-fulfilled order lines the count does not show as gone: lines not
+                        shipped yet, and lines bought after the count was taken (shipped or not),
+                        summed per SKU in memory
 
-and sets every listing to    NJ, less open orders, less what is held back    (never under 0).
+and sets every listing to    NJ, less those orders, less what is held back    (never under 0).
 
 David's rules (Dec 22 2026):
   * quantities only, and only on listings that exist ("only update what we have listed on Amazon
@@ -29,10 +31,13 @@ The agent's own care:
     now, else the -FBM one) and the other stays at 0, so the units are not offered twice.
   * the quantity is merged into the listing (Amazon's `merge` patch), so the handling time and the
     restock date a listing carries stay as they are.
-  * nothing is written when the NJ stock looks wrong (not loaded, old, or far under the last
-    update's) or when Amazon could not be read: David hears about it instead.
+  * nothing is written when the NJ count looks wrong (not read, older than last night's, or far
+    under the last update's) or when Amazon could not be read: David hears about it instead.
+  * the count is read from the warehouse's own file, never from a copy of it: the audit of the
+    first update (Dec 22 2026) found the hourly inventory file takes a new count up on weekday
+    mornings only, so a copy can be a day or a weekend old while looking fresh.
 
-    read_amazon(client, now, days)        -> (fbm listings, {SKU core: open units}, problems)
+    read_amazon(client, now, days, since) -> (fbm listings, {SKU core: order units}, problems)
     nj_index(rows)                        -> NJ units by SKU, tags and size spellings set aside
     plan(listings, index, open, rules)    -> every FBM listing with what it should show and why
     hold_reasons(plan, stock, last, ...)  -> why nothing may be written today ([] = go)
@@ -56,7 +61,9 @@ DEFAULTS = {
     'shared': {'AMNA': 2},    # SKU prefix -> units held back per size: the NJ Nautica sizes are on
                               # Walmart too, and Walmart's count is not tied to Amazon's
     'order_days': 14,         # how far back open FBM orders are looked for
-    'stale_hours': 30,        # NJ stock read longer ago than this is not trusted
+    'stale_hours': 30,        # an NJ count older than this is not last night's and is not trusted
+    'count_lag_hours': 6,     # an Amazon order bought up to this long before the count may not have
+                              # reached the warehouse when it counted, so it is taken off as well
     'max_drop': 0.5,          # the NJ units behind the FBM listings may not fall by more than this
     'drop_floor': 50,         # share since the last update (when that update saw this many or more)
 }
@@ -76,7 +83,7 @@ def rules_of(overrides=None):
         if p:
             shared[p] = max(0, _int(units))
     r['shared'] = shared
-    for k in ('hold_back', 'order_days', 'stale_hours', 'drop_floor'):
+    for k in ('hold_back', 'order_days', 'stale_hours', 'count_lag_hours', 'drop_floor'):
         r[k] = max(0, _int(r[k]))
     try:
         r['max_drop'] = min(1.0, max(0.0, float(r['max_drop'])))
@@ -133,17 +140,22 @@ def fbm_listings(rows):
     return out
 
 
-def open_units(rows):
-    """{SKU core: units} on merchant-fulfilled order lines that have not shipped and are not
-    cancelled. Summed per SKU; no order number, name or address is kept."""
+def open_units(rows, since=None):
+    """{SKU core: units} on merchant-fulfilled order lines the NJ count does not show as gone:
+    lines not shipped yet, and (since: a UTC time) lines bought at or after that moment even when
+    they have shipped, because the warehouse counted before it knew of them. Cancelled lines never
+    count. Summed per SKU; no order number, name or address is kept."""
     out = {}
     for r in rows or []:
         if 'merchant' not in str(r.get('fulfillment-channel') or '').lower():
             continue
-        if str(r.get('order-status') or '').strip().lower().startswith(_DONE):
+        states = [str(r.get(k) or '').strip().lower() for k in ('order-status', 'item-status')]
+        if any(x.startswith('cancel') for x in states):
             continue
-        if str(r.get('item-status') or '').strip().lower().startswith(_DONE):
-            continue
+        if any(x.startswith('shipped') for x in states):
+            bought = _bought(r) if since is not None else None
+            if bought is None or bought < since:
+                continue                                # shipped before the count: NJ no longer has it
         c = core(r.get('sku'))
         qty = _int(r.get('quantity'))
         if c and qty > 0:
@@ -151,9 +163,23 @@ def open_units(rows):
     return out
 
 
-def read_amazon(client, now=None, days=14):
-    """(fbm listings, open units, problems). A report Amazon cannot build is named in problems and
-    the caller then writes nothing: a guess at either number is how listings go wrong."""
+def _bought(row):
+    """When an order line was bought (UTC), from the report's purchase-date; None when unreadable."""
+    text = str(row.get('purchase-date') or '').strip()
+    if not text:
+        return None
+    try:
+        t = datetime.fromisoformat(text.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+def read_amazon(client, now=None, days=14, since=None):
+    """(fbm listings, order units, problems). since: when the NJ count was taken (less the time
+    an order needs to reach the warehouse), see open_units. A report Amazon cannot build is named
+    in problems and the caller then writes nothing: a guess at either number is how listings go
+    wrong."""
     now = now or datetime.now(timezone.utc)
     listings, open_by, problems = [], {}, []
     try:
@@ -166,7 +192,7 @@ def read_amazon(client, now=None, days=14):
         problems.append(f'all listings report: {e}')
     try:
         data = client.run_report(S.REPORT_ORDERS_BY_DATE, start=now - timedelta(days=max(1, int(days))), end=now)
-        open_by = open_units(S.parse_tsv(data)) if data is not None else {}   # None: no orders in the window
+        open_by = open_units(S.parse_tsv(data), since) if data is not None else {}   # None: no orders in the window
     except S.SpApiError as e:
         problems.append(f'orders report: {e}')
     return listings, open_by, problems
@@ -286,20 +312,23 @@ def counts(rows):
 
 
 def hold_reasons(result, stock, last=None, rules=None, now=None, problems=None):
-    """Why nothing may be written today, in plain words ([] = go). stock: {'rows', 'synced_at'} as
-    the server read NJ; last: the last update kept in the agent's state ({'nj_units'})."""
+    """Why nothing may be written today, in plain words ([] = go). stock: {'rows', 'synced_at'}:
+    NJ's count and when it was taken ('problem' when it could not be read); last: the last update
+    kept in the agent's state ({'nj_units'})."""
     r = rules_of(rules)
     now = now or datetime.now(timezone.utc)
     why = [f'Amazon could not be read ({p})' for p in (problems or [])[:3]]
     rows = (stock or {}).get('rows') or []
-    if not rows or not any(_int(n) > 0 for _s, n in rows):
+    if (stock or {}).get('problem'):
+        why.append(f"the NJ warehouse's count could not be read ({str(stock['problem'])[:150]})")
+    elif not rows or not any(_int(n) > 0 for _s, n in rows):
         why.append('the NJ stock was not loaded on the server')
     else:
         age = _age_hours((stock or {}).get('synced_at'), now)
         if age is None:
             why.append('the server does not know when it last read the NJ stock')
         elif age > r['stale_hours']:
-            why.append(f'the NJ stock was last read {int(age)} hours ago')
+            why.append(f"NJ's newest count is {int(age)} hours old, so last night's is missing")
     if not problems and not result['rows']:
         why.append('Amazon listed no FBM listings at all')
     before = _int((last or {}).get('nj_units'))
@@ -320,11 +349,14 @@ def _age_hours(stamp, now):
 # ─────────────────────────────────────────────────────────────────────────────
 # Writing
 # ─────────────────────────────────────────────────────────────────────────────
-def apply(client, seller_id, rows):
+def apply(client, seller_id, rows, settled=True):
     """Write every row whose quantity must change, one listing at a time. The listing is read
     first: the report is minutes old and a sale since then already lowered Amazon's count, and the
-    product type comes from Amazon instead of being guessed. Each row gets 'result': 'set',
-    'already' (Amazon shows the target now) or 'failed' (with 'error'). Never raises for one SKU."""
+    product type comes from Amazon instead of being guessed. settled False: the agent itself
+    changed quantities a short while ago and Amazon's report may not show them yet, so a listing
+    under the report's number is not read as a sale (it would be taken off twice). Each row gets
+    'result': 'set', 'already' (Amazon shows the target now) or 'failed' (with 'error'). Never
+    raises for one SKU."""
     for row in rows:
         if not row.get('change'):
             continue
@@ -333,7 +365,7 @@ def apply(client, seller_id, rows):
             if live['quantity'] is not None:
                 # units sold in the minutes since the report are in neither number yet: NJ still
                 # counts them and the orders report was read before them, so they come off here
-                sold_since = max(0, row['amazon'] - live['quantity'])
+                sold_since = max(0, row['amazon'] - live['quantity']) if settled else 0
                 row['target'] = max(0, row['target'] - sold_since)
                 row['amazon'] = live['quantity']
                 row['change'] = row['target'] - live['quantity']
@@ -428,7 +460,7 @@ def email(result, now=None, held=None, preview=False):
             lead += f"<p><b>{_plural(len(failed), 'listing')} could not be updated</b> (listed at the bottom).</p>"
 
     def table(items, last_col):
-        cols = ['Amazon SKU', 'Listing', 'NJ has', 'Open orders', 'Held back', 'Amazon had', last_col, 'Note']
+        cols = ['Amazon SKU', 'Listing', 'NJ has', 'Amazon orders', 'Held back', 'Amazon had', last_col, 'Note']
         h = ''.join(f'<th style="{headr if c in cols[2:7] else head}">{e(c)}</th>' for c in cols)
         body = ''
         for x in items:
@@ -451,10 +483,21 @@ def email(result, now=None, held=None, preview=False):
     if failed and not (preview or held):
         parts.append('<p><b>Could not be updated</b> (Amazon still shows the old number):</p>')
         parts.append(table(failed, 'Should show'))
-    parts.append(f'<p style="font-size:12px{grey}">Each number is NJ stock, less FBM orders not shipped yet, less '
-                 'anything held back. Only FBM quantities change: no FBA listing, price or new listing.</p>')
+    counted = _counted_text(result.get('counted_at'))
+    parts.append(f'<p style="font-size:12px{grey}">Each number is what NJ had free at its last count{counted}, less '
+                 'Amazon orders that count does not show yet (not shipped, or placed after it), less anything '
+                 'held back. Only FBM quantities change: no FBA listing, price or new listing.</p>')
     return subject, ('<div style="font-family:Calibri,Arial,sans-serif;font-size:14px;color:#111827;max-width:1000px">'
                      + ''.join(parts) + '</div>')
+
+
+def _counted_text(stamp):
+    """' (Monday, December 21 at 10:07 PM)' for the email, '' when the time is unknown."""
+    try:
+        t = _ny(datetime.strptime(str(stamp)[:19], '%Y-%m-%dT%H:%M:%S').replace(tzinfo=timezone.utc))
+    except (TypeError, ValueError):
+        return ''
+    return f" ({t:%A, %B} {t.day} at {t.hour % 12 or 12}:{t.minute:02d} {'AM' if t.hour < 12 else 'PM'})"
 
 
 def _ny(dt):

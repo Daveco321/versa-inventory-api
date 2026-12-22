@@ -21662,6 +21662,29 @@ def _nj_dropbox_json(url, body, timeout=20):
     raise RuntimeError('Dropbox refused the token twice')
 
 
+def _nj_3pl_newest_entry():
+    """The Dropbox entry of the 3PL's newest VEGR_Inventory_<date>.xlsx (name, path, and
+    server_modified: when Dropbox got it). Raises when the folder cannot be listed or holds none."""
+    got = _nj_dropbox_json('https://api.dropboxapi.com/2/files/list_folder',
+                           {'path': NJ_3PL_DROPBOX_DIR, 'recursive': False, 'limit': 2000})
+    entries = list(got.get('entries') or [])
+    pages = 0
+    while got.get('has_more') and pages < 20:
+        pages += 1
+        got = _nj_dropbox_json('https://api.dropboxapi.com/2/files/list_folder/continue',
+                               {'cursor': got.get('cursor')})
+        entries.extend(got.get('entries') or [])
+    files = []
+    for e in entries:
+        m = _NJ_3PL_FILE_RE.match(str(e.get('name') or ''))
+        if e.get('.tag') == 'file' and m:
+            files.append((m.group(1), e))
+    if not files:
+        raise RuntimeError(f'no VEGR_Inventory_<date>.xlsx in {NJ_3PL_DROPBOX_DIR}')
+    files.sort(key=lambda x: x[0])
+    return files[-1][1]
+
+
 def _nj_3pl_pack_info(force=False):
     """(pack facts by SKU, file name, problem) from the 3PL's newest VEGR_Inventory_<date>.xlsx.
     Cached 3 hours per worker. A failed refresh keeps the last good copy and says so; with no
@@ -21672,24 +21695,7 @@ def _nj_3pl_pack_info(force=False):
     if not force and cached['info'] is not None and now - cached['at'] < _NJ_PACK_TTL:
         return cached['info'], cached['file'], None
     try:
-        got = _nj_dropbox_json('https://api.dropboxapi.com/2/files/list_folder',
-                               {'path': NJ_3PL_DROPBOX_DIR, 'recursive': False, 'limit': 2000})
-        entries = list(got.get('entries') or [])
-        pages = 0
-        while got.get('has_more') and pages < 20:
-            pages += 1
-            got = _nj_dropbox_json('https://api.dropboxapi.com/2/files/list_folder/continue',
-                                   {'cursor': got.get('cursor')})
-            entries.extend(got.get('entries') or [])
-        files = []
-        for e in entries:
-            m = _NJ_3PL_FILE_RE.match(str(e.get('name') or ''))
-            if e.get('.tag') == 'file' and m:
-                files.append((m.group(1), e))
-        if not files:
-            raise RuntimeError(f'no VEGR_Inventory_<date>.xlsx in {NJ_3PL_DROPBOX_DIR}')
-        files.sort(key=lambda x: x[0])
-        entry = files[-1][1]
+        entry = _nj_3pl_newest_entry()
         data = _dropbox_download_path(entry.get('path_lower') or entry.get('path_display'), timeout=60)
         if not data:
             raise RuntimeError(f"could not download {entry.get('name')}")
@@ -27351,12 +27357,30 @@ try:
         return out, ''
 
     def _amz_nj_stock():
-        """NJ units per SKU as the platform holds them now, and when the server last read the
-        inventory file, for the daily FBM stock update (Dec 22 2026). Every row with its own NJ
-        figure: landed NJ stock sits on the size rows, and FBM listings are sold by size."""
-        rows = [(str(r.get('sku') or ''), _amz_int(r.get('nj')))
-                for r in list(_inventory.get('items') or []) if str(r.get('sku') or '').strip()]
-        return {'rows': rows, 'synced_at': _inventory.get('last_sync')}
+        """NJ units per item for the daily FBM stock update (Dec 22 2026), straight from the NJ
+        warehouse's own nightly count: the newest VEGR_Inventory_<date>.xlsx in its Dropbox folder,
+        each item's Available (on hand less the warehouse's own open orders). 'synced_at' is when
+        that file reached Dropbox, so the agent knows how old the count is and which Amazon orders
+        came after it. The platform's NJ column is the same count one step later: the hourly
+        inventory file takes a new count up on weekday mornings only (audit of the first update,
+        Dec 22 2026), so the agent reads the count itself and never a copy that can be a day or a
+        weekend older while its own sync time looks fresh. A count that cannot be read comes back
+        as 'problem' and the agent then changes nothing."""
+        try:
+            entry = _nj_3pl_newest_entry()
+            data = _dropbox_download_path(entry.get('path_lower') or entry.get('path_display'), timeout=60)
+            if not data:
+                raise RuntimeError(f"could not download {entry.get('name')}")
+            info = nj_line_sheet.parse_3pl_workbook(data)
+            if not info:
+                raise RuntimeError(f"{entry.get('name')} has no item rows")
+            if not any('available' in rec for rec in info.values()):
+                raise RuntimeError(f"{entry.get('name')} has no Available column")
+        except Exception as e:
+            print(f'  [Amazon] FBM update: NJ count not read: {e}', flush=True)
+            return {'rows': [], 'synced_at': None, 'problem': str(e)[:200]}
+        rows = [(item, _amz_int(rec.get('available'))) for item, rec in info.items()]
+        return {'rows': rows, 'synced_at': entry.get('server_modified'), 'file': entry.get('name')}
 
     _amazon_agent = _amz.Agent({'client': _amz_client, 'store_get': _amz_get, 'store_put': _amz_put,
                                 'stock_rows': _amz_stock_rows, 'prepack_resolver': _amz_prepack_resolver,

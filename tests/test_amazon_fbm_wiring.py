@@ -101,18 +101,55 @@ class FbmRouteTests(unittest.TestCase):
         finally:
             a.AUTH_MODE = saved
 
-    def test_the_agent_gets_every_rows_own_nj_figure(self):
-        self.a._inventory = {'items': [{'sku': 'AMZZSU901SLS-M-FBA', 'nj': 6, 'tr': 300},
-                                       {'sku': 'AMZZSU901SLS', 'nj': 0, 'tr': 720},
-                                       {'sku': 'AMZZSU902SLP-14-32', 'nj': '22'},
-                                       {'sku': 'AMZZSU903SLS-L', 'nj': -3}, {'sku': 'AMZZSU904SLS-L'}, {'sku': ' '}],
-                             'last_sync': '2026-12-23T15:02:00.123456Z'}
-        got = self.a._amz_nj_stock()
-        self.assertEqual('2026-12-23T15:02:00.123456Z', got['synced_at'])
-        self.assertEqual([('AMZZSU901SLS-M-FBA', 6), ('AMZZSU901SLS', 0), ('AMZZSU902SLP-14-32', 22),
-                          ('AMZZSU903SLS-L', -3), ('AMZZSU904SLS-L', 0)], got['rows'])
-        self.a._inventory = {'items': [], 'last_sync': None}
-        self.assertEqual({'rows': [], 'synced_at': None}, self.a._amz_nj_stock())
+    def _count_file(self, header, rows):
+        import io
+        import openpyxl
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(header)
+        for r in rows:
+            ws.append(r)
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+
+    def test_the_agent_gets_the_nj_warehouses_own_newest_count(self):
+        a = self.a
+        saved = {n: getattr(a, n) for n in ('_nj_dropbox_json', '_dropbox_download_path')}
+        asked = []
+        entries = [{'.tag': 'file', 'name': 'VEGR_Inventory_2026-12-21.xlsx', 'path_lower': '/x/old.xlsx',
+                    'server_modified': '2026-12-22T03:07:10Z'},
+                   {'.tag': 'file', 'name': 'VEGR_Inventory_2026-12-22.xlsx', 'path_lower': '/x/new.xlsx',
+                    'server_modified': '2026-12-23T03:07:10Z'},
+                   {'.tag': 'file', 'name': 'notes.xlsx', 'path_lower': '/x/notes.xlsx'},
+                   {'.tag': 'folder', 'name': 'VEGR_Inventory_2026-12-30.xlsx'}]
+        head = ['Item', 'Style', 'Alt Item 1', 'Default Cfg', 'On Hand', 'On Hold', 'Open Order Units', 'Available']
+        data = self._count_file(head, [['AMZZSU901SLS-M-FBA', 'AMZZSU901SLS', '', 36, 9, 0, 3, 6],
+                                       ['AMZZSU902SLP 15-15.5 32', 'AMZZSU902SLP', '', 18, 22, 0, 0, 22],
+                                       ['AMZZSU903SLS-L', 'AMZZSU903SLS', '', 36, 0, 0, 2, -2],
+                                       ['AMZZSU904SLS-L', 'AMZZSU904SLS', '', 36, 1, 0, 0, None], [None] * 8])
+        try:
+            a._nj_dropbox_json = lambda url, body, timeout=20: {'entries': entries, 'has_more': False}
+            a._dropbox_download_path = lambda path, timeout=60: (asked.append(path), data)[1]
+            got = a._amz_nj_stock()
+            self.assertEqual(['/x/new.xlsx'], asked)                      # the newest count, by its date
+            self.assertEqual(('2026-12-23T03:07:10Z', 'VEGR_Inventory_2026-12-22.xlsx'),
+                             (got['synced_at'], got['file']))             # when the warehouse counted
+            self.assertEqual([('AMZZSU901SLS-M-FBA', 6), ('AMZZSU902SLP 15-15.5 32', 22), ('AMZZSU903SLS-L', -2),
+                              ('AMZZSU904SLS-L', 0)], got['rows'])        # what it has free, not what is on hand
+            self.assertNotIn('problem', got)
+            # a count that cannot be read is a problem, never an older number
+            a._dropbox_download_path = lambda path, timeout=60: None
+            bad = a._amz_nj_stock()
+            self.assertEqual(([], None), (bad['rows'], bad['synced_at']))
+            self.assertIn('could not download', bad['problem'])
+            a._dropbox_download_path = lambda path, timeout=60: self._count_file(head[:5], [['AMZZSU901SLS-M-FBA', '', '', 36, 9]])
+            self.assertIn('no Available column', a._amz_nj_stock()['problem'])
+            a._nj_dropbox_json = lambda url, body, timeout=20: {'entries': [], 'has_more': False}
+            self.assertIn('no VEGR_Inventory', a._amz_nj_stock()['problem'])
+        finally:
+            for n, v in saved.items():
+                setattr(a, n, v)
 
 
 if __name__ == '__main__':
