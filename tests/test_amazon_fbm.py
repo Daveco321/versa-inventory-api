@@ -375,7 +375,10 @@ class ClientTests(unittest.TestCase):
                              {'code': '90220', 'message': 'Product type is wrong', 'severity': 'ERROR'}]})])
         self.assertEqual('VALID', c.set_listing_quantity(SELLER, 'X', 'SHIRT', 3, preview=True)['status'])
         self.assertEqual('VALIDATION_PREVIEW', self.sent[-1][2]['params']['mode'])
+        # Amazon refuses `merge` in a validation, so the test patch is a `replace` (nothing is saved)
+        self.assertEqual(['replace'], [p['op'] for p in self.sent[-1][2]['json']['patches']])
         bad = c.set_listing_quantity(SELLER, 'X', '', 3)
+        self.assertEqual(['merge'], [p['op'] for p in self.sent[-1][2]['json']['patches']])   # a real update merges
         self.assertEqual(('INVALID', ['Product type is wrong']), (bad['status'], bad['errors']))
         self.assertEqual('PRODUCT', self.sent[-1][2]['json']['productType'])
         self.assertNotIn('mode', self.sent[-1][2]['params'])

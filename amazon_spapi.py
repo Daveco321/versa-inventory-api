@@ -391,7 +391,10 @@ class SpApiClient:
         """Set the merchant-fulfilled (FBM) quantity of one existing listing, and nothing else on
         it: Amazon's `merge` patch changes the quantity and keeps the handling time and restock
         date the listing has. preview: Amazon only validates and saves nothing (it then answers
-        VALID, never ACCEPTED). Returns {'status', 'submission_id', 'errors', 'warnings'}."""
+        VALID, never ACCEPTED). Amazon refuses `merge` in a validation ("Merge operation is not
+        allowed for VALIDATION_PREVIEW requests", Dec 22 2026), so a preview sends `replace`:
+        nothing is saved in that mode, so nothing on the listing can be replaced by it.
+        Returns {'status', 'submission_id', 'errors', 'warnings'}."""
         quantity = int(quantity)
         if quantity < 0:
             raise ValueError('a quantity cannot be negative')
@@ -399,7 +402,8 @@ class SpApiClient:
         if preview:
             params['mode'] = 'VALIDATION_PREVIEW'
         body = {'productType': str(product_type or '') or 'PRODUCT',
-                'patches': [{'op': 'merge', 'path': '/attributes/fulfillment_availability',
+                'patches': [{'op': 'replace' if preview else 'merge',
+                             'path': '/attributes/fulfillment_availability',
                              'value': [{'fulfillment_channel_code': MERCHANT_CHANNEL, 'quantity': quantity}]}]}
         res = self.call('PATCH', f'/listings/2021-08-01/items/{_seg(seller_id)}/{_seg(sku)}', 'patchListingsItem',
                         params=params, body=body)
