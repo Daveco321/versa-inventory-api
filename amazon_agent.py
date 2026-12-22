@@ -36,6 +36,8 @@ deps (a dict, so the server and the tests wire different things):
     send_email(to, subject, html, attachments, cc=None) -> (ok, detail)
     pull(client)         optional, default amazon_sync.pull
     inbound              optional, default the amazon_inbound module (tests pass a fake)
+    nj_stock()           {'rows': [(SKU, NJ units)], 'synced_at'}: the platform's NJ stock, for the daily
+                         FBM stock update (fbm_update, Dec 22 2026; the rules are in amazon_fbm.py)
 
 Every email to David is copied to the watchers (his Amazon assistant). The Transcal email uses the
 office's own wording, carries ONE pick ticket for the whole shipment (both Amazon plans, Dec 14
@@ -52,6 +54,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
+import amazon_fbm as FB
 import amazon_finance as F
 import amazon_inbound as _inbound_module
 import amazon_pick_ticket as T
@@ -95,6 +98,11 @@ DEFAULT_SETTINGS = {
     'profit_daily': False,       # the daily profit email (Dec 3 2026): on once David has seen a preview
     'profit_to': [],             # who gets it; nobody is copied (the watchers do not see profit)
     'profit_hour': 11,           # from 11am New York, every day, for yesterday only (Pacific, like Seller Central)
+    'seller_id': '',             # Amazon's merchant token: a listing cannot be changed without it. Kept here
+                                 # (encrypted), never in code
+    'fbm_daily': False,          # the daily FBM stock update from NJ (Dec 22 2026): on once David has seen a preview
+    'fbm_hour': 10,              # from 10am New York, every day of the week
+    'fbm_rules': {},             # overrides for amazon_fbm.DEFAULTS
 }
 SALES_MONTHS = 'sales_months'    # {'months': {'YYYY-MM': {seller SKU: units}}, 'fetched': {'YYYY-MM': iso}}
 ASIN_PARENTS = 'asin_parents'    # {ASIN: parent ASIN, '' for a standalone listing}
@@ -102,6 +110,7 @@ PRODUCTION_PREVIEW = 'production_preview'   # the last dry run of the production
 MONTH_REPORT = 'month_report'    # the last monthly Amazon report built (David's MRP tab, from Amazon's own data)
 PROFIT_PREVIEW = 'profit_preview'   # the last daily profit email built (html and totals), for an admin's look
 FEE_PREVIEW = 'fee_preview'      # Amazon's fee preview per FBA SKU, kept a day ({'at', 'fees'})
+FBM_LAST = 'fbm_last'            # the last FBM stock update or its preview: every FBM listing, NJ's number and Amazon's
 
 # A reply's first line is a YES or a NO only when every word on it says so (Dec 2 2026 audit: "Ok
 # let me check first", "Send me the SKU list" and "OK, cancel it" each confirmed a
@@ -277,6 +286,8 @@ class Agent:
                 'last_run': st.get('last_run'),
                 'transcal_follow_up': bool(s.get('transcal_follow_up', True)),
                 'transcal_emails': follow[:20],
+                'fbm': dict({k: (st.get('fbm') or {}).get(k) for k in ('day', 'at', 'tried')},
+                            daily=bool(s.get('fbm_daily')), seller_id_set=bool(s.get('seller_id'))),
                 'recent': st['log'][-15:]}
 
     @staticmethod
@@ -1150,6 +1161,118 @@ class Agent:
         """The last dry run of the production check, from the store (any worker, any restart)."""
         return self.d['store_get'](PRODUCTION_PREVIEW) or {'status': 'none'}
 
+    # ── the daily FBM stock update from NJ (Dec 22 2026) ──
+    def fbm_due(self, now=None):
+        """True once a day, every day of the week, from the set hour (New York) until 8pm: when the
+        update is on, the agent is not paused, today's has not run and the last try is an hour old."""
+        now = _now(now)
+        s = self.settings()
+        if not s.get('fbm_daily') or s.get('paused') or not s.get('seller_id'):
+            return False
+        t = _ny(now)
+        if not int(s.get('fbm_hour') or 10) <= t.hour < 20:
+            return False
+        last = self._state().get('fbm') or {}
+        if last.get('day') == t.date().isoformat():
+            return False
+        return not (last.get('tried') and now - _parse(last['tried']) < timedelta(hours=1))
+
+    def fbm_update(self, now=None, dry_run=False, force=False):
+        """Match every FBM listing's quantity on Amazon to what NJ holds (David, Dec 22 2026: "updates
+        my Amazon FBM inventory every single day with the most updated inventory in NJ"; "theres no
+        brand exclusion, only update what we have listed on Amazon now"). amazon_fbm.py has the rules.
+        Quantities only, FBM only, existing listings only. dry_run: Amazon is read, the write path is
+        proved without saving anything, and what would change is kept for GET /admin/amazon/fbm/last;
+        nobody is emailed. A real update writes nothing while the NJ stock or Amazon's reports look
+        wrong: David is told once that day and it tries again within the hour. force (an admin): the
+        update runs anyway, and again the same day. David and the watchers get one email listing every
+        listing changed; a day with nothing to change sends nothing."""
+        now = _now(now)
+        client = self.d['client']()
+        if client is None:
+            return {'status': 'waiting', 'detail': 'Amazon has not approved the connection yet'}
+        s = self.settings()
+        rules = FB.rules_of(s.get('fbm_rules'))
+        seller = str(s.get('seller_id') or '').strip()
+        today = _ny(now).date().isoformat()
+        if not dry_run:
+            if s.get('paused'):
+                return {'status': 'paused', 'detail': 'the agent is paused, so nothing was changed at Amazon'}
+            if not seller:
+                return {'status': 'error', 'detail': 'the seller id is not set, so no listing can be changed'}
+        with self._exclusive(600):
+            st = self._state()
+            last = dict(st.get('fbm') or {})
+            if not dry_run and not force and last.get('day') == today:
+                return {'status': 'already_done', 'detail': f"today's update ran at {last.get('at')}"}
+            if not dry_run:
+                st.setdefault('fbm', {})['tried'] = _iso(now)
+            self._log(st, now, 'fbm_started', 'dry run' if dry_run else 'to update Amazon')
+            self._save(st)
+        stock = (self.d.get('nj_stock') or (lambda: {}))() or {}
+        listings, open_by, problems = self.d.get('fbm_read', FB.read_amazon)(client, now, rules['order_days'])
+        result = FB.plan(listings, FB.nj_index(stock.get('rows') or []), open_by, rules)
+        held = FB.hold_reasons(result, stock, last, rules, now, problems)
+        out = {'status': 'dry_run', 'at': _iso(now), 'day': today, 'counts': result['counts'],
+               'nj_units': result['nj_units'], 'nj_read_at': stock.get('synced_at'), 'held_for': held,
+               'problems': problems[:10]}
+        if dry_run:
+            out['access'] = FB.check_access(client, seller, result['rows'])
+            subject, html = FB.email(result, now, preview=True)
+            self.d['store_put'](FBM_LAST, dict(out, subject=subject, html=html, rows=result['rows']))
+            with self._exclusive(600):
+                st = self._state()
+                c = result['counts']
+                self._log(st, now, 'fbm_preview', f"{c['raise'] + c['lower']} of {c['listings']} would change")
+                self._save(st)
+            return dict(out, subject=subject)
+        if held and not force:
+            subject, html = FB.email(result, now, held=held)
+            self.d['store_put'](FBM_LAST, dict(out, status='held', subject=subject, html=html, rows=result['rows']))
+            with self._exclusive(600):
+                st = self._state()
+                fb = st.setdefault('fbm', {})
+                tell = fb.get('held_told') != today
+                fb['held_told'] = today
+                self._log(st, now, 'fbm_held', '; '.join(held[:3]))
+                self._save(st)
+            if tell and s.get('david'):
+                self._notify(s, s['david'], subject, html)
+            return dict(out, status='held', detail='; '.join(held[:3]))
+        FB.apply(client, seller, result['rows'])
+        result['counts'] = FB.counts(result['rows'])
+        done = [x for x in result['rows'] if x.get('result') == 'set']
+        failed = [x for x in result['rows'] if x.get('result') == 'failed']
+        status = 'updated' if not failed else ('partly_updated' if done else 'failed')
+        subject, html = FB.email(result, now)
+        out = dict(out, status=status, counts=result['counts'], subject=subject)
+        self.d['store_put'](FBM_LAST, dict(out, html=html, rows=result['rows']))
+        with self._exclusive(600):
+            st = self._state()
+            fb = st.setdefault('fbm', {})
+            fb['tried'] = _iso(now)
+            # a listing Amazon would not take is tried again within the hour, three times a day at most
+            fb['fails'] = (int(fb.get('fails') or 0) + 1 if fb.get('fail_day') == today else 1) if failed else 0
+            fb['fail_day'] = today if failed else None
+            if not failed or fb['fails'] >= 3:
+                fb.update({'day': today, 'at': _iso(now), 'nj_units': result['nj_units']})
+            tell = bool(done) or bool(failed and fb.get('fail_told') != today)
+            if failed:
+                fb['fail_told'] = today
+            self._log(st, now, 'fbm_updated', f"{len(done)} set, {len(failed)} failed, "
+                                              f"{result['counts']['listings']} FBM listings")
+            self._save(st)
+        if tell and s.get('david'):
+            ok, detail = self._notify(s, s['david'], subject, html)
+            out['emailed'] = bool(ok)
+            if not ok:
+                out['email_error'] = str(detail)[:200]
+        return out
+
+    def fbm_last(self):
+        """The last FBM stock update or preview, from the store (any worker, any restart)."""
+        return self.d['store_get'](FBM_LAST) or {'status': 'none'}
+
     def _best_months(self, now):
         """{seller SKU: units in its best month of the last 3 full months}, from the monthly sales the
         production check keeps (encrypted, in the store), so the shipment planner judges a size nearly
@@ -1918,6 +2041,8 @@ def _typed_setting(key, value, default):
     if key == 'david':
         v = str(value or '').strip().lower()
         return v if _EMAIL.match(v) else default
+    if key == 'seller_id':
+        return str(value or '').strip()
     return value
 
 

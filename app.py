@@ -12719,7 +12719,9 @@ _AUTHZ_MACHINE_EXTRA = {'/export-apo-brandcolor', '/apo-dollar-summary', '/expor
                         # the last monthly Amazon report built (Dec 2 2026; read-only)
                         '/admin/amazon/month-report/last',
                         # the last daily profit email built (Dec 3 2026; read-only)
-                        '/admin/amazon/profit/last'}
+                        '/admin/amazon/profit/last',
+                        # the last FBM stock update or its preview (Dec 22 2026; read-only)
+                        '/admin/amazon/fbm/last'}
 # POST endpoints a customer catalog page legitimately uses (Excel/PDF exports
 # of the already-scoped data the page holds). Anonymous access still requires
 # a valid catalog_slug, like the reads.
@@ -13542,6 +13544,9 @@ def authz_gate():
                                              '/admin/amazon/month-report',
                                              # the daily profit email on demand (Dec 3 2026)
                                              '/admin/amazon/profit',
+                                             # the FBM stock update from NJ on demand; a
+                                             # preview unless asked (Dec 22 2026)
+                                             '/admin/amazon/fbm',
                                              # ATS Rack Report: the last report's rack list comes
                                              # in the body; nothing is written here (Dec 22 2026)
                                              '/export-ats-racks'):
@@ -27271,6 +27276,14 @@ try:
                 out[b] = round(v, 4)
         return out, ''
 
+    def _amz_nj_stock():
+        """NJ units per SKU as the platform holds them now, and when the server last read the
+        inventory file, for the daily FBM stock update (Dec 22 2026). Every row with its own NJ
+        figure: landed NJ stock sits on the size rows, and FBM listings are sold by size."""
+        rows = [(str(r.get('sku') or ''), _amz_int(r.get('nj')))
+                for r in list(_inventory.get('items') or []) if str(r.get('sku') or '').strip()]
+        return {'rows': rows, 'synced_at': _inventory.get('last_sync')}
+
     _amazon_agent = _amz.Agent({'client': _amz_client, 'store_get': _amz_get, 'store_put': _amz_put,
                                 'stock_rows': _amz_stock_rows, 'prepack_resolver': _amz_prepack_resolver,
                                 'meta_for': _amz_meta_for, 'send_email': _amz_send,
@@ -27284,7 +27297,9 @@ try:
                                 # the production sheet's swatches (Dec 2 2026)
                                 'photos_for': _amz_photos_for,
                                 # the daily profit email's cost of goods (Dec 3 2026)
-                                'unit_costs': _amz_unit_costs})
+                                'unit_costs': _amz_unit_costs,
+                                # NJ stock by SKU for the daily FBM stock update (Dec 22 2026)
+                                'nj_stock': _amz_nj_stock})
     # The Amazon mailbox rides email_agent.add_mailbox (the same hand-off the invoice mailbox
     # uses): the webhook checks Resend's signature, the claim stops a second delivery, and the
     # reply is read on a background thread so Resend gets its 200 at once.
@@ -27416,6 +27431,27 @@ try:
                 _amz_job['last'] = {'profit': True, 'dry_run': dry_run, 'error': f'{type(e).__name__}: {e}'[:400]}
                 print(f'[Amazon] profit email failed: {type(e).__name__}: {e}', flush=True)
         _amz_job['thread'] = threading.Thread(target=work, daemon=True, name='amazon-agent-profit')
+        _amz_job['thread'].start()
+        return True
+
+    def _amz_start_fbm(dry_run, force=False):
+        """The FBM stock update in the background (Amazon takes a few minutes to build its two
+        reports). A dry run reads everything, writes nothing and keeps what would change for
+        GET /admin/amazon/fbm/last."""
+        if _amz_job['thread'] is not None and _amz_job['thread'].is_alive():
+            return False
+
+        def work():
+            try:
+                res = _amazon_agent.fbm_update(dry_run=dry_run, force=force)
+                _amz_job['last'] = {'fbm': True, 'dry_run': dry_run,
+                                    'result': {k: res.get(k) for k in ('status', 'day', 'detail', 'counts', 'held_for',
+                                                                       'problems', 'access', 'subject', 'emailed')},
+                                    'at': datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')}
+            except Exception as e:
+                _amz_job['last'] = {'fbm': True, 'dry_run': dry_run, 'error': f'{type(e).__name__}: {e}'[:400]}
+                print(f'[Amazon] FBM stock update failed: {type(e).__name__}: {e}', flush=True)
+        _amz_job['thread'] = threading.Thread(target=work, daemon=True, name='amazon-agent-fbm')
         _amz_job['thread'].start()
         return True
 
@@ -27599,6 +27635,36 @@ try:
         except Exception as e:
             return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
 
+    @app.route('/admin/amazon/fbm', methods=['POST', 'OPTIONS'])
+    def admin_amazon_fbm():
+        """The FBM stock update from NJ (Dec 22 2026) on demand, in the background: {"dry_run": true,
+        "force": false}. A dry run (the default) is a preview: Amazon and NJ are read, nothing is
+        written and nobody is emailed. With "dry_run": false it changes the FBM quantities on Amazon;
+        force runs it although it already ran today, or although the check on the NJ stock held it."""
+        if request.method == 'OPTIONS':
+            return '', 204
+        if not _amz_allowed(admin=True):
+            return jsonify({'error': 'not allowed'}), 403
+        body = request.get_json(silent=True) or {}
+        dry = body.get('dry_run', True) is not False
+        force = body.get('force') is True and not dry
+        if not _amz_start_fbm(dry, force=force):
+            return jsonify({'ok': False, 'detail': 'a run is already going'}), 409
+        return jsonify({'ok': True, 'started': True, 'dry_run': dry, 'force': force}), 202
+
+    @app.route('/admin/amazon/fbm/last', methods=['GET', 'OPTIONS'])
+    def admin_amazon_fbm_last():
+        """The last FBM stock update or preview: every FBM listing with NJ's number, Amazon's number
+        and what it was set to. Read-only."""
+        if request.method == 'OPTIONS':
+            return '', 204
+        if not _amz_allowed():
+            return jsonify({'error': 'not allowed'}), 403
+        try:
+            return jsonify(_amazon_agent.fbm_last())
+        except Exception as e:
+            return jsonify({'ok': False, 'error': f'{type(e).__name__}: {e}'[:300]}), 503
+
     @app.route('/admin/amazon/leftovers', methods=['POST', 'OPTIONS'])
     def admin_amazon_leftovers():
         """Set up again, for David's YES, the leftover shipment of a sent proposal whose leftover
@@ -27683,6 +27749,9 @@ try:
                     # the daily profit email, every morning New York (Dec 3 2026)
                     elif _amazon_agent.profit_due() and _amz_start_profit(False):
                         print('[Amazon] daily profit email started', flush=True)
+                    # the daily FBM stock update from NJ, every morning New York (Dec 22 2026)
+                    elif _amazon_agent.fbm_due() and _amz_start_fbm(False):
+                        print('[Amazon] daily FBM stock update started', flush=True)
             except Exception as e:
                 print(f'[Amazon] follow-ups: {type(e).__name__}: {e}', flush=True)
 

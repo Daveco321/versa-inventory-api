@@ -14,6 +14,8 @@ Inbound v2024-03-20) and listing writes come later and reuse call().
         inventory_summaries()                             every FBA inventory row, all pages
         run_report(report_type, start, end)               create, poll, download: bytes | None
         catalog_items(asins)                              title, brand, color, size, parent ASIN
+        listing(seller_id, sku)                           one listing's product type and FBM quantity
+        set_listing_quantity(seller_id, sku, type, qty)   the FBM quantity of an existing listing, nothing else
     parse_tsv(bytes)            flat-file report bytes -> list of dicts (BOM and cp1252 safe)
 
 SECRETS: the client id, client secret and refresh token come from SPAPI_LWA_CLIENT_ID,
@@ -64,7 +66,10 @@ RATE_LIMITS = {
     'searchCatalogItems': (2.0, 2),
     'getOrderMetrics': (0.5, 15),
     'listFinancialEvents': (0.5, 30),     # the daily profit email (Dec 3 2026)
+    'getListingsItem': (5.0, 10),         # the daily FBM stock update (Dec 22 2026)
+    'patchListingsItem': (5.0, 5),
 }
+MERCHANT_CHANNEL = 'DEFAULT'              # Amazon's fulfillment channel code for stock the seller ships itself (FBM)
 DEFAULT_RATE = (1.0, 1)
 RETRY_STATUSES = (429, 500, 502, 503, 504)
 CATALOG_BATCH = 20                        # searchCatalogItems takes at most 20 identifiers
@@ -358,6 +363,52 @@ class SpApiClient:
                 if asin:
                     out[asin] = _catalog_row(item, mp)
         return out
+
+    # ── listings: the merchant-fulfilled (FBM) quantity only (Dec 22 2026) ──
+    def listing(self, seller_id, sku):
+        """One listing as Amazon holds it now: {'product_type', 'asin', 'status', 'quantity'}.
+        quantity is the merchant-fulfilled (FBM) quantity, None when the listing has none.
+        seller_id: Amazon's merchant token, from the agent's encrypted settings (never in code)."""
+        mp = self.config.marketplace_id
+        body = self.call('GET', f'/listings/2021-08-01/items/{_seg(seller_id)}/{_seg(sku)}', 'getListingsItem',
+                         params={'marketplaceIds': mp, 'includedData': 'summaries,fulfillmentAvailability'})
+        summary = {}
+        for s in body.get('summaries') or []:
+            if s.get('marketplaceId') in (None, mp):
+                summary = s
+                break
+        quantity = None
+        for f in body.get('fulfillmentAvailability') or []:
+            if str(f.get('fulfillmentChannelCode') or '').upper() == MERCHANT_CHANNEL:
+                try:
+                    quantity = int(f.get('quantity') or 0)
+                except (TypeError, ValueError):
+                    quantity = 0
+        return {'product_type': str(summary.get('productType') or ''), 'asin': str(summary.get('asin') or ''),
+                'status': [str(x) for x in summary.get('status') or []], 'quantity': quantity}
+
+    def set_listing_quantity(self, seller_id, sku, product_type, quantity, preview=False):
+        """Set the merchant-fulfilled (FBM) quantity of one existing listing, and nothing else on
+        it: Amazon's `merge` patch changes the quantity and keeps the handling time and restock
+        date the listing has. preview: Amazon only validates and saves nothing (it then answers
+        VALID, never ACCEPTED). Returns {'status', 'submission_id', 'errors', 'warnings'}."""
+        quantity = int(quantity)
+        if quantity < 0:
+            raise ValueError('a quantity cannot be negative')
+        params = {'marketplaceIds': self.config.marketplace_id, 'issueLocale': 'en_US'}
+        if preview:
+            params['mode'] = 'VALIDATION_PREVIEW'
+        body = {'productType': str(product_type or '') or 'PRODUCT',
+                'patches': [{'op': 'merge', 'path': '/attributes/fulfillment_availability',
+                             'value': [{'fulfillment_channel_code': MERCHANT_CHANNEL, 'quantity': quantity}]}]}
+        res = self.call('PATCH', f'/listings/2021-08-01/items/{_seg(seller_id)}/{_seg(sku)}', 'patchListingsItem',
+                        params=params, body=body)
+        errors, warnings = [], []
+        for issue in res.get('issues') or []:
+            text = str(issue.get('message') or issue.get('code') or '').strip()[:200]
+            (errors if str(issue.get('severity') or '').upper() == 'ERROR' else warnings).append(text)
+        return {'status': str(res.get('status') or '').upper(), 'submission_id': str(res.get('submissionId') or ''),
+                'errors': errors, 'warnings': warnings}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
