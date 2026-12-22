@@ -8495,6 +8495,188 @@ def export_tjx_ats():
         return jsonify({'error': str(e), 'trace': traceback.format_exc()}), 500
 
 
+# ── ATS Rack Report (Monday email, David Dec 22 2026) ───────────────────────
+# What belongs on the team's two sample racks: every style with 35 or more units of
+# warehouse ATS (Warehouse rack) or of ATS on production (Overseas rack, with each
+# delivery's ex-factory and arrival-to-warehouse dates), and what was added to or fell off
+# each rack since the last report. The numbers are the customer catalog's own: the same
+# anonymous feeds and routing the TJMAXX ATS email reads (no NJ or ABFI stock, no lots
+# landing there, no Amazon styles, no by-size rows), for every brand and customer prefix.
+# This API keeps no history: the caller (open-orders-api's 'atsRacks' report) posts the
+# rack list its last report saved and stores the new one after its email goes out.
+_ATS_RACKS_THUMB_PX = int(os.environ.get('ATS_RACKS_THUMB_PX', '230'))
+_ATS_RACKS_THUMB_Q = int(os.environ.get('ATS_RACKS_THUMB_Q', '70'))
+_ATS_RACKS_THUMB_TTL = 1800
+_ATS_RACKS_THUMB_MAX = 5000
+_ats_racks_thumbs = {}
+_ats_racks_thumb_lock = threading.Lock()
+
+
+def _ats_racks_builder(now=None):
+    """(TjxAtsBuilder over every brand, orders_ok, now): the TJMAXX ATS feeds, unfiltered."""
+    from tjx_ats import TjxAtsBuilder
+    from tjx_display import TjxDisplay
+    if now is None:
+        from zoneinfo import ZoneInfo
+        now = datetime.now(ZoneInfo('America/New_York')).replace(tzinfo=None)
+    inventory = _tjx_catalog_feed('/inventory', 'inventory')
+    production = _tjx_catalog_feed('/production', 'production')
+    if not inventory or not production:
+        raise RuntimeError('inventory or style ledger feed is empty')
+    orders, orders_ok = _fetch_all_open_orders()
+    if not orders:
+        raise RuntimeError('open orders unavailable, smart routing cannot run')
+    display = TjxDisplay(_tjx_catalog_feed('/overrides', 'overrides', lite='1'), _apo_color_map(),
+                         _tjx_catalog_feed('/banner-rules', 'rules'), catalog_customers=[])
+    b = TjxAtsBuilder(inventory, production,
+                      _tjx_catalog_feed('/apo', 'apo'),
+                      _tjx_catalog_feed('/allocations', 'allocations'),
+                      _tjx_catalog_feed('/manual-allocations', 'allocations'),
+                      _tjx_catalog_feed('/deduction-assignments', 'assignments'),
+                      _tjx_catalog_feed('/suppression-overrides', 'overrides'),
+                      orders, display, now)
+    return b, bool(orders_ok), now
+
+
+def build_ats_racks(baseline=None, now=None):
+    """-> the report's data: racks (every card), changes against `baseline` (the snapshot the
+    last report saved, or None), the by-brand summary and the snapshot to save for next time.
+    Raises when a feed the routing needs is unavailable (the email then retries)."""
+    import ats_racks
+    b, orders_ok, now = _ats_racks_builder(now)
+    racks = ats_racks.build_racks(b, _is_sized_sku)
+    # Belt and braces: the feeds are already the customer view.
+    for rack in ('warehouse', 'overseas'):
+        racks[rack] = [c for c in racks[rack] if not _is_amazon_style(c['sku'])]
+    if not racks['warehouse'] and not racks['overseas']:
+        raise RuntimeError('no style with ATS: the feeds look empty')
+    has_base = ats_racks.valid_snapshot(baseline)
+    changes = ats_racks.diff(baseline if has_base else None, racks, brand_sort=b.display.brand_sort_key)
+    day = now.date().isoformat()
+    as_of = now.isoformat(timespec='seconds')
+    return {'asOf': as_of, 'day': day, 'ordersFresh': orders_ok, 'min_units': ats_racks.MIN_UNITS,
+            'has_baseline': has_base, 'baseline_day': (baseline or {}).get('day') if has_base else None,
+            'racks': racks, 'changes': changes, 'summary': ats_racks.summarize(racks, changes),
+            'snapshot': ats_racks.snapshot(racks, day, as_of)}
+
+
+def _ats_racks_photo(sku, brand):
+    """A card-size JPEG of the style's photo (the deck's own photo source), cached a while
+    so a retry or a preview right after a build does not decode 1,900 photos again."""
+    key = (sku, str(brand or ''))
+    now = time.time()
+    with _ats_racks_thumb_lock:
+        hit = _ats_racks_thumbs.get(key)
+    if hit and now - hit[0] < (_ATS_RACKS_THUMB_TTL if hit[1] else _PRES_PHOTO_MISS_TTL):
+        return hit[1]
+    data = None
+    try:
+        raw = _pres_photo_raw(sku, brand)
+        if raw:
+            data = _off_loop(_pres_photo_shrink, raw, _ATS_RACKS_THUMB_PX, _ATS_RACKS_THUMB_Q)
+    except Exception:
+        data = None
+    with _ats_racks_thumb_lock:
+        if len(_ats_racks_thumbs) >= _ATS_RACKS_THUMB_MAX:
+            for k in sorted(_ats_racks_thumbs, key=lambda k: _ats_racks_thumbs[k][0])[:500]:
+                _ats_racks_thumbs.pop(k, None)
+        _ats_racks_thumbs[key] = (now, data)
+    return data
+
+
+def _ats_racks_label(iso, with_time=False):
+    """'Dec 22, 2026' (or '... 2:40 PM ET') from ISO text; '' when unreadable."""
+    try:
+        dt_ = datetime.fromisoformat(str(iso))
+    except Exception:
+        return ''
+    out = f'{dt_:%b} {dt_.day}, {dt_.year}'
+    if with_time:
+        out += ' ' + dt_.strftime('%I:%M %p').lstrip('0') + ' ET'
+    return out
+
+
+def render_ats_racks_pdf(res):
+    """(pdf bytes, pages, photos found, photos missing) for build_ats_racks' result."""
+    import ats_racks_pdf
+    cards = []
+    for rack in ('warehouse', 'overseas'):
+        for kind in ('added', 'removed'):
+            cards += ((res['changes'].get(rack) or {}).get(kind) or [])
+        cards += res['racks'][rack]
+    want, seen = [], set()
+    for c in cards:
+        k = (c['sku'], c.get('brand') or '')
+        if k not in seen:
+            seen.add(k)
+            want.append(k)
+    got = _pres_parallel(lambda k: _ats_racks_photo(k[0], k[1]), want)
+    store = dict(zip(want, got))
+    logos = {}
+
+    def logo(key):
+        if key not in logos:
+            try:
+                logos[key] = _pres_logo_png(key)
+            except Exception:
+                logos[key] = None
+        return logos[key]
+
+    def tick():
+        try:
+            import gevent
+            gevent.sleep(0)      # let the worker answer other requests between pages
+        except Exception:
+            pass
+    report = {'date_label': _ats_racks_label(res['asOf']), 'as_of_label': _ats_racks_label(res['asOf'], True),
+              'since_label': _ats_racks_label(res.get('baseline_day')) if res.get('has_baseline') else '',
+              'min_units': res['min_units'], 'racks': res['racks'], 'changes': res['changes'],
+              'summary': res['summary'], 'has_baseline': res.get('has_baseline')}
+    pdf, pages = ats_racks_pdf.render(report, lambda sku, brand: store.get((sku, brand)), logo=logo, tick=tick)
+    found = sum(1 for v in store.values() if v)
+    return pdf, pages, found, len(store) - found
+
+
+@app.route('/export-ats-racks', methods=['GET', 'POST', 'OPTIONS'])
+def export_ats_racks():
+    """The ATS Rack Report (machine key or staff).
+    GET  ?format=summary (default): the by-brand summary, no changes (nothing to compare with);
+         ?format=json adds every card.
+    POST {"baseline": <snapshot the last report saved, or null>, "pdf": true}: the summary,
+         the styles added to and removed from each rack, the snapshot to save for the next
+         report and, with pdf, the PDF (base64). A baseline that cannot be read is treated as
+         none: the reply says has_baseline false."""
+    if request.method == 'OPTIONS':
+        return '', 204
+    body = (request.get_json(silent=True) or {}) if request.method == 'POST' else {}
+    fmt = (request.args.get('format') or 'summary').strip().lower()
+    try:
+        res = build_ats_racks(body.get('baseline') if isinstance(body.get('baseline'), dict) else None)
+    except Exception as e:
+        import traceback
+        print(f'[ATS Racks] build failed: {e}', flush=True)
+        return jsonify({'error': str(e), 'trace': traceback.format_exc()}), 503
+    out = {k: res[k] for k in ('asOf', 'day', 'ordersFresh', 'min_units', 'has_baseline', 'baseline_day',
+                               'summary')}
+    if request.method == 'GET':
+        if fmt == 'json':
+            out['racks'] = {r: res['racks'][r] for r in ('warehouse', 'overseas')}
+        return jsonify(out)
+    out['changes'] = res['changes']
+    out['snapshot'] = res['snapshot']
+    if body.get('pdf'):
+        try:
+            pdf, pages, found, missing = render_ats_racks_pdf(res)
+        except Exception as e:
+            import traceback
+            print(f'[ATS Racks] PDF failed: {e}', flush=True)
+            return jsonify({'error': f'PDF: {e}', 'trace': traceback.format_exc()}), 500
+        import base64 as _b64
+        out.update(pdf_b64=_b64.b64encode(pdf).decode('ascii'), pdf_pages=pages, pdf_bytes=len(pdf),
+                   photos={'found': found, 'missing': missing})
+    return jsonify(out)
+
+
 # ── Style Overrides ────────────────────────────────
 # GET /overrides serves the full map from a per-version cache (Dec 3 2026).
 # Staff embed photos in this file, so it is often 20-30MB. The route used to
@@ -12518,6 +12700,7 @@ _AUTHZ_MACHINE_EXTRA = {'/export-apo-brandcolor', '/apo-dollar-summary', '/expor
                         '/apo-report-rows',       # Big 3 report rows with subs held back (Oct 6 2026)
                         '/admin/factory-holds',   # the hold overview (Oct 1 2026)
                         '/export-tjx-ats',        # TJMAXX ATS Monday email (Oct 5 2026)
+                        '/export-ats-racks',      # ATS Rack Report Monday email (Dec 22 2026)
                         # Inventory Aging (Oct 5 2026): the review copy proxies with the machine key
                         '/api/inventory-aging', '/api/inventory-aging/trend',
                         '/api/inventory-aging/sold',   # the phone's Aging tab (Nov 9 2026)
@@ -13358,7 +13541,10 @@ def authz_gate():
                                              # build the monthly Amazon report (Dec 2 2026)
                                              '/admin/amazon/month-report',
                                              # the daily profit email on demand (Dec 3 2026)
-                                             '/admin/amazon/profit'):
+                                             '/admin/amazon/profit',
+                                             # ATS Rack Report: the last report's rack list comes
+                                             # in the body; nothing is written here (Dec 22 2026)
+                                             '/export-ats-racks'):
                 return None
         if tier == 'oo' and ((method == 'GET' and path in _AUTHZ_CATALOG_READS)
                              or (method == 'POST' and path == '/suppression-overrides')):
@@ -22460,9 +22646,9 @@ def _pres_parallel(fn, items, size=12):
         return list(ex.map(fn, items))
 
 
-def _pres_photo_fetch(sku, brand):
+def _pres_photo_raw(sku, brand):
     """The photo /image/<base>?sku=<full> serves (full-SKU override first, then the
-    style's own chain), shrunk to print size (700 px JPEG) so the PDF stays small."""
+    style's own chain), as stored. None when the style has no photo."""
     base = sku.split('-')[0]
     raw = None
     try:
@@ -22492,12 +22678,15 @@ def _pres_photo_fetch(sku, brand):
                 raw = got or (cached[0] if cached not in (None, 'MISS') else None)
     except Exception:
         raw = None
-    if not raw:
-        return None
+    return raw or None
+
+
+def _pres_photo_shrink(raw, px=700, quality=82):
+    """Photo bytes -> a JPEG no larger than px on a side, on white (None if unreadable)."""
     try:
         with PilImage.open(BytesIO(raw)) as im0:
             try:
-                im0.draft('RGB', (1400, 1400))   # JPEG: decode at a reduced scale, never full size
+                im0.draft('RGB', (px * 2, px * 2))   # JPEG: decode at a reduced scale, never full size
             except Exception:
                 pass
             im = ImageOps.exif_transpose(im0)
@@ -22508,12 +22697,20 @@ def _pres_photo_fetch(sku, brand):
                 im = bg
             elif im.mode != 'RGB':
                 im = im.convert('RGB')
-            im.thumbnail((700, 700))
+            im.thumbnail((px, px))
             out = BytesIO()
-            im.save(out, 'JPEG', quality=82, optimize=True)
+            im.save(out, 'JPEG', quality=quality, optimize=True)
             return out.getvalue()
     except Exception:
         return None
+
+
+def _pres_photo_fetch(sku, brand):
+    """_pres_photo_raw shrunk to print size (700 px JPEG) so the PDF stays small."""
+    raw = _pres_photo_raw(sku, brand)
+    if not raw:
+        return None
+    return _pres_photo_shrink(raw)
 
 
 _PRES_PHOTO_TTL = 900        # a replaced photo reaches the decks within 15 minutes
