@@ -274,10 +274,64 @@ class PantsTests(unittest.TestCase):
     def test_waiting_and_restock_lines_name_pants_sizes(self):
         from tests.test_amazon_planner import PANTS
         plan = self.plan()
-        self.assertIn(f'{PANTS} 30/28, 30/30, 30/32, 32/28', M.restock_line(plan))
+        self.assertEqual(f'New listing getting its first stock: {PANTS}. Amazon lists it as Inactive until the '
+                         'stock arrives.', M.launch_line(plan))
+        self.assertEqual('', M.restock_line(plan))                       # nothing ran out: it never had stock
+        ran_out = {'restocks': [{'base': PANTS, 'size': s} for s in ('32/30', '38/32', '30/28')]}
+        self.assertTrue(M.restock_line(ran_out).endswith(f': {PANTS} 30/28, 32/30, 38/32.'))
         held = {'held': [{'base': PANTS, 'what': '32/30', 'cartons': 2, 'why': 'only 2 free at Transcal'},
                          {'base': PANTS, 'what': '30/28', 'cartons': 1, 'why': 'only 4 free at Transcal'}]}
         self.assertEqual([f'{PANTS}: only 30/28 4 and 32/30 2 cartons free at Transcal.'], M.waiting_lines(held))
+
+
+class NewListingTests(unittest.TestCase):
+    # David, Dec 22 2026: the heads-up said "Restocks sizes that ran out" for brand-new listings and
+    # listed every size of each. A new listing getting its first stock reads as a launch.
+    NEW, NEW2 = 'AMZZPK903SSS', 'AMZZPK904SSS'
+    RUN = {'S': 4, 'M': 12, 'L': 12, 'XL': 8}
+
+    def new(self, base, sold=0, available=0):
+        return [P.Listing(f'{base}-{s}', f'B0ZZ{base[6:9]}{s}', 'B0ZZPARENT', available, 0, sold, False) for s in self.RUN]
+
+    def plan(self, lst, stock, **launch):
+        return P.plan_shipment(lst, stock, lambda b: SLIM if b == BASE else self.RUN, {'launch': launch})
+
+    def test_a_new_listing_reads_as_a_launch_not_a_restock(self):
+        plan = self.plan(self.new(self.NEW), [P.StockRow(self.NEW, 36 * 28, 0)], **{self.NEW: 5})
+        line = f'New listing getting its first stock: {self.NEW}. Amazon lists it as Inactive until the stock arrives.'
+        self.assertEqual(line, M.launch_line(plan))
+        self.assertEqual('', M.restock_line(plan))
+        _subject, body, text = M.proposal_email(plan, date(2026, 12, 22), ref='PREVIEW')
+        self.assertIn(f'Heads-up:\n- {line}', text)
+        self.assertIn(line, body)
+        self.assertNotIn('ran out', text + body)
+
+    def test_new_listings_and_sizes_that_ran_out_each_get_their_own_line(self):
+        ran_out = [x._replace(available=0, active=False) if x.sku == f'{BASE}-M-FBA' else x for x in listings()]
+        lst = ran_out + self.new(self.NEW) + self.new(self.NEW2)
+        stock = [P.StockRow(BASE, 360, 0), P.StockRow(self.NEW, 36 * 28, 0), P.StockRow(self.NEW2, 36 * 28, 0)]
+        plan = self.plan(lst, stock, **{self.NEW: 5, self.NEW2: 5})
+        self.assertEqual(f'New listings getting their first stock: {self.NEW} and {self.NEW2}. Amazon lists them as '
+                         'Inactive until the stock arrives.', M.launch_line(plan))
+        self.assertEqual('Restocks sizes that ran out. Amazon lists them as Inactive until the stock arrives: '
+                         f'{BASE} M.', M.restock_line(plan))
+        _subject, _body, text = M.proposal_email(plan, date(2026, 12, 22))
+        heads = text.split('Heads-up:\n')[1].split('\n\n')[0].split('\n')
+        self.assertTrue(heads[0].startswith('- New listings getting their first stock: '))
+        self.assertTrue(heads[1].startswith('- Restocks sizes that ran out.'))
+
+    def test_a_launch_style_that_has_sold_did_run_out(self):
+        # still on its launch quantity (under 10 sold in 30 days), but it has sold: its empty sizes ran out
+        plan = self.plan(self.new(self.NEW, sold=2), [P.StockRow(self.NEW, 36 * 28, 0)], **{self.NEW: 5})
+        self.assertEqual('LAUNCH', plan['styles'][0]['tier'])
+        self.assertEqual('', M.launch_line(plan))
+        self.assertTrue(M.restock_line(plan).endswith(f': {self.NEW} S, M, L, XL.'))
+
+    def test_a_plan_with_no_style_details_reads_as_before(self):
+        plan = {'restocks': [{'base': 'AMZZ1', 'size': 'M'}]}
+        self.assertEqual('', M.launch_line(plan))
+        self.assertTrue(M.restock_line(plan).endswith(': AMZZ1 M.'))
+        self.assertEqual('', M.launch_line({}))
 
 
 if __name__ == '__main__':

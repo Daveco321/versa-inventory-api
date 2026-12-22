@@ -1174,6 +1174,8 @@ class PantsTests(unittest.TestCase):
         self.assertIn('5 cartons, 180 units', p['subject'])
         self.assertIn(f'5 prepacks ({self.RUN_TEXT})', p['html'])
         self.assertIn('17x16.5x14 in, 36 lb', p['html'])
+        self.assertIn(f'New listing getting its first stock: {self.STYLE}. Amazon lists it as Inactive', p['html'])
+        self.assertNotIn('ran out', p['html'] + p['text'])               # a new listing never ran out
         self.assertNotIn('\u2014', p['html'] + p['text'])
         self.assertEqual(['Original Brands - Amazon Shipment 180 pieces'], [e['subject'] for e in p['transcal_emails']])
         self.assertIn('Please note this shipment is only prepacked units.', p['transcal_html'])

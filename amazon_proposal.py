@@ -9,6 +9,8 @@ list of SKUs it wants to ship as well as the transcal pick ticket").
                                                    (no placement fee / leftovers with a fee)
     failure_email(plan, when, error, ref)       -> (subject, html, text) when Amazon refuses a draft
     amazon_notes(warnings, box_names, box_for)  -> plain sentences for Amazon's draft warnings
+    launch_line(plan) / restock_line(plan)      -> the heads-up sentence for new listings getting their
+                                                   first stock / for sizes that ran out at Amazon
     packed_as(style)                            -> '11 prepacks (M4 MT8 L4 ...)' or 'by size: S 2, M 5'
 
 The SKU list follows David's own ship-tool export (Sep 4 2026: Warehouse SKU | Amazon SKU |
@@ -258,12 +260,36 @@ def failure_email(plan, when=None, error='', ref=None):
     return subject, body, '\n\n'.join(lines)
 
 
+def _first_stock(plan):
+    """The styles on this shipment that are new listings getting their first stock: a launch
+    quantity David set, nothing at Amazon (inbound included) and no sales in 30 days. Their
+    listings are Inactive because they never had stock, not because they ran out."""
+    return [st['base'] for st in plan.get('styles') or []
+            if st.get('tier') == 'LAUNCH' and not st.get('at_amazon') and not st.get('velocity')]
+
+
+def launch_line(plan):
+    """One sentence naming the new listings this shipment brings their first stock. They are
+    Inactive at Amazon like a size that ran out, but nothing ran out: the heads-up used to say
+    'Restocks sizes that ran out' for them and list every size (David, Dec 22 2026)."""
+    inactive = {r['base'] for r in plan.get('restocks') or []}
+    new = [b for b in _first_stock(plan) if b in inactive]
+    if not new:
+        return ''
+    one = len(new) == 1
+    return (f"New listing{'' if one else 's'} getting {'its' if one else 'their'} first stock: {_and(new)}. "
+            f"Amazon lists {'it' if one else 'them'} as Inactive until the stock arrives.")
+
+
 def restock_line(plan):
     """One sentence naming the sizes this shipment brings back: Amazon lists an FBA size as
-    Inactive once it runs out, and the agent restocks it anyway (David, Dec 1 2026)."""
+    Inactive once it runs out, and the agent restocks it anyway (David, Dec 1 2026). A new listing
+    getting its first stock is not one of them (launch_line names it)."""
+    first = set(_first_stock(plan))
     by = {}
     for r in plan.get('restocks') or []:
-        by.setdefault(r['base'], []).append(r['size'])
+        if r['base'] not in first:
+            by.setdefault(r['base'], []).append(r['size'])
     if not by:
         return ''
     parts = [f"{b} {', '.join(sorted(set(sizes), key=K.size_rank))}" for b, sizes in by.items()]
@@ -273,8 +299,8 @@ def restock_line(plan):
 
 def _heads_up(plan, meta_for):
     """Styles about to run out at Amazon that this shipment cannot fill: every free carton at
-    Transcal is already on it. The sizes it brings back come first."""
-    out = [x for x in (restock_line(plan),) if x]
+    Transcal is already on it. The new listings and the sizes it brings back come first."""
+    out = [x for x in (launch_line(plan), restock_line(plan)) if x]
     # styles back after being out at Amazon: their 30 days say nothing, so what they sold in stock
     # sized them (Dec 14 2026)
     # (Dec 21 2026: a style that gets fewer than 8 months of its best pace shows the average of the
