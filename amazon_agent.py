@@ -2105,7 +2105,9 @@ def _transcal_body(kinds, single_facility=False, ups_to_follow=None, signature=N
         lines.append('This shipment is going to a single facility.')
     if ups_to_follow:
         lines.append(f"The UPS labels for {', '.join(ups_to_follow)} will follow in a separate email.")
-    lines.append('Let me know if you need me to schedule a wally pickup once this is ready.')
+    # Transcal books the trucks itself now, so the email only asks to hear when it leaves
+    # (David, Dec 22 2026); it used to offer to schedule the pickup.
+    lines.append('Please let me know once this ships out.')
     return ''.join(f'<p>{_esc(x)}</p>' for x in lines) + _sign(signature)
 
 

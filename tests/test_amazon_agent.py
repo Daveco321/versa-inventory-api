@@ -364,8 +364,9 @@ class ReplyTests(unittest.TestCase):
                      'Please prep the cartons to include both FBA and shipping labels.',
                      'No individual unit preparation is required!', 'Please note this shipment is only prepacked units.',
                      'This shipment is going to a single facility.',
-                     'Let me know if you need me to schedule a wally pickup once this is ready.', 'Thanks,'):
+                     'Please let me know once this ships out.', 'Thanks,'):
             self.assertIn(line, to_transcal['html'])
+        self.assertNotIn('pickup', to_transcal['html'].lower())          # Transcal books its own trucks (Dec 22 2026)
         self.assertEqual([DAVID, AGENT_BOX], to_transcal['reply_to'])   # a person, and the agent sees they answered
         packing = base64.b64decode(to_transcal['attachments'][0]['content']).decode('utf-8')
         self.assertIn('"Shipment ID","FBATESTZZZZ"', packing)
