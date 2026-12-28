@@ -621,6 +621,21 @@ _SHORT = {'SS', 'SR', 'SB', 'ST', 'TB'}
 _BIG = {'BT', 'BB', 'TT', 'WB', 'SB', 'ST', 'TB'}
 
 
+def short_sleeve_pack(style, pack):
+    """The pack of a short sleeve in letters when its list carries the long sleeve headings (14/32, 15/32...).
+    One column per neck: the neck says the letter. Else four sizes typed into the first four columns are
+    S M L XL. None when neither fits; any other pack comes back as it is."""
+    keys = [parse_size(str(x)) for x, _ in pack['sizes']]
+    if fit_of(style) not in _SHORT or not keys or any(not k or k[0] != 'N' for k in keys):
+        return pack
+    letters = [NECK_ALPHA.get(k[1]) for k in keys]
+    if None in letters or len(set(letters)) != len(letters):
+        if keys != SLIM6[:4]:
+            return None
+        letters = ['S', 'M', 'L', 'XL']
+    return {**pack, 'sizes': [[x, q] for x, (_, q) in zip(letters, pack['sizes'])]}
+
+
 def scale_suits(style, keys, title=''):
     """False when a scale cannot be this style's (a slim scale on a regular fit, a big scale on a slim fit...)."""
     fit = fit_of(style)

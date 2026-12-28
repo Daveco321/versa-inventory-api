@@ -328,6 +328,9 @@ def resolve(files):
         for style, p in (f.get('styles') or {}).items():
             if not p.get('sizes') or _leftover(p):
                 continue
+            p = _pr.short_sleeve_pack(style, p)
+            if not p:
+                continue
             ref = p.get('ref') or f.get('ref') or ''
             e = {'pack': p, 'kind': kind, 'name': f.get('name') or '', 'ref': ref, 'date': _file_date(f.get('date'), ref),
                  'units': p.get('units') or 0}
@@ -365,7 +368,8 @@ def resolve(files):
 
 def _same_run(a, b):
     """Same pieces in the same order and carton, whatever the sizes are called (a blazer's 38R is its M)."""
-    return ([q for _, q in a['sizes']], a.get('master_qty')) == ([q for _, q in b['sizes']], b.get('master_qty')) or same_pack(a, b)
+    ra, rb = (_pr._ratio([q for _, q in x['sizes']]) for x in (a, b))
+    return (list(ra) == list(rb) and a.get('master_qty') == b.get('master_qty')) or same_pack(a, b)
 
 
 def _publish(index):

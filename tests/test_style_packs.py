@@ -122,6 +122,29 @@ class Resolve(unittest.TestCase):
                                  'b': entry('packing_list', {st: pack((4, 12, 12, 8))}, '2026-06-01', '26-020')})
         self.assertEqual([q for _, q in packs[st]['sizes']], [4, 12, 12, 8])
 
+    def test_short_sleeves_under_the_long_sleeve_headings(self):
+        under = lambda q, heads: {'sizes': [list(x) for x in zip(heads, q)], 'master_qty': sum(q), 'inner_qty': '6', 'units': 3600}
+        n32, n34 = ' / 32-33', ' / 34-35'
+        packs, _, _ = S.resolve({'a': entry('packing_list', {
+            'ZZABCD201SSS': under((6, 12, 12, 6), ('14-14.5' + n32, '15-15.5' + n32, '15-15.5' + n34, '16-16.5' + n32)),
+            'ZZABCD202SSS': under((4, 12, 12, 8), ('14-14.5' + n32, '15-15.5' + n32, '16-16.5' + n32, '17-17.5' + n34)),
+            'ZZABCD203SBS': under((27, 9), ('18-18.5' + n34, '19-19.5 / 36-37')),
+            'ZZABCD204SSS': under((6, 12, 6, 12), ('14-14.5' + n32, '15-15.5' + n34, '16-16.5' + n32, '16-16.5' + n34)),
+            'ZZABCD205SLS': under((6, 12, 12, 6), ('14-14.5' + n32, '15-15.5' + n32, '15-15.5' + n34, '16-16.5' + n32))},
+            '2026-06-01', '26-020')})
+        self.assertEqual(packs['ZZABCD201SSS']['sizes'], [['S', 6], ['M', 12], ['L', 12], ['XL', 6]])
+        self.assertEqual(packs['ZZABCD202SSS']['sizes'], [['S', 4], ['M', 12], ['L', 12], ['XL', 8]])
+        self.assertEqual(packs['ZZABCD203SBS']['sizes'], [['2XL', 27], ['3XL', 9]])
+        self.assertNotIn('ZZABCD204SSS', packs)
+        self.assertEqual(packs['ZZABCD205SLS']['sizes'][0][0], '14-14.5' + n32)
+
+    def test_a_scale_written_as_a_ratio_is_the_same_scale(self):
+        st = 'ZZABCD201SSS'
+        ratio = {**pack((6, 12, 12, 6)), 'sizes': [['Small', 1], ['Medium', 2], ['Large', 2], ['XLarge', 1]], 'master_qty': 36}
+        _, src, odd = S.resolve({'a': entry('packing_list', {st: pack((6, 12, 12, 6))}, '2026-06-01', '26-020'),
+                                 'b': entry('production_po', {st: ratio}, '2026-09-01', 'TF26001')})
+        self.assertEqual(odd, [])
+
     def test_solid_cartons_do_not_count(self):
         st = 'ZZABCD201SSS'
         packs, src, _ = S.resolve({'a': entry('packing_list', {st: {'solid': True, 'units': 5}}, '2026-06-01', '26-020'),
