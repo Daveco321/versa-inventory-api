@@ -38,13 +38,17 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from functools import reduce
+from math import gcd
 from urllib.parse import quote
 
 import pack_reader as _pr
 
 PACK_DIR = os.environ.get('STYLE_PACK_DIR', '/var/data/style_packs')
-READER_VERSION = 2                 # raise it to have every file read again with a better reader
+READERS = 2                        # files read at the same time
+READER_VERSION = 3                 # raise it to have every file read again with a better reader
 MAX_FILE = 40 * 1024 * 1024
 READ_SECONDS = 150                 # one workbook
 RUN_SECONDS = 40 * 60              # one background run (a sign-in lasts an hour)
@@ -306,13 +310,23 @@ def _file_date(date, ref):
     return d
 
 
+def _leftover(p):
+    """A carton packed with whatever was left over (6-5-3-13-1-6 = 34 pieces) is not a size scale."""
+    q = [n for _, n in p.get('sizes') or [] if n]
+    g = reduce(gcd, q) if q else 1
+    master = p.get('master_qty') or sum(q)
+    if g == 1 and p.get('units') and p['units'] <= 2 * master and len(q) > 1:
+        return True                          # one or two cartons in an uneven split
+    return sum(q) // g > 24 and master % 12 != 0
+
+
 def resolve(files):
     """{style: pack}, {style: source}, [exceptions] from everything read so far."""
     lists, orders = {}, {}
     for f in files.values():
         kind = f.get('kind')
         for style, p in (f.get('styles') or {}).items():
-            if not p.get('sizes'):
+            if not p.get('sizes') or _leftover(p):
                 continue
             ref = p.get('ref') or f.get('ref') or ''
             e = {'pack': p, 'kind': kind, 'name': f.get('name') or '', 'ref': ref, 'date': _file_date(f.get('date'), ref),
@@ -673,32 +687,51 @@ def run(cfg, seconds=RUN_SECONDS):
         seen, usage = _read('pictures.json', {}) or {}, index.setdefault('ai', {})
         known = {s for f in files.values() if f.get('kind') == 'packing_list'
                  for s, p in (f.get('styles') or {}).items() if p.get('sizes')}
-        for k in queue:
-            if time.time() - t0 > seconds or fails >= 8:
-                break
+
+        def one(k):
             m = todo[k]
             entry = {**m, 'v': READER_VERSION, 'read_at': _now()}
             twin = read.get(m.get('hash')) if m.get('hash') else None
+            if twin and twin.get('kind') == m['kind']:
+                entry.update({x: twin[x] for x in ('ref', 'styles', 'problems', 'open', 'error') if x in twin})
+                return entry
+            if k.startswith('vd:'):
+                tok = cfg['vd_token']()
+                if not tok:
+                    return None
+                data = _vd_get(cfg['http'], cfg['vd_base'], cfg['vd_anon'], tok, k[3:])
+            else:
+                data = cfg['dbx_download'](k[4:])
+                if data is None:
+                    raise RuntimeError('Dropbox download failed')
+            entry.update(read_document(m['kind'], m['name'], data, cfg.get('ai'), seen, usage, known))
+            if entry.get('retry'):
+                entry['tries'] = (files.get(k) or {}).get('tries', 0) + 1
+            return entry
+
+        def results():
+            """The queue's files in order, READERS at a time."""
+            with ThreadPoolExecutor(READERS) as pool:
+                ahead, left = [], iter(queue)
+                while True:
+                    while len(ahead) < READERS and time.time() - t0 <= seconds and fails < 8:
+                        k = next(left, None)
+                        if k is None:
+                            break
+                        ahead.append((k, pool.submit(one, k)))
+                    if not ahead:
+                        return
+                    yield ahead.pop(0)
+
+        for k, job in results():
+            m = todo[k]
             try:
-                if twin and twin.get('kind') == m['kind']:
-                    entry.update({x: twin[x] for x in ('ref', 'styles', 'problems', 'open', 'error') if x in twin})
-                else:
-                    if k.startswith('vd:'):
-                        tok = cfg['vd_token']()
-                        if not tok:
-                            continue
-                        data = _vd_get(cfg['http'], cfg['vd_base'], cfg['vd_anon'], tok, k[3:])
-                    else:
-                        data = cfg['dbx_download'](k[4:])
-                        if data is None:
-                            raise RuntimeError('Dropbox download failed')
-                    entry.update(read_document(m['kind'], m['name'], data, cfg.get('ai'), seen, usage, known))
-                    del data
-                if entry.get('retry'):
-                    entry['tries'] = (files.get(k) or {}).get('tries', 0) + 1
+                entry = job.result()
             except Exception as e:
                 fails += 1
                 _runner['last_error'] = f'{type(e).__name__}: {e}'[:200]
+                continue
+            if entry is None:
                 continue
             files[k] = entry
             todo.pop(k, None)
@@ -713,7 +746,6 @@ def run(cfg, seconds=RUN_SECONDS):
                 _publish(index)
                 _status('reading', len(todo))
                 saved_at = time.time()
-            time.sleep(0.2)
         _write('pictures.json', seen)
         index['last_run'] = {'at': _now(), 'left': len(todo), 'seconds': int(time.time() - t0)}
         _write('index.json', index)
@@ -759,6 +791,8 @@ def kick(vd_base, vd_anon, vd_token, dbx_token, model):
 
 def _main():
     import requests
+    if hasattr(os, 'nice'):
+        os.nice(10)                           # the web server goes first
     c = json.loads(sys.stdin.buffer.read())
     key, made = os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('CLAUDE_API_KEY'), []
 

@@ -316,10 +316,15 @@ def _two_sizes_ok(keys):
     return all(k[0] == 'N' for _, k in keys) or all(k[0] == 'A' and k[1][0] in '2345' for _, k in keys)
 
 
-def _header_text(rows, i, end, width):
-    out = []
+def _header_text(rows, i, end, width, size_cols=()):
+    """Every column's heading: the size rows and the row above them. Rows that only hold the scales
+    (8-8-4-4-4-8 over 4-4-4-8-8-8) are looked past, the headings sit on top of them."""
+    top, out = max(0, i - 1), []
+    while top > 0 and i - top < 5 and any(_txt(v) for v in rows[top]) and \
+            all(c in size_cols and _num(v) for c, v in enumerate(rows[top]) if _txt(v)):
+        top -= 1
     for c in range(width):
-        out.append(' '.join(_txt(rows[k][c]) for k in range(max(0, i - 1), end) if c < len(rows[k]) and rows[k][c] is not None).upper().strip())
+        out.append(' '.join(_txt(rows[k][c]) for k in range(top, end) if c < len(rows[k]) and rows[k][c] is not None).upper().strip())
     return out
 
 
@@ -341,7 +346,7 @@ def read_packing_list(data, name=''):
             if h:
                 keys, end = h
                 cols = [c for c, _ in keys]
-                hdr = _header_text(rows, i, end, max(len(rows[k]) for k in range(i, end)))
+                hdr = _header_text(rows, i, end, max(len(rows[k]) for k in range(max(0, i - 4), end)), cols)
                 head = {'cols': cols, 'keys': [k for _, k in keys],
                         'ctns': next((c for c, t in enumerate(hdr) if c not in cols and _H_CTNS.search(t) and not _H_PER.search(t)), None),
                         'per': next((c for c, t in enumerate(hdr) if c not in cols and _H_PER.search(t)), None)}
@@ -398,7 +403,8 @@ def read_packing_list(data, name=''):
                 n, master = ctn_col, int(s // ctn_col)
                 carton = [int(x // n) for x in q]
             if not carton:
-                odd.setdefault(last, sheet[:30])
+                o = odd.setdefault(last, [sheet[:30], 0])
+                o[1] += s if st else 0            # a line without its style number can be a total
                 continue
             e = seen.setdefault(last, {})
             k = (tuple(head['keys']), _ratio(carton))
@@ -434,11 +440,13 @@ def read_packing_list(data, name=''):
         if not p:
             continue
         p['units'] = mixed_units
+        if odd.get(style, ('', 0))[1] > mixed_units:
+            continue                 # only a leftover carton of it was understood, not its main rows
         share = top['units'] / mixed_units
         if share < 0.9:
             p['note'] = f'{round(share * 100)}% of the units packed this way'
         styles[style] = p
-    problems += [f'{s}: the rows of {sh} do not add up' for s, sh in odd.items() if s not in styles]
+    problems += [f'{s}: the rows of {sh} do not add up' for s, (sh, _) in odd.items() if s not in styles]
     missing = sorted(any_style - set(styles))
     return {'styles': styles, 'problems': _uniq(problems)[:40], 'ref': file_ref, 'unread': missing[:200]}
 

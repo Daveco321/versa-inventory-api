@@ -60,6 +60,28 @@ class Reader(unittest.TestCase):
         r = R.read_packing_list(data, 'x.xlsx')
         self.assertNotIn('ZZABCD101SLS', r['styles'])
 
+    def test_two_scales_on_top_of_the_sizes(self):
+        """Some factories write both scales above the size names, so the headings sit two rows higher."""
+        one, two = (8, 8, 4, 4, 4, 8), (4, 4, 4, 8, 8, 8)
+        rows = [['ORDER'], ['STYLE', 'COLOUR', 'CARTON NO.', 'TTL CTN', *one, 'QTY PER CARTON', 'TOTAL QUANTITY'],
+                [None] * 4 + list(two), [None] * 4 + SLIM, [],
+                ['ZZABCD101SLS', 'WHITE', '1-224', 224, *[224 * x for x in one], 36, 8064],
+                ['ZZABCD102SLS', 'RED', '225-270', 46, *[46 * x for x in two], 36, 1656],
+                ['ZZABCD102SLS', 'RED', '271', 1, 2, 4, 1, 3, 2, 6, 18, 18]]     # what was left over
+        r = R.read_packing_list(book(rows), '26-001 PLS.xlsx')
+        for style, scale in (('ZZABCD101SLS', one), ('ZZABCD102SLS', two)):
+            self.assertEqual([q for _, q in r['styles'][style]['sizes']], list(scale), r)
+            self.assertEqual(r['styles'][style]['master_qty'], 36)
+
+    def test_a_leftover_carton_never_stands_for_the_style(self):
+        rows = [['STYLE', 'COLOR', 'CTNS'] + SLIM + ['PCS/CTN', 'TOTAL'],
+                ['ZZABCD101SLS', 'BLUE', 10, 41, 120, 40, 40, 80, 40, 36, 361],     # not understood
+                ['ZZABCD101SLS', 'BLUE', 1, 2, 4, 1, 3, 2, 6, 18, 18]]
+        self.assertNotIn('ZZABCD101SLS', R.read_packing_list(book(rows), 'x.xlsx')['styles'])
+        for q, units, left in (((6, 5, 3, 13, 1, 6), 34, True), ((2, 4, 1, 3, 2, 6), 18, True), ((3, 12, 4, 3, 9, 5), 36, True),
+                               ((4, 12, 12, 8), 36, False), ((1, 1, 2, 3, 2), 603, False), ((1, 1, 1, 1, 2, 1), 700, False)):
+            self.assertEqual(S._leftover({**pack(q, sizes='ABCDEF'), 'units': units}), left, q)
+
     def test_one_size_per_carton_is_not_a_size_scale(self):
         rows = [['STYLE', 'COLOR', 'CTNS'] + SLIM + ['PCS/CTN', 'TOTAL']]
         for i in range(6):
