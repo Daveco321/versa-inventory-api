@@ -40,7 +40,7 @@ def packing_list(style='ZZABCD101SLS', pack=(4, 12, 4, 4, 8, 4), cartons=10):
 
 
 def entry(kind, styles, date, ref='', name='file.xlsx'):
-    return {'kind': kind, 'v': S.READER_VERSION, 'name': name, 'date': date, 'ref': ref, 'styles': styles}
+    return {'kind': kind, 'v': S.READER_VERSION[kind], 'name': name, 'date': date, 'ref': ref, 'styles': styles}
 
 
 def pack(q, sizes=('S', 'M', 'L', 'XL'), master=None, inner=''):
@@ -138,12 +138,42 @@ class Resolve(unittest.TestCase):
         self.assertNotIn('ZZABCD204SSS', packs)
         self.assertEqual(packs['ZZABCD205SLS']['sizes'][0][0], '14-14.5' + n32)
 
+    def test_headings_of_another_fit_do_not_count(self):
+        slim = {'sizes': [['14-14.5 / 32-33', 4], ['15-15.5 / 32-33', 8], ['16-16.5 / 34-35', 8]], 'master_qty': 20, 'units': 900}
+        big = {'sizes': [['18-18.5 / 32-33', 2], ['18-18.5 / 34-35', 2], ['19-19.5 / 34-35', 2]], 'master_qty': 6, 'units': 900}
+        tall = {'sizes': [['17-17.5 / 36-37', 2], ['18-18.5 / 36-37', 2], ['19-19.5 / 36-37', 2]], 'master_qty': 6, 'units': 900}
+        packs, _, _ = S.resolve({'a': entry('packing_list', {
+            'ZZABCD201RFS': slim, 'ZZABCD201SLS': slim, 'ZZABCD201TTS': big, 'ZZABCD201BBS': big, 'ZZABCD202TTS': tall,
+            'ZZABCD202BBS': tall}, '2026-06-01', '26-020')})
+        self.assertEqual(sorted(packs), ['ZZABCD201BBS', 'ZZABCD201SLS', 'ZZABCD202TTS'])
+
     def test_a_scale_written_as_a_ratio_is_the_same_scale(self):
         st = 'ZZABCD201SSS'
         ratio = {**pack((6, 12, 12, 6)), 'sizes': [['Small', 1], ['Medium', 2], ['Large', 2], ['XLarge', 1]], 'master_qty': 36}
         _, src, odd = S.resolve({'a': entry('packing_list', {st: pack((6, 12, 12, 6))}, '2026-06-01', '26-020'),
                                  'b': entry('production_po', {st: ratio}, '2026-09-01', 'TF26001')})
         self.assertEqual(odd, [])
+
+    def test_only_production_orders_count_as_orders(self):
+        st = 'ZZABCD201SSS'
+        packs, _, _ = S.resolve({'a': entry('production_po', {st: pack((6, 12, 12, 6))}, '2026-09-01', '', 'Line Sheet.xlsx')})
+        self.assertEqual(packs, {})
+
+    def test_a_full_carton_customer_never_gets_five_pieces(self):
+        small = pack((1, 3, 1), ('S', 'M', 'L'))
+        packs, _, _ = S.resolve({'a': entry('production_po', {'ROABCD201SSS': small, 'WNABCD201SSS': small}, '2026-09-01', 'TF26001')})
+        self.assertEqual(list(packs), ['WNABCD201SSS'])
+
+    def test_an_order_without_a_carton_size_takes_the_customers_usual_one(self):
+        rows = {f'HAABCD{i}RFS': pack((1, 2, 2, 1)) for i in range(301, 307)}
+        said, unsaid = R.order_pack([('A', x) for x in ('S', 'M', 'L', 'XL')], [1, 2, 2, 1], 36, None), \
+            R.order_pack([('A', x) for x in ('S', 'M', 'L', 'XL')], [1, 2, 2, 1], None, None)
+        self.assertEqual((said['master_qty'], unsaid['master_qty'], unsaid.get('assumed'), said.get('assumed')), (36, 36, True, None))
+        packs, _, _ = S.resolve({'a': entry('packing_list', rows, '2026-03-01', '26-010'),
+                                 'b': entry('production_po', {'HAABCD201RFS': unsaid, 'HAABCD202RFS': said, 'ZZABCD203RFS': unsaid},
+                                            '2026-09-01', 'TF26001')})
+        self.assertEqual([packs[k]['master_qty'] for k in ('HAABCD201RFS', 'HAABCD202RFS', 'ZZABCD203RFS')], [6, 36, 36])
+        self.assertEqual([q for _, q in packs['HAABCD201RFS']['sizes']], [1, 2, 2, 1])
 
     def test_solid_cartons_do_not_count(self):
         st = 'ZZABCD201SSS'

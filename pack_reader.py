@@ -621,13 +621,18 @@ _SHORT = {'SS', 'SR', 'SB', 'ST', 'TB'}
 _BIG = {'BT', 'BB', 'TT', 'WB', 'SB', 'ST', 'TB'}
 
 
-def short_sleeve_pack(style, pack):
-    """The pack of a short sleeve in letters when its list carries the long sleeve headings (14/32, 15/32...).
-    One column per neck: the neck says the letter. Else four sizes typed into the first four columns are
-    S M L XL. None when neither fits; any other pack comes back as it is."""
-    keys = [parse_size(str(x)) for x, _ in pack['sizes']]
-    if fit_of(style) not in _SHORT or not keys or any(not k or k[0] != 'N' for k in keys):
+def pack_for_fit(style, pack):
+    """One list often has a single row of headings for every style on it. A short sleeve typed under the long
+    sleeve headings (14/32, 15/32...) gets its letters: one column per neck, the neck says which; four sizes in
+    the first four columns are S M L XL. None when the headings cannot be this fit's (a regular fit from 14, a
+    tall without tall sleeves). Any other pack comes back as it is."""
+    keys, fit = [parse_size(str(x)) for x, _ in pack['sizes']], fit_of(style)
+    if not keys or any(not k or k[0] != 'N' for k in keys):
         return pack
+    if fit not in _SHORT:
+        necks, sleeves = [float(k[1]) for k in keys], [int(k[2]) for k in keys]
+        wrong = (fit == 'RF' and min(necks) < 15) or (fit == 'TT' and max(sleeves) < 36) or (fit == 'BB' and min(sleeves) > 35)
+        return None if wrong else pack
     letters = [NECK_ALPHA.get(k[1]) for k in keys]
     if None in letters or len(set(letters)) != len(letters):
         if keys != SLIM6[:4]:
@@ -830,11 +835,14 @@ def read_order(data, name=''):
 def order_pack(keys, qty, master, inner):
     per = sum(_ratio(qty))
     total = sum(qty)
+    assumed = not master and total < 24          # the order names no carton: 36 is only the usual one
     if not master:
         master = total if total >= 24 or 36 % per else 36
     if master % per:
         master = total
     p = make_pack(keys, qty, master=master, inner=inner)
+    if p and assumed:
+        p['assumed'] = True
     return p
 
 

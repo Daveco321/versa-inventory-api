@@ -48,7 +48,7 @@ import pack_reader as _pr
 
 PACK_DIR = os.environ.get('STYLE_PACK_DIR', '/var/data/style_packs')
 READERS = 2                        # files read at the same time
-READER_VERSION = 3                 # raise it to have every file read again with a better reader
+READER_VERSION = {'packing_list': 3, 'production_po': 4}     # raise one to have those files read again with a better reader
 MAX_FILE = 40 * 1024 * 1024
 READ_SECONDS = 150                 # one workbook
 RUN_SECONDS = 40 * 60              # one background run (a sign-in lasts an hour)
@@ -320,6 +320,28 @@ def _leftover(p):
     return sum(q) // g > 24 and master % 12 != 0
 
 
+# These customers take 12 pieces or more per carton: an order that seems to say 5 or 8 was misread.
+_FULL_CARTONS = {'RO', 'BU', 'TJ', 'TM', 'CI', 'MB'}
+
+
+def _small_carton_customers(lists):
+    """Customers whose packing lists show one pack per carton (6, 9 or 10 pieces) nearly every time."""
+    n, small = {}, {}
+    for style, es in lists.items():
+        c = style[:2]
+        n[c] = n.get(c, 0) + 1
+        small[c] = small.get(c, 0) + ((es[0]['pack'].get('master_qty') or 99) <= 12)
+    return {c for c in n if n[c] >= 5 and small[c] >= 0.8 * n[c]}
+
+
+def _own_carton(p):
+    """An order that names no carton, for such a customer: one pack per carton, not the usual 36."""
+    ratio = _pr._ratio([q for _, q in p['sizes']])
+    if not p.get('assumed') or not 5 <= sum(ratio) <= 12:
+        return p
+    return {**p, 'sizes': [[s, r] for (s, _), r in zip(p['sizes'], ratio)], 'master_qty': sum(ratio), 'inner_qty': ''}
+
+
 def resolve(files):
     """{style: pack}, {style: source}, [exceptions] from everything read so far."""
     lists, orders = {}, {}
@@ -328,13 +350,21 @@ def resolve(files):
         for style, p in (f.get('styles') or {}).items():
             if not p.get('sizes') or _leftover(p):
                 continue
-            p = _pr.short_sleeve_pack(style, p)
+            p = _pr.pack_for_fit(style, p)
             if not p:
                 continue
             ref = p.get('ref') or f.get('ref') or ''
+            if kind == 'production_po' and (not _pr.ORDER_REF.search(ref) or
+                                            (style[:2] in _FULL_CARTONS and (p.get('master_qty') or 0) < 12)):
+                continue                     # a line sheet or a customer's buy filed with the orders; a misread scale
             e = {'pack': p, 'kind': kind, 'name': f.get('name') or '', 'ref': ref, 'date': _file_date(f.get('date'), ref),
                  'units': p.get('units') or 0}
             (lists if kind == 'packing_list' else orders).setdefault(style, []).append(e)
+    small = _small_carton_customers(lists)
+    for style, es in orders.items():
+        if style[:2] in small:
+            for e in es:
+                e['pack'] = _own_carton(e['pack'])
     packs, src, odd = {}, {}, []
     order_key = lambda e: (e['date'][:10], e['units'], e['name'])
     for style in sorted(set(lists) | set(orders)):
@@ -384,7 +414,7 @@ def _publish(index):
     version = hashlib.md5(json.dumps(packs, sort_keys=True).encode()).hexdigest()[:12]
     from_list = sum(1 for s in src.values() if s['kind'] == 'packing_list')
     counts = {'styles': len(packs), 'from_packing_lists': from_list, 'from_production_orders': len(packs) - from_list,
-              'order_and_list_differ': len(odd), 'files_read': sum(1 for f in files.values() if f.get('v') == READER_VERSION),
+              'order_and_list_differ': len(odd), 'files_read': sum(1 for f in files.values() if _current(f)),
               'files_with_packs': sum(1 for f in files.values() if any(p.get('sizes') for p in (f.get('styles') or {}).values())),
               'files_not_readable': sum(1 for f in files.values() if f.get('error')),
               'updated_at': _now()}
@@ -623,8 +653,12 @@ class _DiskLock:
             self.fh.close()
 
 
+def _current(f):
+    return f.get('v') == READER_VERSION.get(f.get('kind'))
+
+
 def _needs(old, new):
-    if not old or old.get('v') != READER_VERSION:
+    if not old or not _current(old):
         return True
     if old.get('retry') and old.get('tries', 0) < 4:
         return True
@@ -679,13 +713,13 @@ def run(cfg, seconds=RUN_SECONDS):
             except Exception as e:
                 _runner['last_error'] = f'Dropbox: {e}'[:200]
         for k, f in files.items():           # a better reader reads everything again
-            if f.get('v') != READER_VERSION and k not in todo:
+            if not _current(f) and k not in todo:
                 todo[k] = {x: f.get(x) for x in ('kind', 'name', 'date', 'rev', 'po', 'hash')}
         _write('index.json', index)
         # Versa Docs first, then Dropbox; packing lists before orders; newest first
         queue = sorted(todo, key=lambda k: todo[k].get('date') or '', reverse=True)
         queue.sort(key=lambda k: (0 if k.startswith('vd:') else 1, 0 if todo[k]['kind'] == 'packing_list' else 1))
-        read = {f.get('hash'): f for f in files.values() if f.get('hash') and f.get('v') == READER_VERSION}
+        read = {f.get('hash'): f for f in files.values() if f.get('hash') and _current(f)}
         _status('reading', len(todo))
         fails, saved_at = 0, time.time()
         seen, usage = _read('pictures.json', {}) or {}, index.setdefault('ai', {})
@@ -694,7 +728,7 @@ def run(cfg, seconds=RUN_SECONDS):
 
         def one(k):
             m = todo[k]
-            entry = {**m, 'v': READER_VERSION, 'read_at': _now()}
+            entry = {**m, 'v': READER_VERSION.get(m['kind']), 'read_at': _now()}
             twin = read.get(m.get('hash')) if m.get('hash') else None
             if twin and twin.get('kind') == m['kind']:
                 entry.update({x: twin[x] for x in ('ref', 'styles', 'problems', 'open', 'error') if x in twin})
