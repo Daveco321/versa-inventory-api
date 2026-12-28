@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -43,7 +44,7 @@ from urllib.parse import quote
 import pack_reader as _pr
 
 PACK_DIR = os.environ.get('STYLE_PACK_DIR', '/var/data/style_packs')
-READER_VERSION = 1                 # raise it to have every file read again with a better reader
+READER_VERSION = 2                 # raise it to have every file read again with a better reader
 MAX_FILE = 40 * 1024 * 1024
 READ_SECONDS = 150                 # one workbook
 RUN_SECONDS = 40 * 60              # one background run (a sign-in lasts an hour)
@@ -458,7 +459,8 @@ def read_document(kind, name, data, ai=None, seen=None, usage=None, known=()):
         reader = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pack_reader.py')
         try:
             r = subprocess.run([sys.executable, reader, kind, src, name, out, tmp], timeout=READ_SECONDS,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               env={**os.environ, 'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1'})
         except subprocess.TimeoutExpired:
             return {'error': 'took too long'}
         if r.returncode != 0 or not os.path.exists(out):
@@ -612,7 +614,7 @@ def _needs(old, new):
 
 
 def _status(phase, left=0):
-    _write('status.json', {'phase': phase, 'at': time.time(), 'left': left, **_runner})
+    _write('status.json', {'phase': phase, 'at': time.time(), 'left': left, 'host': socket.gethostname(), **_runner})
 
 
 def run(cfg, seconds=RUN_SECONDS):
@@ -729,8 +731,9 @@ def _dbx_get(http, token, path):
 def _due():
     """Is there anything for a pass to do? Asked on every refresh, so it only looks at small files."""
     st = _read('status.json', {})
-    if st.get('phase') in ('listing', 'reading') and time.time() - st.get('at', 0) < 300:
-        return False                          # one is going, here or in another worker
+    if st.get('phase') in ('listing', 'reading') and time.time() - st.get('at', 0) < 300 \
+            and st.get('host') == socket.gethostname():
+        return False                          # one is going, here or in another worker (a new deploy starts afresh)
     return bool(st.get('left')) or time.time() - st.get('at', 0) > VD_LIST_GAP
 
 

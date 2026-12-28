@@ -961,6 +961,9 @@ if __name__ == '__main__':      # style_packs.py: python pack_reader.py <kind> <
         resource.setrlimit(resource.RLIMIT_AS, (800 * 1024 * 1024, 800 * 1024 * 1024))
     except (ImportError, ValueError, OSError):
         pass
+    # openpyxl loads numpy when it finds it, only to recognise numpy numbers. On a server with many
+    # cores that alone reserves more memory than the limit above, and every file fails.
+    sys.modules['numpy'] = None
     _res = read_file(_kind, _data, _name)
     _pages = _res.pop('pages', None)
     if _kind == 'production_po' and _res.get('open') and len(sys.argv) > 5:
