@@ -21,3 +21,4 @@ opencv-python-headless
 # MultiFernet before it reaches S3. Pinned to the version tested locally. If it
 # is missing, the P&L answers 503 and the rest of the API boots normally.
 cryptography==50.0.1
+xlrd

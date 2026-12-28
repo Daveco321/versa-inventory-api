@@ -31,6 +31,7 @@ import boto3
 from botocore.exceptions import ClientError, NoCredentialsError
 import worker_leader
 import versa_docs_feed as _vdf
+import style_packs as _sp
 import tjx_sections
 import nj_line_sheet
 from flask import Flask, request, jsonify, send_file, Response, make_response, g
@@ -3493,6 +3494,26 @@ def _vd_health():
                 'items': _vd_state['items_report']}
 
 
+@app.route('/admin/style-packs', methods=['GET', 'POST', 'OPTIONS'])
+def style_packs_admin():
+    """Office only. GET: every style's pack with its source and what could not be read.
+    POST {"on": true|false} (admins): serve the packs on the platform, or go back to the rules."""
+    if request.method == 'OPTIONS':
+        return ('', 204)
+    ident = _request_identity()
+    if not ident or ident.get('tier') != 'staff':
+        return jsonify({'error': 'An office sign-in is required.'}), 401
+    if request.method == 'POST':
+        if not ident.get('is_admin'):
+            return jsonify({'error': 'Only an admin can switch this.'}), 403
+        body = request.get_json(silent=True) or {}
+        if not isinstance(body.get('on'), bool):
+            return jsonify({'error': '"on" must be true or false'}), 400
+        _sp.set_switch(body['on'], ident.get('email') or '')
+        trigger_background_generation()
+    return jsonify(_sp.report() if request.method == 'GET' else {'ok': True, **_sp.health()})
+
+
 @app.route('/production/versa-docs/refresh', methods=['POST', 'OPTIONS'])
 def versa_docs_production_refresh():
     """Pull the open ledger lines from Versa Docs with the caller's own office sign-in."""
@@ -3503,6 +3524,11 @@ def versa_docs_production_refresh():
         return jsonify({'ok': False, 'error': 'An office sign-in is required.'}), 401
     auth = request.headers.get('Authorization', '')
     token = auth[7:].strip() if auth.lower().startswith('bearer ') else ''
+    try:
+        # size packs from the filed packing lists and production orders, in a process of its own
+        _sp.kick(VERSA_DOCS_SUPABASE_URL, VERSA_DOCS_SUPABASE_ANON, token, get_dropbox_token(), AI_AGENT_MODEL)
+    except Exception as e:
+        print(f"  ⚠ Style packs: could not start: {type(e).__name__}: {e}", flush=True)
     _vd_sync_state()
     now = time.time()
     with _vd_lock:
@@ -4814,6 +4840,20 @@ def _drop_sized_rows(rows):
     return [r for r in rows if not (isinstance(r, dict) and _is_sized_sku(r.get('sku')))]
 
 def _prepack_rule_match(item, prepack_defaults):
+    """The size pack an item ships in, in the shape of a prepack rule, or None: the pack read from the
+    factories' packing lists and production orders when there is one (style_packs.py, Dec 28 2026),
+    else the matching Prepack Defaults rule. The per-item Override Tool pack
+    (item["_override_size_pack"]) is the caller's to check first. The answer never says which file a
+    pack came from: exports, customer links and the AI agents must not show it (David, Dec 28 2026)."""
+    rule = _prepack_rules_only(item, prepack_defaults)
+    try:
+        return _sp.rule_for(item, rule)
+    except Exception as e:
+        print(f"  ⚠ style pack skipped for {item.get('sku')}: {type(e).__name__}: {e}", flush=True)
+        return rule
+
+
+def _prepack_rules_only(item, prepack_defaults):
     """The prepack rule an item annotated by _annotate_items_for_prepack falls under, or None.
     PRIORITY B (a rule naming the SKU, its base style or a prefix of it) wins, then PRIORITY C
     (two-tier dimension scoring, mirrors the frontend matchPrepackDefault). The per-item Override
@@ -4951,13 +4991,16 @@ def _add_size_charts(workbook, worksheet, start, prepack_defaults=None, items=No
     gd = workbook.add_format({'font_name':'Calibri', 'font_size':10,
                                'border':1, 'align':'center', 'valign':'vcenter', 'bg_color':'#FFFFFF'})
 
+    sl = workbook.add_format({'font_name':'Calibri', 'font_size':9, 'bg_color':'#FFFFFF', 'border':0,
+                               'align':'left', 'valign':'vcenter'})
+
     # ── Determine which rules to show ─────────────────────────────────────
     packs_to_render = []
 
     solid_sizes = {}   # sized SKUs: size label -> master qty (solid pack)
 
     if prepack_defaults and items:
-        seen_keys = {}
+        seen_keys, grid_styles = {}, {}
         for item in items:
             cat = item.get('_export_category', '')
             fit = item.get('_export_fit', '')
@@ -4999,11 +5042,15 @@ def _add_size_charts(workbook, worksheet, start, prepack_defaults=None, items=No
                 key = matched.get('id', id(matched))
                 if key not in seen_keys:
                     seen_keys[key] = matched
+                # one tab can hold two packs of the same fit: say which styles each grid is for
+                if matched.get('_auto') and base not in grid_styles.setdefault(key, []):
+                    grid_styles[key].append(base)
 
         # Render override grids first (sorted by SKU), then rule-based grids
         override_packs = [(k, v) for k, v in seen_keys.items() if isinstance(k, tuple) and k[0] == '__override__']
         rule_packs     = [(k, v) for k, v in seen_keys.items() if not (isinstance(k, tuple) and k[0] == '__override__')]
-        packs_to_render = [v for _, v in sorted(override_packs, key=lambda x: x[0][1])] + [v for _, v in rule_packs]
+        packs_to_render = ([v for _, v in sorted(override_packs, key=lambda x: x[0][1])]
+                           + [dict(v, _styles=grid_styles[k]) if k in grid_styles else v for k, v in rule_packs])
 
     elif items:
         # No prepack_defaults supplied — still check for item-level overrides
@@ -5100,6 +5147,13 @@ def _add_size_charts(workbook, worksheet, start, prepack_defaults=None, items=No
         worksheet.set_row(r, 16)
         worksheet.write(r, 0, '{} SIZE SCALE TO USE'.format(label.upper()), s)
         r += 1
+
+        if rule.get('_styles') and len(packs_to_render) > 1:
+            names = sorted(rule['_styles'])
+            for i in range(0, len(names), 8):
+                worksheet.set_row(r, 15)
+                worksheet.write(r, 0, ('Styles: ' if i == 0 else '') + ', '.join(names[i:i + 8]), sl)
+                r += 1
 
         ratios = _compute_ratios(sizes)
         is_neck_sleeve = any('/' in str(sz[0]) for sz in sizes if sz)
@@ -6191,7 +6245,7 @@ def _export_inputs(max_age=60, reload=True):
         gen = _inventory.get('gen', 0)
     with _production_lock:
         prod = _production_rev
-    return (gen, local, _s3_key_etag(S3_PREPACK_DEFAULTS_KEY, max_age), prod)
+    return (gen, local, _s3_key_etag(S3_PREPACK_DEFAULTS_KEY, max_age), prod, _sp.export_stamp())
 
 
 def generate_all_exports():
@@ -6384,6 +6438,7 @@ def health():
         "dropbox_photos_indexed": len(_dropbox_photo_index),
         "dropbox_photos_cached": len([f for f in os.listdir(DROPBOX_DISK_CACHE) if f.endswith(('.jpg', '.png'))]) if os.path.exists(DROPBOX_DISK_CACHE) else 0,
         "dropbox_photos_last_sync": _dropbox_photos_last_sync,
+        "style_packs": _sp.health(),
         "production_rows": len(_production_data),
         "production_rows_all": len(_production_data_all),
         "production_last_sync": _production_last_sync,
@@ -6590,7 +6645,8 @@ def _exports_are_stale(generated_at_iso):
     # _overrides_last_saved / _prepack_last_saved are plain epoch floats; small
     # grace to avoid races. A prepack-rule save must invalidate cached exports
     # too — their bottom size-scale grids are built from the rules.
-    return max(_overrides_last_saved, _prepack_last_saved) > (gen_epoch + 1)
+    # The packs read from the factory files count the same way.
+    return max(_overrides_last_saved, _prepack_last_saved, _sp.changed_at()) > (gen_epoch + 1)
 
 
 @app.route('/download/brand/<abbr>', methods=['GET'])
@@ -10104,8 +10160,23 @@ def get_prepack_defaults():
         return '', 204
     # Always reload from S3 for multi-worker consistency
     load_prepack_defaults_from_s3()
+    # auto_packs = the packs read from packing lists and production orders. Only an office sign-in gets
+    # where each came from; a customer link gets its own styles' packs and nothing else.
+    ident = _request_identity() or {}
+    scope = getattr(g, '_catalog_scope', None)
+    if scope is not None:
+        auto = _sp.catalog_payload(lambda style: _scope_has_style(scope, style))
+    elif ident.get('tier') == 'staff' and not request.args.get('catalog_slug'):
+        auto = _sp.staff_payload()
+    elif ident.get('tier') in ('staff', 'machine', 'oo'):
+        auto = _sp.plain_payload()
+    else:
+        auto = None
     with _prepack_defaults_lock:
-        return jsonify({"defaults": list(_prepack_defaults)})
+        out = {"defaults": list(_prepack_defaults)}
+    if auto:
+        out["auto_packs"] = auto
+    return jsonify(out)
 
 
 @app.route('/prepack-defaults', methods=['POST'])
@@ -13536,6 +13607,13 @@ def _flt_saved_catalogs(data, scope):
     # Anonymous slug holders see exactly one entry: their own catalog.
     return [scope['entry']]
 
+def _flt_prepack_defaults(data, scope):
+    # The route already kept this catalog's styles; a pack's source must never leave on a customer link.
+    auto = data.get('auto_packs')
+    if isinstance(auto, dict):
+        auto.pop('sources', None)
+    return data
+
 _SCOPE_FILTERS = {
     '/inventory': _flt_inventory,
     '/sync': _flt_inventory,
@@ -13547,7 +13625,8 @@ _SCOPE_FILTERS = {
     '/production': _flt_production,
     '/apo': _flt_apo,
     '/saved-catalogs': _flt_saved_catalogs,
-    # /overrides/version, /allocations/version, /banner-rules, /prepack-defaults
+    '/prepack-defaults': _flt_prepack_defaults,
+    # /overrides/version, /allocations/version, /banner-rules
     # pass through unfiltered: version stamps and global display config.
 }
 
@@ -19084,7 +19163,16 @@ def _ai_tool_style_detail(params):
                'total': r['total_warehouse']}
     if no_nj:
         _wh_out.pop('nj', None)
-    return {'style': base, 'brand': r['brand_abbr'], 'color': color, 'fit': fit, 'fabrication': fab,
+    size_scale = None
+    try:        # the same pack the platform and its exports show; where it came from stays on the admin page
+        _it = _annotate_items_for_prepack([{'sku': base, 'brand_abbr': r['brand_abbr'], 'brand': r['brand_abbr']}])[0]
+        _pk = _it.get('_override_size_pack') or _prepack_rule_match(_it, _fresh_prepack_defaults())
+        if _pk and _pk.get('sizes'):
+            size_scale = {'ratio': [{'size': x[0], 'pieces': x[1]} for x in _pk['sizes'] if x[1]],
+                          'pieces_per_carton': _pk.get('master_qty'), 'inner_pack': _pk.get('inner_qty') or None}
+    except Exception as e:
+        print(f"  ⚠ style_detail size scale: {type(e).__name__}: {e}", flush=True)
+    return {'style': base, 'size_scale': size_scale, 'brand': r['brand_abbr'], 'color': color, 'fit': fit, 'fabrication': fab,
             'category': category, 'warehouse': _wh_out, 'incoming': r['incoming'], 'total_ats': r['total_ats'],
             'committed_units': abs(r['committed']), 'allocated_units': abs(r['allocated']),
             'size_variants': [{'sku': s.get('sku'), 'warehouse': (s.get('jtw') or 0) + (s.get('tr') or 0) + (s.get('dcw') or 0) + (s.get('qa') or 0) + (s.get('nj') or 0) + (s.get('abfi') or 0),
@@ -24996,7 +25084,9 @@ _AI_AGENT_TOOLS = [
     {'name': 'style_detail',
      'description': ('Everything about ONE style (base style # or full SKU): per-warehouse stock, size variants, '
                      'incoming production orders with arrival dates, APO allocations, open customer orders, '
-                     'color/fit/fabrication/category, image link. Use when asked about a specific style number.'),
+                     'color/fit/fabrication/category, image link, and size_scale (the pieces of each size in one '
+                     'master carton, and the inner pack). Use when asked about a specific style number, its size '
+                     'scale, prepack or case pack.'),
      'input_schema': {'type': 'object', 'properties': {'style': {'type': 'string'}}, 'required': ['style']}},
     {'name': 'brand_summary',
      'description': ('Without brand: every brand with style counts and unit totals. With brand: that brand plus its '

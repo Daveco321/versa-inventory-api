@@ -426,7 +426,7 @@ class ExportRebuildTests(_Base):
         a._exports['inputs'] = None
         a._inventory['brands'] = {}
         a.generate_all_exports()   # nothing to build: returns after recording
-        self.assertEqual((7, 'ov-1', 'pp-1', a._production_rev), a._exports['inputs'])
+        self.assertEqual((7, 'ov-1', 'pp-1', a._production_rev, a._sp.export_stamp()), a._exports['inputs'])
         a._inventory['brands'] = {'VD': {'name': 'Von Dutch', 'items': []}}
 
         def boom():
