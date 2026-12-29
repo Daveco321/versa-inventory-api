@@ -3540,7 +3540,7 @@ def _style_pack_stock():
     wh, coming = {}, {}
     for it in items:
         b = _sp.base_of(it.get('sku'))
-        if b:
+        if b and not str(it.get('sku') or '').strip().upper().endswith('-V'):   # -V stock follows no packing rule (David, Dec 2026)
             try:
                 wh[b] = wh.get(b, 0) + sum(max(0, int(it.get(k) or 0)) for k in ('jtw', 'tr', 'dcw', 'qa', 'nj', 'abfi'))
             except (TypeError, ValueError):

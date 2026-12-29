@@ -463,6 +463,20 @@ class VersaDocs(unittest.TestCase):
         self.assertEqual(([q for _, q in p['sizes']], p['master_qty'], p['inner_qty']), ([4, 4, 4, 8, 8, 8], 36, '9'))
         self.assertEqual(S.docs_order(order_reading([('TF26148', 'HAABCD022SLS', 630, 'A', 9, None)], nine))['styles']['HAABCD022SLS']['master_qty'], 9)
 
+    def test_v_stock_is_not_stock_for_the_pack(self):
+        keep = (A._inventory.get('items'), A._production_data, dict(A._sp_stock_cache))
+        try:
+            A._inventory['items'] = [{'sku': 'BUABCD508SLP', 'jtw': 0}, {'sku': 'BUABCD508SLP-V', 'tr': 33}, {'sku': 'BUABCD509SLP', 'tr': 5}]
+            A._production_data = [{'style': 'BUABCD508SLP', 'production': 'FR26008', 'units': 3600}]
+            A._sp_stock_cache.update(at=0.0, data=None)
+            st = A._style_pack_stock()
+            self.assertEqual(st['BUABCD508SLP'], (0, [('FR26008', 3600)]))
+            self.assertEqual(st['BUABCD509SLP'], (5, []))
+        finally:
+            A._inventory['items'], A._production_data = keep[0], keep[1]
+            A._sp_stock_cache.clear()
+            A._sp_stock_cache.update(keep[2])
+
     def test_our_copy_of_the_same_order_does_not_beat_versa_docs(self):
         st = 'HAABCD737SSS'
         d = self.docs(order_reading([('TF26148', st, 630, 'A', 9, None)], {'A': LETTERS(1, 3, 3, 2)}))
