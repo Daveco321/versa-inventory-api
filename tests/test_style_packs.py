@@ -432,6 +432,7 @@ class VersaDocs(unittest.TestCase):
         self.assertEqual(S._served(self.ST, packs, po, {self.ST: (0, coming)})[1], 'NB26176')     # nothing in stock: the bigger order
         self.assertEqual(S._served(self.ST, packs, po, {self.ST: (50, coming)}), (packs[self.ST], ''))   # stock: what the style is
         self.assertEqual(S._served(self.ST, packs, po, {})[1], '')
+        self.assertEqual(S._served(self.ST, packs, po, {self.ST: (0, coming + [('PC26045', 9000)])})[1], '')   # the big one is not read
 
     def test_versa_docs_counts_for_orders_and_ours_fills_in(self):
         ours = {'vd:a': entry('production_po', {self.ST: pack((6, 12, 12, 6)), 'ROABCD001SSS': pack((4, 12, 12, 8)), 'ROABCD002SSS': {'solid': True}}, '2026-12-21', 'NB26176')}
@@ -455,6 +456,12 @@ class VersaDocs(unittest.TestCase):
     def test_a_scale_that_does_not_fill_the_carton_is_refused(self):
         d = S.docs_order(order_reading([('TF26171', 'HPABCD001SLS', 3024, 'A')], {'A': list(zip(SLIM[:5], (1, 2, 1, 1, 2)))}))
         self.assertEqual((d['styles'], d['gaps']), ({}, True))
+
+    def test_a_prepack_in_the_carton_column_of_a_full_carton_customer(self):
+        nine = {'A': list(zip(SLIM, (1, 1, 1, 2, 2, 2)))}
+        p = S.docs_order(order_reading([('TF26185', 'BUABCD022SLS', 3276, 'A', 9, None)], nine))['styles']['BUABCD022SLS']
+        self.assertEqual(([q for _, q in p['sizes']], p['master_qty'], p['inner_qty']), ([4, 4, 4, 8, 8, 8], 36, '9'))
+        self.assertEqual(S.docs_order(order_reading([('TF26148', 'HAABCD022SLS', 630, 'A', 9, None)], nine))['styles']['HAABCD022SLS']['master_qty'], 9)
 
     def test_our_copy_of_the_same_order_does_not_beat_versa_docs(self):
         st = 'HAABCD737SSS'
