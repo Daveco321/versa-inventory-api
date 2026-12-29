@@ -5023,7 +5023,7 @@ def _add_size_charts(workbook, worksheet, start, prepack_defaults=None, items=No
                 key = ('__override__', sku)
                 if key not in seen_keys:
                     seen_keys[key] = {
-                        'label': f"Override: {base}",
+                        'label': f"Style {base}",
                         'master_qty': override_pack.get('master_qty', '?'),
                         'inner_qty':  override_pack.get('inner_qty', '?'),
                         'sizes':      override_pack.get('sizes', []),
@@ -5072,7 +5072,7 @@ def _add_size_charts(workbook, worksheet, start, prepack_defaults=None, items=No
             if override_pack and isinstance(override_pack, dict) and override_pack.get('sizes'):
                 if base not in seen_overrides:
                     seen_overrides[base] = {
-                        'label': f"Override: {base}",
+                        'label': f"Style {base}",
                         'master_qty': override_pack.get('master_qty', '?'),
                         'inner_qty':  override_pack.get('inner_qty', '?'),
                         'sizes':      override_pack.get('sizes', []),
