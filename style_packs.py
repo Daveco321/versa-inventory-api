@@ -63,7 +63,7 @@ READ_SECONDS = 150                 # one workbook
 RUN_SECONDS = 40 * 60              # one background run (a sign-in lasts an hour)
 VD_LIST_GAP = 20 * 60              # seconds between two looks at Versa Docs' file list
 DBX_LIST_GAP = 60 * 60             # and at the Dropbox folders
-DOCS_SHAPE = 2                     # raise it when docs_order/docs_list change: every reading is taken again
+DOCS_SHAPE = 3                     # raise it when docs_order/docs_list change: every reading is taken again
 DOCS_GAP = 9 * 60                  # and at the size scales Versa Docs has read
 DOCS_WAIT = 3 * 3600               # a new order waits this long for Versa Docs' reading before it is read here
 LISTS_FROM = os.environ.get('STYLE_PACK_LISTS_FROM', '2024-01-01')
@@ -195,9 +195,8 @@ def _served(style, packs, po, stock):
     mine = po.get(style)
     if mine:
         wh, coming = stock.get(style) or (0, [])
-        known = [(units, ref) for ref, units in coming if ref in mine]
-        if wh <= 0 and known:
-            ref = max(known)[1]
+        ref = max(coming, key=lambda x: x[1])[0] if coming else ''
+        if wh <= 0 and ref in mine:
             return mine[ref], ref
     return packs.get(style), ''
 
@@ -505,7 +504,10 @@ def docs_order(extract):
         style, sc, units = base_of(ln.get('style')), scales.get(str(ln.get('scale') or '')), ln.get('units') or 0
         if not style or not sc or units <= 0:
             continue
-        p, keys = _docs_pack(sc.get('sizes'), ln.get('case_pack'), ln.get('inner_pack'))
+        case, inner = ln.get('case_pack'), ln.get('inner_pack')
+        if style[:2] in _FULL_CARTONS and isinstance(case, (int, float)) and case < 12:
+            case, inner = None, inner or case     # the column holds the prepack: these customers ship full cartons
+        p, keys = _docs_pack(sc.get('sizes'), case, inner)
         if not p or not _pr.scale_suits(style, keys, str(sc.get('title') or '')):
             problems.append(f'{style}: the scale read on Versa Docs does not fit')
             continue
