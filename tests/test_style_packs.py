@@ -452,6 +452,32 @@ class VersaDocs(unittest.TestCase):
         self.assertEqual(got['TMABCD005SLS']['sizes'][1][1], 8)
         self.assertEqual(got['TMABCD006SLS']['sizes'][1][1], 12)
 
+    def test_a_scale_that_does_not_fill_the_carton_is_refused(self):
+        d = S.docs_order(order_reading([('TF26171', 'HPABCD001SLS', 3024, 'A')], {'A': list(zip(SLIM[:5], (1, 2, 1, 1, 2)))}))
+        self.assertEqual((d['styles'], d['gaps']), ({}, True))
+
+    def test_our_copy_of_the_same_order_does_not_beat_versa_docs(self):
+        st = 'HAABCD737SSS'
+        d = self.docs(order_reading([('TF26148', st, 630, 'A', 9, None)], {'A': LETTERS(1, 3, 3, 2)}))
+        files = {'vd:a': entry('production_po', {}, '2026-12-01'),
+                 'dbx:copy': entry('production_po', {st: pack((4, 12, 12, 8))}, '2026-12-25', 'TF26148'),
+                 'dbx:other': entry('production_po', {st: pack((2, 2, 3, 2))}, '2026-11-01', 'TF26001')}
+        m = S.with_docs(files, {'a': d})
+        self.assertEqual(S.order_packs(m)[st]['TF26148'][1]['master_qty'], 9)
+        self.assertEqual(S.resolve(m)[0][st]['master_qty'], 9)
+        self.assertIn(st, m['dbx:other']['styles'])
+
+    def test_a_packing_list_shows_how_its_order_was_packed(self):
+        row = lambda q, n: {'style': self.ST, 'color': '', 'cartons': n, 'pcs_per_carton': sum(q), 'units': n * sum(q), 'q': q}
+        ext = lambda rows: {'shipment_ref': '26-200', 'sections': [{'production': 'NB26176', 'customer_po': '', 'sizes': ['S', 'M', 'L', 'XL'], 'rows': rows}]}
+        po = self.docs(order_reading([('NB26176', self.ST, 100, 'A', 36, 6)], {'A': LETTERS(1, 2, 2, 1)}), date='2026-12-25')
+        pl = self.docs(ext([row([4, 12, 12, 8], 90), row([0, 0, 6, 5], 1)]), 'packing_list', date='2026-12-20')
+        files = {'vd:a': entry('production_po', {}, '2026-12-25'), 'vd:b': entry('packing_list', {}, '2026-12-20')}
+        got = S.order_packs(S.with_docs(files, {'a': po, 'b': pl}))[self.ST]['NB26176']
+        self.assertEqual([q for _, q in got[1]['sizes']], [4, 12, 12, 8])
+        several = S.docs_list(ext([row([1, 1, 2, 2], 60), row([2, 2, 1, 1], 60)]))
+        self.assertEqual((several['styles'], several['orders']), ({}, []))
+
     def test_a_file_taken_off_versa_docs_does_not_count(self):
         d = self.docs(order_reading([('NB26176', self.ST, 100, 'A')], {'A': LETTERS(1, 3, 3, 2)}))
         self.assertEqual(S.with_docs({}, {'gone': d}), {})

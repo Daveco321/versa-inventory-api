@@ -63,6 +63,7 @@ READ_SECONDS = 150                 # one workbook
 RUN_SECONDS = 40 * 60              # one background run (a sign-in lasts an hour)
 VD_LIST_GAP = 20 * 60              # seconds between two looks at Versa Docs' file list
 DBX_LIST_GAP = 60 * 60             # and at the Dropbox folders
+DOCS_SHAPE = 2                     # raise it when docs_order/docs_list change: every reading is taken again
 DOCS_GAP = 9 * 60                  # and at the size scales Versa Docs has read
 DOCS_WAIT = 3 * 3600               # a new order waits this long for Versa Docs' reading before it is read here
 LISTS_FROM = os.environ.get('STYLE_PACK_LISTS_FROM', '2024-01-01')
@@ -318,7 +319,7 @@ def _payload(keep=None, staff=False):
         styles[style] = put(p)
         if staff and style in po:
             if ref:
-                from_order[style] = {'kind': 'production_po', 'ref': ref, 'file': p.get('file') or '', 'date': p.get('date') or ''}
+                from_order[style] = {'kind': p.get('kind') or 'production_po', 'ref': ref, 'file': p.get('file') or '', 'date': p.get('date') or ''}
             coming = {o for o, _ in (stock.get(style) or (0, []))[1]}
             other = {o: put(q) for o, q in po[style].items() if o in coming and not _same_run(q, p)}
             if other:
@@ -444,14 +445,13 @@ def resolve(files):
 
 def order_packs(files):
     """{style: {order: pack}} for the styles whose orders are not all packed like the style itself.
-    The newest file of an order counts."""
+    Only what Versa Docs read counts here (the reader below often has no carton size and takes 36): a packing
+    list of the order first, it says what was really packed, then the order itself; the newest file of each."""
     best = {}
     for f in files.values():
-        if f.get('kind') != 'production_po':
-            continue
-        rows = f.get('orders') or [[st, p] for st, p in (f.get('styles') or {}).items()]
-        for style, p in rows:
-            m = _pr.ORDER_REF.search(str(p.get('ref') or f.get('ref') or ''))
+        shipped = f.get('kind') == 'packing_list'
+        for style, p in f.get('orders') or []:
+            m = _pr.ORDER_REF.search(str(p.get('ref') or ''))
             if not m or not p.get('sizes') or _leftover(p) or (style[:2] in _FULL_CARTONS and (p.get('master_qty') or 0) < 12):
                 continue
             p = _pr.pack_for_fit(style, p)
@@ -459,8 +459,9 @@ def order_packs(files):
                 continue
             ref, date = re.sub(r'\s', '', m.group(1)), str(f.get('date') or '')
             have = best.setdefault(style, {}).get(ref)
-            if not have or (date, f.get('name') or '') > have[0]:
-                best[style][ref] = ((date, f.get('name') or ''), p)
+            at = (shipped, date, f.get('name') or '')
+            if not have or at > have[0]:
+                best[style][ref] = (at, p)
     return best
 
 
@@ -470,7 +471,7 @@ def _by_order(files, packs):
         mine = packs.get(style)
         if mine and any(not _same_run(p, mine) for _, p in refs.values()):
             out[style] = {ref: {'sizes': [list(x) for x in p['sizes']], 'master_qty': p['master_qty'],
-                                'inner_qty': p.get('inner_qty') or '', 'file': at[1][:120], 'date': at[0][:10]}
+                                'inner_qty': p.get('inner_qty') or '', 'kind': 'packing_list' if at[0] else 'production_po', 'file': at[2][:120], 'date': at[1][:10]}
                           for ref, (at, p) in refs.items()}
     return out
 
@@ -490,6 +491,8 @@ def _docs_pack(sizes, master, inner):
     if not final:
         return None, None
     whole = lambda v: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == int(v) and 1 < v <= 144 else None
+    if whole(master) and whole(master) % sum(_pr._ratio(qty)):
+        return None, None                 # 7 pieces against a carton of 36: a size is missing on the order
     return _pr.order_pack(final, qty, whole(master), whole(inner)), final
 
 
@@ -525,8 +528,9 @@ def docs_order(extract):
 
 def docs_list(extract):
     """The packs on a packing list as Versa Docs read it: the carton most of a style's cartons have."""
-    sums = {}
+    sums, by_order = {}, {}
     for sec in extract.get('sections') or []:
+        ref = _pr._order_ref(sec.get('production'))
         for row in sec.get('rows') or []:
             style, q, n = base_of(row.get('style')), row.get('q') or [], row.get('cartons') or 0
             if not style or n <= 0 or len(q) != len(sec.get('sizes') or []) or sum(1 for x in q if x) < 2:
@@ -538,13 +542,16 @@ def docs_list(extract):
                 q = [x // n for x in q]
             p, keys = _docs_pack([{'size': z, 'pieces': x} for z, x in zip(sec['sizes'], q)], per, None)
             if p and _pr.scale_suits(style, keys):
-                g = sums.setdefault(style, {}).setdefault(json.dumps(p['sizes']), [0, p])
-                g[0] += n
-    styles = {}
-    for style, packs in sums.items():
+                for d in [sums.setdefault(style, {})] + ([by_order.setdefault((style, ref), {})] if ref else []):
+                    d.setdefault(json.dumps(p['sizes']), [0, p])[0] += n
+    ship = str(extract.get('shipment_ref') or '')[:40]
+
+    def usual(packs, ref):                # sets that ship in several mixes have no one pack
         n, p = max(packs.values(), key=lambda g: g[0])
-        styles[style] = {**p, 'units': n * p['master_qty'], 'ref': str(extract.get('shipment_ref') or '')[:40]}
-    return {'ref': str(extract.get('shipment_ref') or '')[:40], 'styles': styles, 'problems': []}
+        return {**p, 'units': n * p['master_qty'], 'ref': ref} if n >= 0.7 * sum(g[0] for g in packs.values()) else None
+    styles = {style: p for style, packs in sums.items() for p in [usual(packs, ship)] if p}
+    orders = [[style, p] for (style, ref), packs in by_order.items() for p in [usual(packs, ref)] if p]
+    return {'ref': ship, 'styles': styles, 'orders': orders, 'problems': []}
 
 
 def _has(p):
@@ -564,14 +571,24 @@ def with_docs(files, docs):
         base = own or {x: d.get(x) for x in ('kind', 'name', 'date', 'ref')}
         if d['kind'] == 'packing_list':
             fill = {s: p for s, p in d['styles'].items() if not _has(mine.get(s))}
-            if fill:
-                out[k] = {**base, 'styles': {**mine, **fill}}
+            if fill or d.get('orders'):
+                out[k] = {**base, 'styles': {**mine, **fill}, 'orders': d.get('orders') or []}
             continue
         solid = {s for s, p in mine.items() if p.get('solid')}
         keep = {s: p for s, p in mine.items() if s in solid or s not in d['styles']}
         out[k] = {**base, 'ref': d.get('ref') or base.get('ref') or '',
                   'styles': {**{s: p for s, p in d['styles'].items() if s not in solid}, **keep},
-                  'orders': [x for x in d['orders'] if x[0] not in solid] + [[s, p] for s, p in keep.items()]}
+                  'orders': [x for x in d['orders'] if x[0] not in solid]}
+    # another copy of an order Versa Docs has read (Dropbox, an older upload) does not speak for that order
+    read = {(s, p['ref']) for k, d in docs.items() if d['kind'] == 'production_po' and 'vd:' + k in out
+            for s, p in d['orders'] if p.get('ref')}
+    for k, f in out.items():
+        if f.get('kind') != 'production_po' or (k.startswith('vd:') and k[3:] in docs):
+            continue
+        rest = {s: p for s, p in (f.get('styles') or {}).items()
+                if p.get('solid') or (s, re.sub(r'\s', '', str(p.get('ref') or f.get('ref') or ''))) not in read}
+        if len(rest) != len(f.get('styles') or {}):
+            out[k] = {**f, 'styles': rest}
     return out
 
 
@@ -783,7 +800,7 @@ def _docs_update(http, base, anon, token, docs):
         raise RuntimeError('size_scales setting not readable')
     mode = str((rows[0].get('v') or {}).get('platform') or 'preview')
     docs['mode'] = mode if mode in ('on', 'off') else 'preview'
-    full = not docs.get('files') or time.time() - docs.get('full_at', 0) > 86400
+    full = not docs.get('files') or docs.get('shape') != DOCS_SHAPE or time.time() - docs.get('full_at', 0) > 86400
     since = '' if full else (datetime.fromisoformat(docs['newest'].replace('Z', '+00:00')) - timedelta(minutes=30)).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ') if docs.get('newest') else ''
     got, off = {}, 0
     while True:
@@ -810,6 +827,7 @@ def _docs_update(http, base, anon, token, docs):
         if len(rows) < 100:
             break
         off += 100
+    docs['shape'] = DOCS_SHAPE
     if full:
         have = len(docs.get('files') or {})
         if have >= 20 and len(got) < have * 0.7:
@@ -1154,10 +1172,11 @@ def changes(show, styles):
         b, ref = _served(style, n['packs'], n['po'], stock)
         if a == b or (a and b and _same_run(a, b)):
             continue
+        served = b
         a, b = show(style, a), show(style, b)
         if a == b or (a and b and same_pack(a, b)):
             continue
-        src = {'kind': 'production_po', 'ref': ref} if ref else {k: v for k, v in (n['src'].get(style) or {}).items() if k in ('kind', 'ref', 'file', 'date')}
+        src = {'kind': (served or {}).get('kind') or 'production_po', 'ref': ref} if ref else {k: v for k, v in (n['src'].get(style) or {}).items() if k in ('kind', 'ref', 'file', 'date')}
         wh, coming = stock.get(style) or (0, [])
         out.append({'style': style, 'now': brief(a), 'next': brief(b), 'from': src, 'stock': wh, 'coming': coming[:6]})
     return {'at': n.get('at'), 'readings': n.get('readings'), 'checked': len(styles), 'changes': out, 'read_differently': n.get('differ') or []}
