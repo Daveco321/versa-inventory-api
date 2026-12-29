@@ -379,6 +379,162 @@ class Run(unittest.TestCase):
             S._sync()
 
 
+def reading(kind, extract, name='TF26001.xlsx', at='2026-12-29T10:00:00+00:00', key='k9'):
+    return {'storage_key': key, 'kind': kind, 'state': 'read', 'file_name': name, 'uploaded_at': at, 'read_at': at, 'extract': extract}
+
+
+def order_reading(lines, scales):
+    """lines: (order, style, units, scale[, case, inner]); scales: {id: [(size, pieces)]}"""
+    return {'is_order': True, 'note': '',
+            'lines': [{'production': x[0], 'style': x[1], 'units': x[2], 'scale': x[3], 'case_pack': (x + (36, 9))[4],
+                       'inner_pack': (x + (36, 9))[5] if len(x) != 5 else 9, 'customer_po': '', 'note': ''} for x in lines],
+            'scales': [{'id': k, 'title': '', 'from_picture': True, 'sizes': [{'size': a, 'pieces': n} for a, n in v]} for k, v in scales.items()]}
+
+
+LETTERS = lambda *q: list(zip(('S', 'M', 'L', 'XL'), q))
+
+
+class VersaDocs(unittest.TestCase):
+    """One reading of a production order: Versa Docs' (Dec 29 2026)."""
+    ST = 'ROABCD737SSS'
+
+    def docs(self, extract, kind='production_po', name='TF26001.xlsx', date='2026-12-20'):
+        e = S.docs_list(extract) if kind == 'packing_list' else S.docs_order(extract)
+        return {**e, 'kind': 'packing_list' if kind == 'packing_list' else 'production_po', 'was': kind, 'name': name, 'date': date}
+
+    def test_ratio_becomes_the_carton(self):
+        d = S.docs_order(order_reading([('TF26001', 'BUABCD508SLP', 3600, 'A')], {'A': list(zip(SLIM, (1, 1, 1, 2, 2, 2)))}))
+        self.assertEqual([q for _, q in d['styles']['BUABCD508SLP']['sizes']], [4, 4, 4, 8, 8, 8])
+        self.assertEqual((d['styles']['BUABCD508SLP']['master_qty'], d['styles']['BUABCD508SLP']['inner_qty']), (36, '9'))
+
+    def test_what_cannot_be_right_is_left_out(self):
+        lines = [('TF26001', self.ST, 0, 'A'), ('TF26001', 'ROABCD738SSS', 100, ''), ('TF26001', 'ROABCD739RFS', 100, 'B'), ('TF26001', 'ROABCD740SSS', 100, 'C')]
+        d = S.docs_order(order_reading(lines, {'A': LETTERS(1, 3, 3, 2), 'B': list(zip(SLIM, (1, 3, 1, 1, 2, 1))), 'C': [('S', 1), ('??', 2), ('L', 1)]}))
+        self.assertEqual(d['styles'], {})
+
+    def test_an_order_read_only_in_part_is_read_here_too(self):
+        full = order_reading([('TF26001', self.ST, 100, 'A')], {'A': [('S 14-14.5', 1), ('M 15-15.5', 2), ('L 16-16.5', 2), ('XL 17.17.5', 1)]})
+        d = S.docs_order(full)
+        self.assertFalse(d['gaps'])
+        self.assertEqual([q for _, q in d['styles'][self.ST]['sizes']], [6, 12, 12, 6])
+        full['lines'].append(dict(full['lines'][0], style='ROABCD738SSS', scale=''))
+        self.assertTrue(S.docs_order(full)['gaps'])
+
+    def test_two_orders_packed_differently(self):
+        a = self.docs(order_reading([('NB26176', self.ST, 3600, 'A', 36, 6)], {'A': LETTERS(1, 2, 2, 1)}), date='2026-12-21')
+        b = self.docs(order_reading([('NB26178', self.ST, 972, 'A')], {'A': LETTERS(1, 3, 3, 2)}), date='2026-12-23')
+        files = {'vd:a': entry('production_po', {}, '2026-12-21'), 'vd:b': entry('production_po', {}, '2026-12-23')}
+        m = S.with_docs(files, {'a': a, 'b': b})
+        packs, src, _ = S.resolve(m)
+        po = S._by_order(m, packs)
+        self.assertEqual({k: [q for _, q in v['sizes']] for k, v in po[self.ST].items()}, {'NB26176': [6, 12, 12, 6], 'NB26178': [4, 12, 12, 8]})
+        coming = [('NB26176', 3600), ('NB26178', 972)]
+        self.assertEqual(S._served(self.ST, packs, po, {self.ST: (0, coming)})[1], 'NB26176')     # nothing in stock: the bigger order
+        self.assertEqual(S._served(self.ST, packs, po, {self.ST: (50, coming)}), (packs[self.ST], ''))   # stock: what the style is
+        self.assertEqual(S._served(self.ST, packs, po, {})[1], '')
+
+    def test_versa_docs_counts_for_orders_and_ours_fills_in(self):
+        ours = {'vd:a': entry('production_po', {self.ST: pack((6, 12, 12, 6)), 'ROABCD001SSS': pack((4, 12, 12, 8)), 'ROABCD002SSS': {'solid': True}}, '2026-12-21', 'NB26176')}
+        d = self.docs(order_reading([('NB26176', self.ST, 100, 'A'), ('NB26176', 'ROABCD002SSS', 100, 'A')], {'A': LETTERS(1, 3, 3, 2)}))
+        got = S.with_docs(ours, {'a': d})['vd:a']['styles']
+        self.assertEqual([q for _, q in got[self.ST]['sizes']], [4, 12, 12, 8])
+        self.assertIn('ROABCD001SSS', got)
+        self.assertTrue(got['ROABCD002SSS'].get('solid'))
+        self.assertEqual(ours['vd:a']['styles'][self.ST]['sizes'][0][1], 6)      # what was read here is not touched
+
+    def test_our_packing_list_reading_counts(self):
+        ext = {'is_packing_list': True, 'shipment_ref': '26-164', 'note': '', 'sections': [{'production': 'TF26251', 'customer_po': '', 'stated_total': 1, 'sizes': SLIM,
+               'rows': [{'style': s, 'color': '', 'cartons': 82, 'pcs_per_carton': 36, 'units': 2952, 'q': [328, 984, 328, 328, 656, 328]} for s in ('TMABCD005SLS', 'TMABCD006SLS')]}]}
+        d = self.docs(ext, 'packing_list')
+        self.assertEqual([q for _, q in d['styles']['TMABCD005SLS']['sizes']], [4, 12, 4, 4, 8, 4])
+        ours = {'vd:a': entry('packing_list', {'TMABCD005SLS': pack((4, 8, 4, 4, 8, 8), SLIM)}, '2026-12-21')}
+        got = S.with_docs(ours, {'a': d})['vd:a']['styles']
+        self.assertEqual(got['TMABCD005SLS']['sizes'][1][1], 8)
+        self.assertEqual(got['TMABCD006SLS']['sizes'][1][1], 12)
+
+    def test_a_file_taken_off_versa_docs_does_not_count(self):
+        d = self.docs(order_reading([('NB26176', self.ST, 100, 'A')], {'A': LETTERS(1, 3, 3, 2)}))
+        self.assertEqual(S.with_docs({}, {'gone': d}), {})
+
+    def test_preview_on_and_back(self):
+        """The whole pass: preview changes nothing and lists the change, on serves it and does not read the order here, off goes back."""
+        old, old_fn, reads, mode = S.PACK_DIR, S._stock['fn'], [], {'platform': None}
+        S.PACK_DIR = os.path.join(TMP, 'docs-run')
+        rows = [reading('production_po', order_reading([('NB26178', self.ST, 972, 'A')], {'A': LETTERS(1, 3, 3, 2)}), key='po1'),
+                reading('production_po', order_reading([('NB26176', self.ST, 3600, 'A', 36, 6)], {'A': LETTERS(1, 2, 2, 1)}), key='po2', at='2026-12-28T10:00:00+00:00')]
+        names = {'po1': '2026-12-23T00:00:00+00:00', 'po2': '2026-12-21T00:00:00+00:00', 'fresh': S._now()}
+
+        class Resp:
+            def __init__(self, js=None, content=b''):
+                self.status_code, self._j, self.content = 200, js, content
+
+            def json(self):
+                return self._j
+
+        class Http:
+            def get(self, url, headers=None, timeout=None):
+                if '/app_settings' in url:
+                    return Resp([{'v': {k: v for k, v in mode.items() if v}}])
+                if '/pl_audit_docs' in url:
+                    return Resp(rows if 'offset=0' in url else [])
+                if '/rest/v1/files' in url:
+                    return Resp([{'storage_key': k, 'file_name': k + '.xlsx', 'category': 'production_po', 'uploaded_at': d} for k, d in names.items()])
+                reads.append(url.rsplit('/', 1)[1])
+                st = self_st if reads[-1].startswith('po') else 'ROABCD999SSS'
+                return Resp(content=book([['NB26178', None], ['STYLE', 'UNITS'], [st, 972], ['SIZE SCALE S-M-L-XL (1-2-2-1)']]))
+        self_st = self.ST
+        cfg = {'http': Http(), 'vd_base': 'http://vd.test', 'vd_anon': 'a', 'vd_token': lambda: 't', 'dbx_token': None, 'dbx_download': None, 'ai': None}
+
+        def again():
+            for n in ('index.json', 'docs.json'):
+                j = S._read(n, None)
+                if j:
+                    j.update({'vd_at': 0, 'at': 0})
+                    S._write(n, j)
+            reads.clear()
+            self.assertEqual(S.run(cfg), 'ok', S._runner)
+            self.assertEqual(S._runner['last_error'], '')
+        try:
+            S._runner['last_error'] = ''
+            S.set_switch(True)
+            again()
+            self.assertEqual(sorted(reads), ['fresh', 'po1', 'po2'])
+            self.assertEqual(S._state['po'], {})
+            before = S.pack_for(self.ST)
+            S._stock['fn'] = lambda: {self.ST: (0, [('NB26176', 3600), ('NB26178', 972)])}
+            ch = S.changes(lambda s, p: p, [self.ST])
+            self.assertEqual(ch['readings'], 2)
+            self.assertEqual([x['ref'] for x in ch['read_differently']], ['NB26178'])   # 1-2-2-1 here, 1-3-3-2 there
+            self.assertEqual(S.pack_for(self.ST), before)
+            b = S.changes_brief(lambda s, p: p, [self.ST])
+            self.assertEqual((b['checked'], b['differ']), (1, 1))
+            self.assertTrue(S.next_stamp())
+            v0 = S.export_stamp()
+            mode['platform'] = 'on'
+            names['new'] = S._now()
+            again()
+            self.assertIsNone(S.next_stamp())
+            self.assertEqual(reads, [])                       # po1 and po2 come from Versa Docs, the new one waits for it
+            self.assertNotEqual(S.export_stamp(), v0)
+            self.assertEqual([q for _, q in S.pack_for(self.ST)['sizes']], [6, 12, 12, 6])
+            staff = S.staff_payload()
+            self.assertEqual([q for _, q in staff['packs'][staff['po'][self.ST]['NB26178']][2]], [4, 12, 12, 8])
+            self.assertEqual(staff['sources'][self.ST]['ref'], 'NB26176')
+            for out in (S.plain_payload(), S.catalog_payload(lambda s: True), S.pack_for(self.ST), S.health()):
+                self.assertNotIn('NB2617', json.dumps(out))
+            names['new'] = '2026-12-01T00:00:00+00:00'        # Versa Docs never read it: read here after all
+            again()
+            self.assertEqual(reads, ['new'])
+            mode['platform'] = 'off'
+            again()
+            self.assertEqual(sorted(reads), [])               # what was read here before is still there
+            self.assertEqual(S._state['po'], {})
+            self.assertEqual(S.pack_for(self.ST), before)
+        finally:
+            S.PACK_DIR, S._stock['fn'] = old, old_fn
+            S._sync()
+
+
 if __name__ == '__main__':
     try:
         unittest.main(verbosity=1)

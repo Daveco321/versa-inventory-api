@@ -3511,7 +3511,86 @@ def style_packs_admin():
             return jsonify({'error': '"on" must be true or false'}), 400
         _sp.set_switch(body['on'], ident.get('email') or '')
         trigger_background_generation()
+    if request.method == 'GET' and request.args.get('changes'):
+        return jsonify(_style_pack_changes() or {'error': 'not worked out yet'})
     return jsonify(_sp.report() if request.method == 'GET' else {'ok': True, **_sp.health()})
+
+
+_sp_stock_cache = {'at': 0.0, 'data': None}
+
+
+def _style_pack_stock():
+    """{style: (units in the warehouse, [(production order, units coming)])}, kept for a minute."""
+    c = _sp_stock_cache
+    if c['data'] is not None and time.time() - c['at'] < 60:
+        return c['data']
+    # Asked from many places: never wait on a lock the caller may hold itself, use the last answer instead.
+    if not _inv_lock.acquire(timeout=1):
+        return c['data'] or {}
+    try:
+        items = list(_inventory.get('items') or [])
+    finally:
+        _inv_lock.release()
+    if not _production_lock.acquire(timeout=1):
+        return c['data'] or {}
+    try:
+        rows = list(_production_data or [])
+    finally:
+        _production_lock.release()
+    wh, coming = {}, {}
+    for it in items:
+        b = _sp.base_of(it.get('sku'))
+        if b:
+            try:
+                wh[b] = wh.get(b, 0) + sum(max(0, int(it.get(k) or 0)) for k in ('jtw', 'tr', 'dcw', 'qa', 'nj', 'abfi'))
+            except (TypeError, ValueError):
+                wh[b] = wh.get(b, 0) + 1          # not a number: treat it as stock, show what was packed
+    for p in rows:
+        b, ref = _sp.base_of(p.get('style')), re.sub(r'\s', '', str(p.get('production') or '')).upper()
+        try:
+            units = int(float(p.get('units') or 0))
+        except (TypeError, ValueError):
+            units = 0
+        if b and ref and units > 0:
+            o = coming.setdefault(b, {})
+            o[ref] = o.get(ref, 0) + units
+    data = {b: (wh.get(b, 0), sorted(coming.get(b, {}).items(), key=lambda x: -x[1])) for b in set(wh) | set(coming)}
+    c.update(at=time.time(), data=data)
+    return data
+
+
+_sp._stock['fn'] = _style_pack_stock
+
+
+def _style_pack_changes(brief=False):
+    """What the size scales on the platform would become with Versa Docs' readings (staff only)."""
+    rules = _fresh_prepack_defaults()
+    stock = _style_pack_stock()
+    live = [b for b, (n, coming) in stock.items() if n > 0 or coming]
+
+    def show(style, pack):
+        brand = _apo_style_brand(style) or ''
+        it = _annotate_items_for_prepack([{'sku': style, 'brand_abbr': brand, 'brand': brand}])[0]
+        return it.get('_override_size_pack') or pack or _prepack_rules_only(it, rules)
+    return _sp.changes_brief(show, live) if brief else _sp.changes(show, live)
+
+
+_sp_preview = {'stamp': None, 'data': None}
+
+
+def _style_pack_preview():
+    """{'size_scales': {...}} for Versa Docs' own refresh call while the merge is only being previewed:
+    the styles whose size scale would change. Worked out once per pass over the files."""
+    try:
+        stamp = _sp.next_stamp()
+        if not stamp:
+            return {}
+        if _sp_preview['stamp'] != stamp:
+            _sp_preview.update(stamp=stamp, data=_style_pack_changes(brief=True))
+        return {'size_scales': _sp_preview['data']} if _sp_preview['data'] else {}
+    except Exception as e:
+        print(f"  ⚠ Size scale preview: {type(e).__name__}: {e}", flush=True)
+        return {}
 
 
 @app.route('/production/versa-docs/refresh', methods=['POST', 'OPTIONS'])
@@ -3537,7 +3616,7 @@ def versa_docs_production_refresh():
         if not too_soon:
             _vd_state['last_fetch_at'] = now
     if too_soon:   # answered outside the lock (it used to be answered inside it and froze the worker)
-        return jsonify({'ok': True, 'changed': False, 'skipped': 'refreshed moments ago', **_vd_health()})
+        return jsonify({'ok': True, 'changed': False, 'skipped': 'refreshed moments ago', **_vd_health(), **_style_pack_preview()})
     was_active = _vd_active()
     try:
         feed = _vdf.fetch(http_requests, VERSA_DOCS_SUPABASE_URL, VERSA_DOCS_SUPABASE_ANON, token,
@@ -3554,7 +3633,7 @@ def versa_docs_production_refresh():
             _vd_state['error'] = ''
             _vd_state['pending_drop'] = None
             _vd_state['last_refresh'] = {'at': datetime.utcnow().isoformat() + 'Z', 'ok': True, 'changed': False}
-        return jsonify({'ok': True, 'changed': False, **_vd_health()})
+        return jsonify({'ok': True, 'changed': False, **_vd_health(), **_style_pack_preview()})
     ok, reason = _vdf.validate(feed, prev)
     if not ok and prev is not None and reason.startswith(('lines_dropped', 'units_dropped')):
         if not feed.get('platform_on'):
@@ -3594,7 +3673,7 @@ def versa_docs_production_refresh():
           f"{'ON' if s['platform_on'] else 'off'} (version {str(s['version'])[:8]})", flush=True)
     if was_active or _vd_active():
         _vd_after_change()
-    return jsonify({'ok': True, 'changed': True, **_vd_health()})
+    return jsonify({'ok': True, 'changed': True, **_vd_health(), **_style_pack_preview()})
 
 
 # ── Versa Docs -> Dropbox: the live Excel copy of each factory ledger ─────────
